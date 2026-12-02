@@ -126,14 +126,14 @@ object SyncFreshnessPolicy {
         }
     }
 
-    /** 配置变更归约：同 target 保存保留新鲜度检查点，换 target（或切走再切回）递增代数并清空检查点 */
+    /** 配置变更归约：同 target 且同代数保存保留新鲜度检查点，换 target 或代数递增则清空检查点 */
     fun onConfigSaved(
         current: SyncTargetStatus,
         newTargetId: String,
         newIsConfigured: Boolean,
         nextGeneration: Long,
     ): SyncTargetStatus {
-        val targetChanged = newTargetId != current.targetId
+        val targetChanged = newTargetId != current.targetId || nextGeneration != current.generation
         if (!targetChanged) {
             return current.copy(isConfigured = newIsConfigured)
         }

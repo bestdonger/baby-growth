@@ -4,6 +4,7 @@ import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import com.family.babygrowth.data.SolidDetails
 import kotlinx.serialization.Serializable
 
 // 约定：日期字段 *Day = LocalDate.toEpochDay()；时间字段 = epoch 毫秒。
@@ -98,7 +99,11 @@ data class DiaryEntry(
 @Entity(
     tableName = "care_log",
     foreignKeys = [ForeignKey(Child::class, ["id"], ["childId"], onDelete = ForeignKey.CASCADE)],
-    indices = [Index("childId"), Index("start")],
+    indices = [
+        Index(value = ["childId", "start", "id"]),
+        Index(value = ["childId", "kind", "start", "id"]),
+        Index("start"),
+    ],
 )
 data class CareLog(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -112,6 +117,7 @@ data class CareLog(
     val note: String = "",
     val syncId: String = "",
     val updatedAt: Long = 0L,
+    val solidDetails: SolidDetails? = null,
 )
 
 @Serializable

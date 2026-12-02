@@ -1,5 +1,8 @@
 package com.family.babygrowth.data.sync
 
+import com.family.babygrowth.data.CareKind
+import com.family.babygrowth.data.SolidDetails
+import com.family.babygrowth.data.SolidFoodCodec
 import com.family.babygrowth.data.backup.BackupPayload
 import com.family.babygrowth.data.db.CareLog
 import com.family.babygrowth.data.db.Child
@@ -142,16 +145,11 @@ object FamilySyncMerger {
             rebind = { item, newId, cid, key -> item.copy(id = newId, childId = cid, syncId = key) },
         )
 
-        // 4. 合并日常照护（保留本地 id，同时间戳按确定性内容排序防双端震荡）
-        val mergedCare = mergeSimpleEntities(
+        // 4. 合并日常照护（保留本地 id；基础字段按 updatedAt 决胜，辅食结构 solidDetails 按 revisedAt 独立决胜且旧端 null 不覆盖已知结构）
+        val mergedCare = mergeCareLogs(
             localItems = local.careLogs.mapNotNull { c -> localChildIdToResolved[c.childId]?.let { r -> c to r } },
             remoteItems = remote.careLogs.mapNotNull { c -> remoteChildIdToResolved[c.childId]?.let { r -> c to r } },
-            idOf = { it.id },
-            keyOf = { item, (_, ck) -> effectiveSyncId(item.syncId, "$ck|${item.kind}|${item.start}") },
-            updatedAtOf = { it.updatedAt },
-            tieBreakerOf = { "${it.kind}|${it.start}|${it.end}|${it.amountMl}|${it.side}|${it.diaper}|${it.note}" },
             isDeleted = { k, ts -> isDeleted(SyncTombstone.CARE, k, ts) },
-            rebind = { item, newId, cid, key -> item.copy(id = newId, childId = cid, syncId = key) },
         )
 
         // 5. 合并自费疫苗选项（按 canonicalChildSyncId + optionKey）
@@ -355,6 +353,84 @@ object FamilySyncMerger {
             }
     }
 
+    private fun mergeSolidDetails(a: SolidDetails?, b: SolidDetails?): SolidDetails? {
+        if (a == null && b == null) return null
+        if (a == null) return SolidFoodCodec.sanitize(b!!)
+        if (b == null) return SolidFoodCodec.sanitize(a)
+        val sa = SolidFoodCodec.sanitize(a)
+        val sb = SolidFoodCodec.sanitize(b)
+        return when {
+            sb.revisedAt > sa.revisedAt -> sb
+            sa.revisedAt > sb.revisedAt -> sa
+            SolidFoodCodec.canonicalSignature(sb) > SolidFoodCodec.canonicalSignature(sa) -> sb
+            else -> sa
+        }
+    }
+
+    private fun careBaseTieBreaker(c: CareLog): String =
+        "${c.kind}|${c.start}|${c.end}|${c.amountMl}|${c.side}|${c.diaper}|${c.note}"
+
+    private fun mergeCareLogs(
+        localItems: List<Pair<CareLog, Pair<Long, String>>>,
+        remoteItems: List<Pair<CareLog, Pair<Long, String>>>,
+        isDeleted: (String, Long) -> Boolean,
+    ): List<CareLog> {
+        fun keyOf(item: CareLog, ck: String): String =
+            effectiveSyncId(item.syncId, "$ck|${item.kind}|${item.start}")
+
+        fun combinePair(current: CareLog, candidate: CareLog): CareLog {
+            // 基础字段完全独立按 updatedAt 裁决，不被 solidDetails.revisedAt 污染，保证任意顺序三方合并满足结合律与交换律
+            val base = if (isStrictlyPreferred(candidate, current, { it.updatedAt }, ::careBaseTieBreaker)) {
+                candidate
+            } else {
+                current
+            }
+            val mergedSolid = if (base.kind == CareKind.SOLID) {
+                mergeSolidDetails(current.solidDetails, candidate.solidDetails)
+            } else {
+                null
+            }
+            return base.copy(solidDetails = mergedSolid)
+        }
+
+        val localEntries = linkedMapOf<String, Pair<CareLog, Long>>()
+        for ((item, childInfo) in localItems) {
+            val k = keyOf(item, childInfo.second)
+            val prev = localEntries[k]
+            if (prev == null) {
+                val clean = if (item.kind == CareKind.SOLID) item.copy(solidDetails = item.solidDetails?.let(SolidFoodCodec::sanitize)) else item
+                localEntries[k] = clean to childInfo.first
+            } else {
+                localEntries[k] = combinePair(prev.first, item) to childInfo.first
+            }
+        }
+
+        val mergedEntries = linkedMapOf<String, Triple<CareLog, Long, Long?>>()
+        for ((k, pair) in localEntries) {
+            mergedEntries[k] = Triple(pair.first, pair.second, pair.first.id)
+        }
+        for ((item, childInfo) in remoteItems) {
+            val k = keyOf(item, childInfo.second)
+            val prev = mergedEntries[k]
+            if (prev == null) {
+                val clean = if (item.kind == CareKind.SOLID) item.copy(solidDetails = item.solidDetails?.let(SolidFoodCodec::sanitize)) else item
+                mergedEntries[k] = Triple(clean, childInfo.first, null)
+            } else {
+                mergedEntries[k] = Triple(combinePair(prev.first, item), childInfo.first, prev.third)
+            }
+        }
+
+        val idAlloc = IdAllocator(localItems.map { it.first.id })
+        return mergedEntries.entries
+            .sortedBy { if (it.value.third != null) 0 else 1 }
+            .mapNotNull { (k, triple) ->
+                val winner = triple.first
+                val effectiveTs = maxOf(winner.updatedAt, winner.solidDetails?.revisedAt ?: 0L)
+                if (isDeleted(k, effectiveTs)) null
+                else winner.copy(id = idAlloc.keepOrAllocate(triple.third), childId = triple.second, syncId = k)
+            }
+    }
+
     private fun <T> isStrictlyPreferred(
         candidate: T,
         current: T,
@@ -384,7 +460,7 @@ object FamilySyncMerger {
                 .sorted().forEach { append("O:").append(it).append('\n') }
             p.diary.map { "${ck(it.childId)}|${it.syncId}|${it.time}|${it.title}|${it.content}|${it.milestone}|${it.updatedAt}|${photoMap[Photo.DIARY to it.id]}" }
                 .sorted().forEach { append("D:").append(it).append('\n') }
-            p.careLogs.map { "${ck(it.childId)}|${it.syncId}|${it.kind}|${it.start}|${it.end}|${it.amountMl}|${it.side}|${it.diaper}|${it.note}|${it.updatedAt}" }
+            p.careLogs.map { "${ck(it.childId)}|${it.syncId}|${it.kind}|${it.start}|${it.end}|${it.amountMl}|${it.side}|${it.diaper}|${it.note}|${SolidFoodCodec.canonicalSignature(it.solidDetails)}|${it.updatedAt}" }
                 .sorted().forEach { append("K:").append(it).append('\n') }
             p.medical.map { "${ck(it.childId)}|${it.syncId}|${it.day}|${it.kind}|${it.hospital}|${it.title}|${it.note}|${it.updatedAt}|${photoMap[Photo.MEDICAL to it.id]}" }
                 .sorted().forEach { append("M:").append(it).append('\n') }

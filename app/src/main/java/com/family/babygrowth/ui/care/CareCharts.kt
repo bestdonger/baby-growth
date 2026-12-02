@@ -5,12 +5,15 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
@@ -20,11 +23,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -32,8 +38,12 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.family.babygrowth.AppContainer
 import com.family.babygrowth.data.CareKind
@@ -44,7 +54,9 @@ import com.family.babygrowth.ui.theme.AppTheme
 import androidx.compose.runtime.collectAsState
 import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalTime
 import java.time.ZoneId
+import java.time.ZonedDateTime
 import kotlin.math.max
 
 data class SleepSpan(val startHour: Float, val endHour: Float)
@@ -68,7 +80,29 @@ data class DailyTrend(
     val sleepMinutes: Long,
 )
 
+data class DaySleepPatternRow(
+    val date: LocalDate,
+    val completedSpans: List<SleepSpan>,
+    val activeSpans: List<SleepSpan>,
+    val totalSleepMinutes: Long,
+    /** 截至该日早晨（前晚 20:00 ~ 当日 08:00）的最长连续夜睡（分钟） */
+    val longestNightSleepMinutes: Long,
+    /** 当前时刻正处于该行的夜间统计窗口内（20:00 ~ 08:00） */
+    val isNightOngoing: Boolean,
+    /** 该行最长夜睡是否由进行中睡眠计时刷新（尚未保存结束时间） */
+    val longestIncludesActive: Boolean,
+)
+
+data class SevenDaySleepPattern(
+    val rows: List<DaySleepPatternRow>,
+    val bestNightMinutes: Long,
+    val avgNightMinutes: Long,
+)
+
 object CareAnalytics {
+    const val NIGHT_START_HOUR: Int = 20
+    const val NIGHT_END_HOUR: Int = 8
+
     private fun localClockHour(epochMillis: Long, dayEnd: Long, zone: ZoneId): Float {
         if (epochMillis >= dayEnd) return 24f
         val lt = Instant.ofEpochMilli(epochMillis).atZone(zone).toLocalTime()
@@ -178,8 +212,176 @@ object CareAnalytics {
         val r = buildDayRhythm(logs, d, nowMillis, zone)
         DailyTrend(date = d, milkMl = r.milkMl, milkCount = r.milkCount, sleepMinutes = r.sleepMinutes)
     }
+
+    /** 构造显式时区下的本地时钟时刻；DST 跳空时推进至首个有效时刻，回拨重叠时取较早 offset */
+    fun localClockToEpochMillis(
+        date: LocalDate,
+        hour: Int,
+        minute: Int = 0,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): Long = ZonedDateTime.of(date, LocalTime.of(hour, minute), zone).toInstant().toEpochMilli()
+
+    /** 近 7 天睡眠规律图查询下界：前推至最早一行（endDate-6）前一天的 20:00，确保首晚夜睡完整覆盖 */
+    fun sevenDayQueryStartMillis(
+        endDate: LocalDate,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): Long = localClockToEpochMillis(endDate.minusDays(7), NIGHT_START_HOUR, 0, zone)
+
+    private fun mergeEpochIntervals(raw: List<Pair<Long, Long>>): List<Pair<Long, Long>> {
+        if (raw.isEmpty()) return emptyList()
+        val merged = mutableListOf<Pair<Long, Long>>()
+        for ((s, e) in raw.sortedBy { it.first }) {
+            if (e <= s) continue
+            val prev = merged.lastOrNull()
+            if (prev != null && s <= prev.second) {
+                merged[merged.lastIndex] = prev.first to maxOf(prev.second, e)
+            } else {
+                merged.add(s to e)
+            }
+        }
+        return merged
+    }
+
+    private fun projectIntervalsToSpans(
+        intervals: List<Pair<Long, Long>>,
+        date: LocalDate,
+        dayStart: Long,
+        dayEnd: Long,
+        zone: ZoneId,
+    ): List<SleepSpan> {
+        val rules = zone.rules
+        return buildList {
+            for ((s, e) in intervals) {
+                var cursor = s
+                while (cursor < e) {
+                    val nextTransition = rules.nextTransition(Instant.ofEpochMilli(cursor))
+                    val transitionMs = nextTransition?.instant?.toEpochMilli()
+                    // 使用解析后的本地钟面小时（处理午夜夏令时跳时如 00:00 -> 01:00，不绘制不存在的 00:00..01:00）
+                    val sHour = localClockHour(cursor, dayEnd, zone)
+                    if (transitionMs != null && transitionMs in (cursor + 1)..e) {
+                        val eHour = if (transitionMs == dayEnd) 24f else localClockHourBefore(nextTransition, date)
+                        add(SleepSpan(sHour, max(eHour, sHour)))
+                        cursor = transitionMs
+                    } else {
+                        val eHour = if (e == dayEnd) 24f else localClockHour(e, dayEnd, zone)
+                        add(SleepSpan(sHour, max(eHour, sHour)))
+                        cursor = e
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 7 天昼夜睡眠规律图与夜间最长连续睡眠计算：
+     * - 每天一行，共 7 天（endDate - 6 .. endDate），每行绘制该自然日 0..24h 全部已结束与进行中睡眠区间；
+     * - 第 D 行的夜间窗口固定为 (D-1) 20:00 至 D 08:00（半开区间 [start, end)）；
+     * - 重叠或端点相接合并，任何正间隔（哪怕 1ms）均断开；过滤未来开始、零长度与倒序异常记录。
+     */
+    fun buildSevenDaySleepPattern(
+        logs: List<CareLog>,
+        endDate: LocalDate = LocalDate.now(),
+        nowMillis: Long = System.currentTimeMillis(),
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): SevenDaySleepPattern {
+        val validSleeps = logs.filter { log ->
+            if (log.kind != CareKind.SLEEP) return@filter false
+            if (log.start >= nowMillis) return@filter false
+            val end = log.end
+            if (end != null && end <= log.start) return@filter false
+            true
+        }
+
+        val rows = (6 downTo 0).map { offset ->
+            val date = endDate.minusDays(offset.toLong())
+            val dayStart = date.atStartOfDay(zone).toInstant().toEpochMilli()
+            val dayEnd = date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+            val dayCap = minOf(dayEnd, nowMillis)
+
+            val completedDayRaw = mutableListOf<Pair<Long, Long>>()
+            val activeDayRaw = mutableListOf<Pair<Long, Long>>()
+            val allDayRaw = mutableListOf<Pair<Long, Long>>()
+
+            // 夜间窗口：(date - 1) 20:00 .. date 08:00
+            val nightStart = localClockToEpochMillis(date.minusDays(1), NIGHT_START_HOUR, 0, zone)
+            val nightEnd = localClockToEpochMillis(date, NIGHT_END_HOUR, 0, zone)
+            val nightCap = minOf(nightEnd, nowMillis)
+            val isNightOngoing = nowMillis in nightStart until nightEnd
+
+            val completedNightRaw = mutableListOf<Pair<Long, Long>>()
+            val allNightRaw = mutableListOf<Pair<Long, Long>>()
+
+            for (log in validSleeps) {
+                val isActive = log.end == null
+                val rawEnd = log.end ?: nowMillis
+
+                // 1. 当日 24h 色块裁剪
+                if (dayCap > dayStart) {
+                    val s = maxOf(log.start, dayStart)
+                    val e = minOf(rawEnd, dayCap)
+                    if (e > s) {
+                        allDayRaw.add(s to e)
+                        if (isActive) activeDayRaw.add(s to e) else completedDayRaw.add(s to e)
+                    }
+                }
+
+                // 2. 夜间窗口裁剪（[nightStart, min(nightEnd, nowMillis))）
+                if (nightCap > nightStart) {
+                    val ns = maxOf(log.start, nightStart)
+                    val ne = minOf(rawEnd, nightCap)
+                    if (ne > ns) {
+                        allNightRaw.add(ns to ne)
+                        if (!isActive) completedNightRaw.add(ns to ne)
+                    }
+                }
+            }
+
+            val mergedAllDay = mergeEpochIntervals(allDayRaw)
+            val mergedCompletedDay = mergeEpochIntervals(completedDayRaw)
+            val mergedActiveDay = mergeEpochIntervals(activeDayRaw)
+            val totalSleepMinutes = mergedAllDay.sumOf { (s, e) -> e - s } / 60_000L
+
+            val mergedAllNight = mergeEpochIntervals(allNightRaw)
+            val mergedCompletedNight = mergeEpochIntervals(completedNightRaw)
+            val longestAllNightMs = mergedAllNight.maxOfOrNull { (s, e) -> e - s } ?: 0L
+            val longestCompletedNightMs = mergedCompletedNight.maxOfOrNull { (s, e) -> e - s } ?: 0L
+            val longestIncludesActive = longestAllNightMs > longestCompletedNightMs
+
+            DaySleepPatternRow(
+                date = date,
+                completedSpans = projectIntervalsToSpans(mergedCompletedDay, date, dayStart, dayEnd, zone),
+                activeSpans = projectIntervalsToSpans(mergedActiveDay, date, dayStart, dayEnd, zone),
+                totalSleepMinutes = totalSleepMinutes,
+                longestNightSleepMinutes = longestAllNightMs / 60_000L,
+                isNightOngoing = isNightOngoing,
+                longestIncludesActive = longestIncludesActive,
+            )
+        }
+
+        val bestNight = rows.maxOfOrNull { it.longestNightSleepMinutes } ?: 0L
+        val nonZeroNights = rows.map { it.longestNightSleepMinutes }.filter { it > 0L }
+        val avgNight = if (nonZeroNights.isEmpty()) 0L else nonZeroNights.sum() / nonZeroNights.size
+
+        return SevenDaySleepPattern(
+            rows = rows,
+            bestNightMinutes = bestNight,
+            avgNightMinutes = avgNight,
+        )
+    }
+
+    fun formatCompactNightDuration(minutes: Long): String {
+        if (minutes <= 0L) return "无记录"
+        val h = minutes / 60L
+        val m = minutes % 60L
+        return when {
+            h > 0L && m > 0L -> "${h}h${m}m"
+            h > 0L -> "${h}h"
+            else -> "${m}m"
+        }
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CareRhythmAndTrendCard(
     container: AppContainer,
@@ -189,21 +391,27 @@ fun CareRhythmAndTrendCard(
 ) {
     var tab by remember { mutableIntStateOf(0) } // 0 = 24h 节律, 1 = 近7天趋势
     var selectedDate by remember(today) { mutableStateOf(today) }
-    var trendMetric by remember { mutableIntStateOf(0) } // 0 = 奶量, 1 = 睡眠
-    val zone = remember { ZoneId.systemDefault() }
+    var trendMetric by remember { mutableIntStateOf(0) } // 0 = 奶量, 1 = 睡眠时长, 2 = 睡眠规律
+    val zone = ZoneId.systemDefault()
 
-    // 直接按选中日期范围查询数据库，不受 2000 条历史列表上限截断
-    val dayFrom = remember(selectedDate) { selectedDate.atStartOfDay(zone).toInstant().toEpochMilli() }
-    val dayTo = remember(selectedDate) { selectedDate.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() }
+    // 直接按选中日期范围查询数据库，不受列表分页上限截断
+    val dayFrom = remember(selectedDate, zone) { selectedDate.atStartOfDay(zone).toInstant().toEpochMilli() }
+    val dayTo = remember(selectedDate, zone) { selectedDate.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() }
     val dayLogs by remember(childId, dayFrom, dayTo) {
         container.repo.careInRange(childId, dayFrom, dayTo)
     }.collectAsState(initial = emptyList())
 
-    val weekFrom = remember(today) { today.minusDays(6).atStartOfDay(zone).toInstant().toEpochMilli() }
-    val weekTo = remember(today) { today.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() }
+    // 近 7 天查询起点前移至最早一行前一天的 20:00，覆盖首晚夜间连续睡眠窗口
+    val weekFrom = remember(today, zone) { CareAnalytics.sevenDayQueryStartMillis(today, zone) }
+    val weekTo = remember(today, zone) { today.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() }
     val weekLogs by remember(childId, weekFrom, weekTo) {
         container.repo.careInRange(childId, weekFrom, weekTo)
     }.collectAsState(initial = emptyList())
+    // 每次底层 Room 数据更新或外部时钟刷新时同步有效时刻，避免刚落库的新记录被旧 nowMillis 截断
+    var effectiveNowMillis by remember { mutableLongStateOf(maxOf(nowMillis, System.currentTimeMillis())) }
+    LaunchedEffect(nowMillis, dayLogs, weekLogs) {
+        effectiveNowMillis = maxOf(nowMillis, System.currentTimeMillis())
+    }
 
     Card(
         shape = RoundedCornerShape(18.dp),
@@ -226,8 +434,8 @@ fun CareRhythmAndTrendCard(
             }
 
             if (tab == 0) {
-                val rhythm = remember(dayLogs, selectedDate, nowMillis) {
-                    CareAnalytics.buildDayRhythm(dayLogs, selectedDate, nowMillis)
+                val rhythm = remember(dayLogs, selectedDate, effectiveNowMillis) {
+                    CareAnalytics.buildDayRhythm(dayLogs, selectedDate, effectiveNowMillis)
                 }
                 Row(
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -263,35 +471,56 @@ fun CareRhythmAndTrendCard(
                     LegendDot("辅食", sem.accentSolid)
                 }
             } else {
-                val trend = remember(weekLogs, today, nowMillis) {
-                    CareAnalytics.buildSevenDayTrend(weekLogs, today, nowMillis)
-                }
-                val isMilk = trendMetric == 0
-                val avgLabel = if (isMilk) {
-                    val avg = trend.map { it.milkMl }.average().toInt()
-                    "日均奶量 ${avg} ml"
-                } else {
-                    val avgMins = trend.map { it.sleepMinutes }.average().toLong()
-                    "日均睡眠 ${Formatters.durationMinutes(avgMins)}"
-                }
-
-                Row(
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(selected = isMilk, onClick = { trendMetric = 0 }, label = { Text("奶量 ml") })
-                        FilterChip(selected = !isMilk, onClick = { trendMetric = 1 }, label = { Text("睡眠时长") })
-                    }
-                    Text(avgLabel, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    FilterChip(selected = trendMetric == 0, onClick = { trendMetric = 0 }, label = { Text("奶量 ml") })
+                    FilterChip(selected = trendMetric == 1, onClick = { trendMetric = 1 }, label = { Text("睡眠时长") })
+                    FilterChip(selected = trendMetric == 2, onClick = { trendMetric = 2 }, label = { Text("睡眠规律") })
                 }
 
-                SevenDayBarChart(
-                    trend = trend,
-                    isMilk = isMilk,
-                    modifier = Modifier.fillMaxWidth().height(148.dp),
-                )
+                if (trendMetric == 2) {
+                    val pattern = remember(weekLogs, today, effectiveNowMillis, zone) {
+                        CareAnalytics.buildSevenDaySleepPattern(weekLogs, today, effectiveNowMillis, zone)
+                    }
+                    val headline = if (pattern.bestNightMinutes > 0L) {
+                        "夜间最长连续 ${Formatters.durationMinutes(pattern.bestNightMinutes)} · 均长 ${Formatters.durationMinutes(pattern.avgNightMinutes)}"
+                    } else {
+                        "近 7 天暂无夜间睡眠记录"
+                    }
+                    Text(
+                        text = headline,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "行尾显示截至该日早晨（前晚 20:00–次晨 08:00）最长连续夜睡",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    SevenDaySleepPatternChart(pattern = pattern, today = today)
+                } else {
+                    val trend = remember(weekLogs, today, effectiveNowMillis, zone) {
+                        CareAnalytics.buildSevenDayTrend(weekLogs, today, effectiveNowMillis, zone)
+                    }
+                    val isMilk = trendMetric == 0
+                    val avgLabel = if (isMilk) {
+                        val avg = trend.map { it.milkMl }.average().toInt()
+                        "日均奶量 ${avg} ml"
+                    } else {
+                        val avgMins = trend.map { it.sleepMinutes }.average().toLong()
+                        "日均睡眠 ${Formatters.durationMinutes(avgMins)}"
+                    }
+                    Text(avgLabel, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    SevenDayBarChart(
+                        trend = trend,
+                        isMilk = isMilk,
+                        modifier = Modifier.fillMaxWidth().height(148.dp),
+                    )
+                }
             }
         }
     }
@@ -435,6 +664,161 @@ private fun SevenDayBarChart(
             }
             val dateLabel = "${item.date.monthValue}/${item.date.dayOfMonth}"
             drawContext.canvas.nativeCanvas.drawText(dateLabel, cx, padTop + chartH + 15.dp.toPx(), paint)
+        }
+    }
+}
+
+@Composable
+private fun SevenDaySleepPatternChart(
+    pattern: SevenDaySleepPattern,
+    today: LocalDate,
+) {
+    val sem = AppTheme.colors
+    val trackBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+    val nightTint = sem.accentSleep.copy(alpha = 0.14f)
+    val completedFill = sem.accentSleep.copy(alpha = 0.80f)
+    val activeFill = sem.accentSleep.copy(alpha = 0.35f)
+    val activeStroke = sem.accentSleep
+    val axisColor = MaterialTheme.colorScheme.onSurfaceVariant
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+        // 顶部共用 0 / 6 / 12 / 18 / 24h 刻度栏（按真实坐标对齐，不随字宽偏移）
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Spacer(Modifier.width(42.dp))
+            Canvas(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(16.dp),
+            ) {
+                val w = size.width.coerceAtLeast(1f)
+                val paint = android.graphics.Paint().apply {
+                    color = axisColor.toArgb()
+                    textSize = 10.dp.toPx()
+                    isAntiAlias = true
+                }
+                val baseline = size.height - 2.dp.toPx()
+                val ticks = listOf(0 to "0h", 6 to "6h", 12 to "12h", 18 to "18h", 24 to "24h")
+                ticks.forEach { (hour, label) ->
+                    paint.textAlign = when (hour) {
+                        0 -> android.graphics.Paint.Align.LEFT
+                        24 -> android.graphics.Paint.Align.RIGHT
+                        else -> android.graphics.Paint.Align.CENTER
+                    }
+                    val x = (hour / 24f) * w
+                    drawContext.canvas.nativeCanvas.drawText(label, x, baseline, paint)
+                }
+            }
+            Text(
+                text = "夜睡最长",
+                style = MaterialTheme.typography.labelSmall,
+                color = axisColor,
+                textAlign = TextAlign.End,
+                modifier = Modifier.width(74.dp),
+            )
+        }
+
+        // 7 天水平睡眠条（旧 -> 新）
+        pattern.rows.forEach { row ->
+            val isToday = row.date == today
+            val dateLabel = if (isToday) "今天" else "${row.date.monthValue}/${row.date.dayOfMonth}"
+            val nightLabel = when {
+                row.longestNightSleepMinutes <= 0L && row.isNightOngoing -> "统计中"
+                row.longestNightSleepMinutes <= 0L -> "无记录"
+                row.longestIncludesActive -> "${CareAnalytics.formatCompactNightDuration(row.longestNightSleepMinutes)} 暂计"
+                row.isNightOngoing -> "${CareAnalytics.formatCompactNightDuration(row.longestNightSleepMinutes)} 统计中"
+                else -> CareAnalytics.formatCompactNightDuration(row.longestNightSleepMinutes)
+            }
+            val isBest = pattern.bestNightMinutes > 0L && row.longestNightSleepMinutes == pattern.bestNightMinutes
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = dateLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = if (isToday) FontWeight.Bold else FontWeight.Normal,
+                    color = if (isToday) MaterialTheme.colorScheme.primary else axisColor,
+                    maxLines = 1,
+                    modifier = Modifier.width(42.dp),
+                )
+                Canvas(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(18.dp),
+                ) {
+                    val w = size.width.coerceAtLeast(1f)
+                    val h = size.height
+                    fun xOf(hour: Float): Float = (hour / 24f) * w
+                    val r = CornerRadius(5.dp.toPx(), 5.dp.toPx())
+
+                    drawRoundRect(color = trackBg, size = Size(w, h), cornerRadius = r)
+                    // 夜间时段底纹（与统计窗口 (D-1) 20:00 ~ D 08:00 严格一致：0–8h、20–24h）
+                    val morningFrac = CareAnalytics.NIGHT_END_HOUR / 24f
+                    val eveningStart = CareAnalytics.NIGHT_START_HOUR.toFloat()
+                    val eveningFrac = (24 - CareAnalytics.NIGHT_START_HOUR) / 24f
+                    drawRoundRect(color = nightTint, topLeft = Offset.Zero, size = Size(w * morningFrac, h), cornerRadius = r)
+                    drawRoundRect(color = nightTint, topLeft = Offset(xOf(eveningStart), 0f), size = Size(w * eveningFrac, h), cornerRadius = r)
+
+                    val padV = 2.dp.toPx()
+                    val blockH = (h - padV * 2).coerceAtLeast(4f)
+                    val blockR = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+
+                    row.completedSpans.forEach { span ->
+                        val sx = xOf(span.startHour)
+                        val ex = xOf(span.endHour)
+                        val sw = max(ex - sx, 3.dp.toPx())
+                        drawRoundRect(
+                            color = completedFill,
+                            topLeft = Offset(sx, padV),
+                            size = Size(sw, blockH),
+                            cornerRadius = blockR,
+                        )
+                    }
+                    val dash = PathEffect.dashPathEffect(floatArrayOf(6f, 4f), 0f)
+                    row.activeSpans.forEach { span ->
+                        val sx = xOf(span.startHour)
+                        val ex = xOf(span.endHour)
+                        val sw = max(ex - sx, 4.dp.toPx())
+                        drawRoundRect(
+                            color = activeFill,
+                            topLeft = Offset(sx, padV),
+                            size = Size(sw, blockH),
+                            cornerRadius = blockR,
+                        )
+                        drawRoundRect(
+                            color = activeStroke,
+                            topLeft = Offset(sx, padV),
+                            size = Size(sw, blockH),
+                            cornerRadius = blockR,
+                            style = Stroke(width = 1.2.dp.toPx(), pathEffect = dash),
+                        )
+                    }
+                }
+                Text(
+                    text = nightLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = if (isBest) FontWeight.Bold else FontWeight.Medium,
+                    color = when {
+                        isBest -> sem.accentSleep
+                        row.longestNightSleepMinutes <= 0L -> axisColor.copy(alpha = 0.7f)
+                        else -> MaterialTheme.colorScheme.onSurface
+                    },
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.width(74.dp),
+                )
+            }
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            LegendDot("已结束睡眠", completedFill)
+            LegendDot("计时中", activeFill)
+            LegendDot("夜间底纹 (${CareAnalytics.NIGHT_START_HOUR}–${CareAnalytics.NIGHT_END_HOUR}h)", nightTint)
         }
     }
 }

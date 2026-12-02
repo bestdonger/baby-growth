@@ -8,9 +8,13 @@ import androidx.room.InvalidationTracker
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import androidx.room.TypeConverter
+import androidx.room.TypeConverters
 import androidx.room.Upsert
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.family.babygrowth.data.SolidDetails
+import com.family.babygrowth.data.SolidFoodCodec
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
@@ -40,14 +44,32 @@ val MIGRATION_2_3 = object : Migration(2, 3) {
     }
 }
 
+val MIGRATION_3_4 = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE care_log ADD COLUMN solidDetails TEXT DEFAULT NULL")
+        db.execSQL("DROP INDEX IF EXISTS index_care_log_childId")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_care_log_childId_start_id ON care_log(childId, start, id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_care_log_childId_kind_start_id ON care_log(childId, kind, start, id)")
+    }
+}
+
+class BabyTypeConverters {
+    @TypeConverter
+    fun fromSolidDetails(value: SolidDetails?): String? = SolidFoodCodec.encodeToJson(value)
+
+    @TypeConverter
+    fun toSolidDetails(raw: String?): SolidDetails? = SolidFoodCodec.decodeFromJson(raw)
+}
+
 @Database(
     entities = [
         Child::class, GrowthRecord::class, VaccinationRecord::class, ChildVaccineOption::class,
         DiaryEntry::class, CareLog::class, MedicalRecord::class, Photo::class, SyncTombstone::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = true,
 )
+@TypeConverters(BabyTypeConverters::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun dao(): BabyDao
 
@@ -147,11 +169,57 @@ interface BabyDao {
     suspend fun deleteDiary(id: Long)
 
     // ---- 日常记录 ----
-    @Query("SELECT * FROM care_log WHERE childId = :childId ORDER BY start DESC LIMIT :limit")
+    @Query("SELECT * FROM care_log WHERE childId = :childId ORDER BY start DESC, id DESC LIMIT :limit")
     fun care(childId: Long, limit: Int = 2000): Flow<List<CareLog>>
 
-    @Query("SELECT * FROM care_log WHERE childId = :childId AND kind IN (:kinds) ORDER BY start DESC LIMIT :limit")
+    @Query("SELECT * FROM care_log WHERE childId = :childId AND kind IN (:kinds) ORDER BY start DESC, id DESC LIMIT :limit")
     fun careByKinds(childId: Long, kinds: List<String>, limit: Int = 2000): Flow<List<CareLog>>
+
+    @Query(
+        """SELECT * FROM care_log
+           WHERE childId = :childId
+           ORDER BY start DESC, id DESC LIMIT :limitPlusOne"""
+    )
+    fun carePageLatest(childId: Long, limitPlusOne: Int): Flow<List<CareLog>>
+
+    @Query(
+        """SELECT * FROM care_log
+           WHERE childId = :childId AND start < :beforeExclusive
+           ORDER BY start DESC, id DESC LIMIT :limitPlusOne"""
+    )
+    fun carePageBefore(childId: Long, beforeExclusive: Long, limitPlusOne: Int): Flow<List<CareLog>>
+
+    @Query(
+        """SELECT * FROM care_log
+           WHERE childId = :childId AND kind IN (:kinds)
+           ORDER BY start DESC, id DESC LIMIT :limitPlusOne"""
+    )
+    fun carePageByKindsLatest(
+        childId: Long,
+        kinds: List<String>,
+        limitPlusOne: Int,
+    ): Flow<List<CareLog>>
+
+    @Query(
+        """SELECT * FROM care_log
+           WHERE childId = :childId AND kind IN (:kinds) AND start < :beforeExclusive
+           ORDER BY start DESC, id DESC LIMIT :limitPlusOne"""
+    )
+    fun carePageByKindsBefore(
+        childId: Long,
+        kinds: List<String>,
+        beforeExclusive: Long,
+        limitPlusOne: Int,
+    ): Flow<List<CareLog>>
+
+    @Query("SELECT MIN(start) FROM care_log WHERE childId = :childId")
+    fun earliestCareStart(childId: Long): Flow<Long?>
+
+    @Query("SELECT MIN(start) FROM care_log WHERE childId = :childId AND kind IN (:kinds)")
+    fun earliestCareStartByKinds(childId: Long, kinds: List<String>): Flow<Long?>
+
+    @Query("SELECT * FROM care_log WHERE childId = :childId AND kind = 'SOLID' ORDER BY start DESC, id DESC")
+    fun allSolidLogs(childId: Long): Flow<List<CareLog>>
 
     @Query("SELECT * FROM care_log WHERE childId = :childId AND kind = 'SLEEP' AND end IS NULL ORDER BY start DESC, id DESC")
     fun activeSleep(childId: Long): Flow<List<CareLog>>

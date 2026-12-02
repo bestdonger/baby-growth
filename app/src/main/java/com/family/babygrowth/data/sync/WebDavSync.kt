@@ -541,14 +541,39 @@ class WebDavConfigStore(context: Context) {
     }
 
     fun clearProcessedCache(forceReuploadPhotos: Boolean = false) {
-        synchronized(cacheLock) {
-            val editor = sp.edit()
+        val (cfg, token) = synchronized(cacheLock) {
+            targetGeneration++
+            val editor = sp.edit().putLong(KEY_TARGET_GENERATION, targetGeneration)
             clearSyncCacheEntries(editor)
             if (forceReuploadPhotos) {
                 editor.putBoolean(KEY_FORCE_REUPLOAD_PHOTOS, true)
             }
             editor.apply()
+            _configFlow.value to SyncTargetToken(_configFlow.value.targetIdentity(), targetGeneration)
         }
+        onConfigUpdated?.invoke(cfg, token)
+    }
+
+    /** 仅文字备份恢复后：清空游标/已确认检查点以便重新读远端，但保留正常照片上传缓存且不强制重传 */
+    fun invalidateCursorsAfterTextOnlyRestore() {
+        val (cfg, token) = synchronized(cacheLock) {
+            targetGeneration++
+            sp.edit()
+                .putLong(KEY_TARGET_GENERATION, targetGeneration)
+                .remove(KEY_LAST_SYNCED_ZIP)
+                .remove(KEY_LAST_SYNCED_SIG)
+                .remove(KEY_PROCESSED_ZIPS)
+                .remove(KEY_KNOWN_HEAD_ETAGS)
+                .remove(KEY_LAST_OWN_STATE)
+                .remove(KEY_LAST_OWN_PREV_STATE)
+                .remove(KEY_LAST_LEGACY_CHECK_DAY)
+                .remove(KEY_VERIFIED_SYNC_AT)
+                .remove(KEY_VERIFIED_FINGERPRINT)
+                .remove(KEY_FORCE_REUPLOAD_PHOTOS)
+                .apply()
+            _configFlow.value to SyncTargetToken(_configFlow.value.targetIdentity(), targetGeneration)
+        }
+        onConfigUpdated?.invoke(cfg, token)
     }
 
     private fun clearSyncCacheEntries(editor: android.content.SharedPreferences.Editor) {
@@ -714,6 +739,56 @@ class WebDavSyncManager(
     /** 严格只读地计算本地同步指纹，供首页「有本地更改待同步」判断使用 */
     suspend fun computeReadOnlyLocalFingerprint(): String = withContext(Dispatchers.IO) {
         computeLocalFingerprint(backupManager.buildReadOnlyPayload())
+    }
+
+    /** 串行化本地恢复与云同步：等待或中止在途同步后再执行本地数据库恢复，杜绝交叉写库 */
+    suspend fun <T> runSerializedWithSync(block: suspend () -> T): T {
+        val staleJob = synchronized(inFlightLock) {
+            val cur = inFlight
+            inFlight = null
+            cur?.second
+        }
+        if (staleJob != null) {
+            activeCall.getAndSet(null)?.cancel()
+            staleJob.cancel(TargetChangedCancellationException())
+        }
+        return syncMutex.withLock {
+            block()
+        }
+    }
+
+    /**
+     * 应用级本地恢复入口：全程持有 syncMutex 并在 NonCancellable 中完成按模式游标失效，
+     * 避免恢复提交后与排队中的自动同步竞态或因界面退出遗漏游标重置。
+     */
+    suspend fun restoreLocalBackupFromUri(uri: android.net.Uri): Result<com.family.babygrowth.data.backup.RestoreReport> =
+        runSerializedWithSync {
+            val res = backupManager.importFromUri(uri)
+            withContext(kotlinx.coroutines.NonCancellable) {
+                res.onSuccess { report ->
+                    invalidateCursorsForRestore(report.mediaMode)
+                }
+            }
+            res
+        }
+
+    suspend fun restoreLocalBackupFromStream(input: java.io.InputStream): Result<com.family.babygrowth.data.backup.RestoreReport> =
+        runSerializedWithSync {
+            val res = backupManager.importFromStream(input)
+            withContext(kotlinx.coroutines.NonCancellable) {
+                res.onSuccess { report ->
+                    invalidateCursorsForRestore(report.mediaMode)
+                }
+            }
+            res
+        }
+
+    private fun invalidateCursorsForRestore(mediaMode: String) {
+        if (mediaMode == BackupPayload.MEDIA_MODE_TEXT_ONLY) {
+            configStore.invalidateCursorsAfterTextOnlyRestore()
+        } else {
+            configStore.clearProcessedCache(forceReuploadPhotos = true)
+        }
     }
 
     // 禁用自动跟随重定向，改由 executeSafe 逐跳校验 HTTPS / 局域网安全策略
@@ -1508,6 +1583,7 @@ class WebDavSyncManager(
                 if (isBackgroundAuto && !activeCfg.autoSyncEnabled) {
                     return@withLock SyncResult.Skipped("自动同步已关闭")
                 }
+                backupManager.recoverPendingRestoreIfNeeded()
                 if (isBackgroundAuto && activeCfg.syncOnlyWifi && !isWifiConnected()) {
                     return@withLock SyncResult.Skipped("仅在 Wi-Fi 下自动同步")
                 }

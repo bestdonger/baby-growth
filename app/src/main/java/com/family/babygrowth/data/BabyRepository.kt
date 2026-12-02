@@ -442,13 +442,34 @@ class BabyRepository(
     // ---- 日常记录 ----
     fun careLogs(childId: Long): Flow<List<CareLog>> = dao.care(childId)
     fun careLogsByKinds(childId: Long, kinds: List<String>): Flow<List<CareLog>> = dao.careByKinds(childId, kinds)
+    fun careLogsPage(
+        childId: Long,
+        kinds: List<String>?,
+        beforeExclusive: Long?,
+        limitPlusOne: Int,
+    ): Flow<List<CareLog>> = when {
+        kinds.isNullOrEmpty() && beforeExclusive == null -> dao.carePageLatest(childId, limitPlusOne)
+        kinds.isNullOrEmpty() -> dao.carePageBefore(childId, beforeExclusive!!, limitPlusOne)
+        beforeExclusive == null -> dao.carePageByKindsLatest(childId, kinds, limitPlusOne)
+        else -> dao.carePageByKindsBefore(childId, kinds, beforeExclusive, limitPlusOne)
+    }
+
+    fun earliestCareStart(childId: Long, kinds: List<String>?): Flow<Long?> =
+        if (kinds.isNullOrEmpty()) dao.earliestCareStart(childId)
+        else dao.earliestCareStartByKinds(childId, kinds)
+
+    fun allSolidLogs(childId: Long): Flow<List<CareLog>> = dao.allSolidLogs(childId)
     fun activeSleepLogs(childId: Long): Flow<List<CareLog>> = dao.activeSleep(childId)
     fun careSince(childId: Long, fromMillis: Long): Flow<List<CareLog>> = dao.careSince(childId, fromMillis)
     fun careInRange(childId: Long, fromMillis: Long, toMillis: Long): Flow<List<CareLog>> = dao.careInRange(childId, fromMillis, toMillis)
     fun latestMilk(childId: Long): Flow<CareLog?> = dao.latestMilk(childId)
     fun recentMilk(childId: Long, limit: Int = 30): Flow<List<CareLog>> = dao.recentMilk(childId, limit)
 
-    suspend fun saveCare(log: CareLog): Long {
+    suspend fun saveCare(
+        log: CareLog,
+        solidStructureEdited: Boolean = true,
+        expectedSolidRevisedAt: Long? = null,
+    ): Long {
         val now = System.currentTimeMillis()
         val isEdit = log.id != 0L
         val id = db.withTransaction {
@@ -457,7 +478,41 @@ class BabyRepository(
             if (isEdit && (existing == null || (targetSyncId.isNotBlank() && dao.tombstone(SyncTombstone.CARE, targetSyncId) != null))) {
                 return@withTransaction -1L
             }
+            val normalizedSolidDetails = if (log.kind == CareKind.SOLID) {
+                val incoming = log.solidDetails
+                val prev = existing?.solidDetails
+                if (isEdit && !solidStructureEdited) {
+                    // 仅修改时间或备注时，完整保留数据库最新结构化食材/反应，绝不因旧草稿抹掉同步新写入的观察记录
+                    prev
+                } else {
+                    if (isEdit && expectedSolidRevisedAt != null) {
+                        val storedRev = prev?.revisedAt ?: NO_SOLID_REVISION
+                        if (storedRev != expectedSolidRevisedAt && !SolidFoodCodec.contentEquals(incoming, prev)) {
+                            return@withTransaction SAVE_CARE_SOLID_CONFLICT
+                        }
+                    }
+                    when {
+                        incoming != null -> {
+                            val sanitized = SolidFoodCodec.sanitize(incoming)
+                            val changed = !SolidFoodCodec.contentEquals(sanitized, prev)
+                            val effectiveRev = when {
+                                changed -> maxOf(now, (prev?.revisedAt ?: 0L) + 1L)
+                                prev != null && prev.revisedAt > 0L -> prev.revisedAt
+                                sanitized.revisedAt > 0L -> sanitized.revisedAt
+                                else -> now
+                            }
+                            sanitized.copy(revisedAt = effectiveRev)
+                        }
+                        // 仅当用户显式修改结构并清空时，才写入带更高 revisedAt 的空结构墓碑防旧结构复活
+                        prev != null -> SolidDetails(items = emptyList(), reaction = null, revisedAt = maxOf(now, prev.revisedAt + 1L))
+                        else -> null
+                    }
+                }
+            } else {
+                null
+            }
             val stamped = log.copy(
+                solidDetails = normalizedSolidDetails,
                 syncId = newSyncId(targetSyncId),
                 updatedAt = now,
             )
@@ -560,4 +615,9 @@ class BabyRepository(
 
     fun <T> forActiveChild(block: (Child) -> Flow<T>, empty: T): Flow<T> =
         activeChild.flatMapLatest { child -> if (child == null) flowOf(empty) else block(child) }
+
+    companion object {
+        const val SAVE_CARE_SOLID_CONFLICT: Long = -2L
+        const val NO_SOLID_REVISION: Long = -1L
+    }
 }

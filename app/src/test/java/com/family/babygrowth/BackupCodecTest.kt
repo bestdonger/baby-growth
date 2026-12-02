@@ -2,6 +2,13 @@ package com.family.babygrowth
 
 import com.family.babygrowth.data.backup.BackupCodec
 import com.family.babygrowth.data.backup.BackupPayload
+import com.family.babygrowth.data.backup.PendingRestoreMarker
+import com.family.babygrowth.data.backup.RestorePhotoSwapJournal
+import com.family.babygrowth.data.backup.StorageBudgetPolicy
+import com.family.babygrowth.data.CareKind
+import com.family.babygrowth.data.SolidDetails
+import com.family.babygrowth.data.SolidFoodItem
+import com.family.babygrowth.data.SolidReaction
 import com.family.babygrowth.data.db.CareLog
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.db.ChildVaccineOption
@@ -12,11 +19,19 @@ import com.family.babygrowth.data.db.Photo
 import com.family.babygrowth.data.db.VaccinationRecord
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.Random
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.io.path.createTempDirectory
@@ -187,11 +202,108 @@ class BackupCodecTest {
                 Photo(id = 1, ownerType = Photo.DIARY, ownerId = 1, path = "photos/p1.jpg", sort = 0),
             ),
             avatarPath = "photos/avatar.jpg",
+        ).copy(
+            careLogs = listOf(
+                CareLog(
+                    id = 1,
+                    childId = 1,
+                    kind = CareKind.SOLID,
+                    start = 1700000000000L,
+                    end = 1700000000000L,
+                    note = "蛋黄泥",
+                    solidDetails = SolidDetails(
+                        items = listOf(SolidFoodItem("蛋黄", true)),
+                        reaction = SolidReaction.RASH,
+                        revisedAt = 1700000001000L,
+                    ),
+                )
+            )
         )
         val gz = BackupCodec.encodePayloadGzip(payload)
         assertTrue(gz.size < 2048)
         val decoded = BackupCodec.decodePayloadGzip(ByteArrayInputStream(gz))
-        assertEquals(payload, decoded)
+        // 云端同步维持协议版本 2（确保家庭内尚未升级的 v3.5 客户端不会拒收 state.json.gz），同时 v3.6 完整还原 solidDetails
+        assertEquals(BackupPayload.CLOUD_SYNC_VERSION, decoded.version)
+        assertEquals(payload.careLogs, decoded.careLogs)
+        assertEquals(payload.copy(version = BackupPayload.CLOUD_SYNC_VERSION), decoded)
+    }
+
+    @Test
+    fun writeZipEnforcesMaxEntriesBoundaryMatchingExtractor() {
+        val srcDir = createTempDirectory("backup_entries").toFile()
+        try {
+            val photoDir = File(srcDir, "photos").apply { mkdirs() }
+            (1..3).forEach { File(photoDir, "p$it.jpg").writeBytes(byteArrayOf(it.toByte())) }
+            val twoPhotos = samplePayload(
+                (1..2).map { Photo(id = it.toLong(), ownerType = Photo.DIARY, ownerId = 1, path = "photos/p$it.jpg", sort = it) }
+            )
+            // data.json + 2 photos = 3 entries，刚好允许
+            val ok = BackupCodec.writeZip(twoPhotos, { File(srcDir, it) }, ByteArrayOutputStream(), maxEntries = 3)
+            assertEquals(2, ok.writtenPhotos)
+
+            val threePhotos = samplePayload(
+                (1..3).map { Photo(id = it.toLong(), ownerType = Photo.DIARY, ownerId = 1, path = "photos/p$it.jpg", sort = it) }
+            )
+            // data.json + 3 photos = 4 > 3，必须在导出阶段直接拒绝
+            try {
+                BackupCodec.writeZip(threePhotos, { File(srcDir, it) }, ByteArrayOutputStream(), maxEntries = 3)
+                fail("Export must reject entry count exceeding maxEntries")
+            } catch (e: IllegalArgumentException) {
+                assertTrue(e.message.orEmpty().contains("上限"))
+            }
+        } finally {
+            srcDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun restorePhotoSwapJournalPreservesOmittedPhotosAndRecoversCrashPoints() {
+        val root = createTempDirectory("restore_journal_test").toFile()
+        try {
+            val liveDir = File(root, "photos").apply { mkdirs() }
+            File(liveDir, "local_only.jpg").writeBytes(byteArrayOf(11, 22, 33))
+            File(liveDir, "old_pic.jpg").writeBytes(byteArrayOf(1, 2, 3))
+
+            // 1. omittedPhotos 若在本机仍存在，FULL 恢复前必须保留到 staged/photos，未命中则如实报告
+            val stagedRoot1 = File(root, "${RestorePhotoSwapJournal.STAGED_PREFIX}1").apply { mkdirs() }
+            val stagedPhotos1 = File(stagedRoot1, "photos").apply { mkdirs() }
+            File(stagedPhotos1, "in_zip.jpg").writeBytes(byteArrayOf(7, 8, 9))
+            val pres = RestorePhotoSwapJournal.preserveOmittedLocalPhotos(
+                referencedPaths = listOf("photos/in_zip.jpg", "photos/local_only.jpg", "photos/truly_missing.jpg"),
+                stagedPhotosDir = stagedPhotos1,
+                livePhotoResolver = { File(root, it) },
+            )
+            assertEquals(1, pres.preservedCount)
+            assertEquals(listOf("photos/truly_missing.jpg"), pres.unresolvedPaths)
+            assertArrayEquals(byteArrayOf(11, 22, 33), File(stagedPhotos1, "local_only.jpg").readBytes())
+
+            // 2. 模拟 DB 提交前进程被杀（currentSig != expectedSig）：live 保持原样，staging 与 marker 清理
+            RestorePhotoSwapJournal.writeMarker(
+                root,
+                PendingRestoreMarker(stagedRoot1.name, "${RestorePhotoSwapJournal.OLD_PHOTOS_PREFIX}1", "SIG_NEW"),
+            )
+            assertTrue(RestorePhotoSwapJournal.recoverPendingIfNeeded(root) { "SIG_OLD" })
+            assertTrue(File(liveDir, "old_pic.jpg").exists())
+            assertFalse(File(liveDir, "in_zip.jpg").exists())
+            assertFalse(RestorePhotoSwapJournal.markerFile(root).exists())
+            assertFalse(stagedRoot1.exists())
+
+            // 3. 模拟 DB 提交后、目录切换前进程被杀（currentSig == expectedSig）：重启自动前滚完成切换
+            val stagedRoot2 = File(root, "${RestorePhotoSwapJournal.STAGED_PREFIX}2").apply { mkdirs() }
+            val stagedPhotos2 = File(stagedRoot2, "photos").apply { mkdirs() }
+            File(stagedPhotos2, "new_after_commit.jpg").writeBytes(byteArrayOf(42, 43))
+            RestorePhotoSwapJournal.writeMarker(
+                root,
+                PendingRestoreMarker(stagedRoot2.name, "${RestorePhotoSwapJournal.OLD_PHOTOS_PREFIX}2", "SIG_COMMITTED"),
+            )
+            assertTrue(RestorePhotoSwapJournal.recoverPendingIfNeeded(root) { "SIG_COMMITTED" })
+            assertArrayEquals(byteArrayOf(42, 43), File(liveDir, "new_after_commit.jpg").readBytes())
+            assertFalse(File(liveDir, "old_pic.jpg").exists())
+            assertFalse(RestorePhotoSwapJournal.markerFile(root).exists())
+            assertFalse(stagedRoot2.exists())
+        } finally {
+            root.deleteRecursively()
+        }
     }
 
     @Test(expected = IllegalArgumentException::class)
@@ -199,5 +311,222 @@ class BackupCodecTest {
         val payload = samplePayload(emptyList())
         val gz = BackupCodec.encodePayloadGzip(payload)
         BackupCodec.decodePayloadGzip(ByteArrayInputStream(gz), maxBytes = 64)
+    }
+
+    @Test
+    fun storageBudgetPolicyReservesHeadroomAndRejectsLowSpace() {
+        // 100 MiB 可用空间不足 128 + 32 = 160 MiB 安全余量，预算必须为 0
+        assertEquals(0L, StorageBudgetPolicy.computeExtractBudgetBytes(100L * 1024 * 1024))
+        assertFalse(StorageBudgetPolicy.hasMinimumHeadroom(100L * 1024 * 1024))
+
+        // 10 GiB 可用空间：预留 max(128 MiB, 5%=512 MiB) + 32 MiB = 544 MiB，剩余 ~9.47 GiB 突破 512 MiB 上限
+        val tenGiB = 10L * 1024 * 1024 * 1024
+        val budget = StorageBudgetPolicy.computeExtractBudgetBytes(tenGiB)
+        assertTrue(budget > 8L * 1024 * 1024 * 1024)
+        assertTrue(StorageBudgetPolicy.hasMinimumHeadroom(tenGiB))
+        assertTrue((StorageBudgetPolicy.computeExportBudgetBytes(tenGiB) ?: 0L) > 8L * 1024 * 1024 * 1024)
+        assertEquals(0L, StorageBudgetPolicy.computeExportBudgetBytes(100L * 1024 * 1024))
+        assertEquals(null, StorageBudgetPolicy.computeExportBudgetBytes(null))
+    }
+
+    @Test
+    fun textOnlyBackupOmitsPhotoFilesKeepsMetadataAndCloudGzipRejectsTextOnly() {
+        val srcDir = createTempDirectory("backup_textonly_src").toFile()
+        val stagingDir = createTempDirectory("backup_textonly_stage").toFile()
+        try {
+            val photoDir = File(srcDir, "photos").apply { mkdirs() }
+            File(photoDir, "p1.jpg").writeBytes(byteArrayOf(1, 2, 3, 4))
+            val payload = samplePayload(
+                photos = listOf(Photo(id = 1, ownerType = Photo.DIARY, ownerId = 1, path = "photos/p1.jpg", sort = 0)),
+            )
+
+            val out = ByteArrayOutputStream()
+            val report = BackupCodec.writeZip(payload, { File(srcDir, it) }, out, includePhotos = false)
+            assertEquals(BackupPayload.MEDIA_MODE_TEXT_ONLY, report.mediaMode)
+            assertEquals(0, report.writtenPhotos)
+            assertTrue(report.missingPhotos.isEmpty())
+
+            val staged = BackupCodec.extractZipToStaging(ByteArrayInputStream(out.toByteArray()), stagingDir)
+            assertEquals(BackupPayload.MEDIA_MODE_TEXT_ONLY, staged.payload.mediaMode)
+            assertEquals(0, staged.extractedPhotoCount)
+            assertEquals(1, staged.payload.photos.size)
+
+            // 仅文字包若被恶意塞入 photos/* 条目必须拒绝
+            val tampered = ByteArrayOutputStream()
+            ZipOutputStream(tampered).use { zos ->
+                zos.putNextEntry(ZipEntry("data.json"))
+                val txt = """
+                    {
+                      "version": 3, "exportedAt": 1700000000000, "mediaMode": "TEXT_ONLY",
+                      "children": [{"id": 1, "name": "宝", "gender": "F", "birthDay": 20400}],
+                      "growth": [], "vaccinations": [], "vaccineOptions": [], "diary": [], "careLogs": [], "medical": [],
+                      "photos": [{"id": 1, "ownerType": "DIARY", "ownerId": 1, "path": "photos/p1.jpg", "sort": 0}]
+                    }
+                """.trimIndent()
+                zos.write(txt.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("photos/p1.jpg"))
+                zos.write(byteArrayOf(1, 2, 3))
+                zos.closeEntry()
+            }
+            val tamperDir = createTempDirectory("tamper").toFile()
+            try {
+                BackupCodec.extractZipToStaging(ByteArrayInputStream(tampered.toByteArray()), tamperDir)
+                fail("TEXT_ONLY zip containing photos/* must be rejected")
+            } catch (_: IllegalArgumentException) {
+                // expected
+            } finally {
+                tamperDir.deleteRecursively()
+            }
+
+            // 云端同步 gzip 解码拒绝 TEXT_ONLY
+            val textOnlyGzip = ByteArrayOutputStream().apply {
+                java.util.zip.GZIPOutputStream(this).use { gzos ->
+                    val raw = """
+                        {
+                          "version": 3, "exportedAt": 1700000000000, "mediaMode": "TEXT_ONLY",
+                          "children": [], "growth": [], "vaccinations": [], "vaccineOptions": [],
+                          "diary": [], "careLogs": [], "medical": [], "photos": []
+                        }
+                    """.trimIndent()
+                    gzos.write(raw.toByteArray(Charsets.UTF_8))
+                }
+            }.toByteArray()
+            try {
+                BackupCodec.decodePayloadGzip(ByteArrayInputStream(textOnlyGzip))
+                fail("Cloud gzip decoder must reject TEXT_ONLY payload")
+            } catch (_: IllegalArgumentException) {
+                // expected
+            }
+        } finally {
+            srcDir.deleteRecursively()
+            stagingDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun extractAbortsSafelyWhenFreeSpaceDropsMidRestore() {
+        val srcDir = createTempDirectory("backup_drop_src").toFile()
+        val stagingDir = createTempDirectory("backup_drop_stage").toFile()
+        try {
+            val photoDir = File(srcDir, "photos").apply { mkdirs() }
+            // 写 1 个 17 MiB 文件，跨过 16 MiB 复检阈值
+            val size = 17 * 1024 * 1024
+            val chunk = ByteArray(64 * 1024) { idx -> (idx * 31).toByte() }
+            FileOutputStream(File(photoDir, "p1.jpg")).use { fos ->
+                var rem = size
+                while (rem > 0) {
+                    val n = minOf(rem, chunk.size)
+                    fos.write(chunk, 0, n)
+                    rem -= n
+                }
+            }
+            val payload = samplePayload(
+                photos = listOf(Photo(id = 1, ownerType = Photo.DIARY, ownerId = 1, path = "photos/p1.jpg", sort = 0)),
+            )
+            val zipFile = File(srcDir, "out.zip")
+            BufferedOutputStream(FileOutputStream(zipFile)).use { bos ->
+                BackupCodec.writeZip(payload, { File(srcDir, it) }, bos, maxPhotoBytes = 25L * 1024 * 1024)
+            }
+
+            var calls = 0
+            try {
+                BufferedInputStream(FileInputStream(zipFile)).use { bis ->
+                    BackupCodec.extractZipToStaging(
+                        input = bis,
+                        stagingRoot = stagingDir,
+                        availableSpaceProvider = {
+                            calls++
+                            if (calls == 1) 2L * 1024 * 1024 * 1024 else 50L * 1024 * 1024 // 第 2 次复检模拟空间告急
+                        },
+                    )
+                }
+                fail("Should abort when headroom drops mid-extraction")
+            } catch (e: IllegalArgumentException) {
+                assertTrue(e.message.orEmpty().contains("空间"))
+            }
+        } finally {
+            srcDir.deleteRecursively()
+            stagingDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun streamingBackupAndRestoreExceeds512MiBCapWithSha256Integrity() {
+        val workDir = createTempDirectory("backup_560mib_stress").toFile()
+        try {
+            val photoDir = File(workDir, "src/photos").apply { mkdirs() }
+            val stagingDir = File(workDir, "stage").apply { mkdirs() }
+            val zipFile = File(workDir, "full_560mib.zip")
+
+            // 28 个 20 MiB 不可压缩伪随机文件 = 560 MiB（严格大于旧 512 MiB 硬上限）
+            val fileCount = 28
+            val eachBytes = 20 * 1024 * 1024
+            val baseBlock = ByteArray(64 * 1024).also { Random(20261203L).nextBytes(it) }
+            val expectedHashes = mutableMapOf<String, ByteArray>()
+            val photos = mutableListOf<Photo>()
+
+            for (i in 1..fileCount) {
+                val fileName = "big_%02d.jpg".format(i)
+                val relPath = "photos/$fileName"
+                val file = File(photoDir, fileName)
+                val md = MessageDigest.getInstance("SHA-256")
+                BufferedOutputStream(FileOutputStream(file), 64 * 1024).use { bos ->
+                    var rem = eachBytes
+                    var blockIdx = 0
+                    while (rem > 0) {
+                        val n = minOf(rem, baseBlock.size)
+                        // 修改首尾字节确保每个文件与每块内容各不相同且无法跨文件合并
+                        baseBlock[0] = (i and 0xFF).toByte()
+                        baseBlock[1] = (blockIdx and 0xFF).toByte()
+                        bos.write(baseBlock, 0, n)
+                        md.update(baseBlock, 0, n)
+                        rem -= n
+                        blockIdx++
+                    }
+                }
+                expectedHashes[fileName] = md.digest()
+                photos += Photo(id = i.toLong(), ownerType = Photo.DIARY, ownerId = 1, path = relPath, sort = i)
+            }
+
+            val payload = samplePayload(photos = photos)
+            val report = BufferedOutputStream(FileOutputStream(zipFile), 64 * 1024).use { bos ->
+                BackupCodec.writeZip(
+                    payload = payload,
+                    photoReader = { File(workDir, "src/$it") },
+                    output = bos,
+                    includePhotos = true,
+                )
+            }
+            assertEquals(fileCount, report.writtenPhotos)
+            assertTrue("Total written bytes should exceed 512 MiB", report.totalBytesWritten > 512L * 1024 * 1024)
+
+            val staged = BufferedInputStream(FileInputStream(zipFile), 64 * 1024).use { bis ->
+                BackupCodec.extractZipToStaging(
+                    input = bis,
+                    stagingRoot = stagingDir,
+                    availableSpaceProvider = { 10L * 1024 * 1024 * 1024 },
+                )
+            }
+            assertEquals(fileCount, staged.extractedPhotoCount)
+            assertEquals(payload, staged.payload)
+
+            val verifyBuf = ByteArray(64 * 1024)
+            expectedHashes.forEach { (fileName, expectedSha) ->
+                val extracted = File(staged.stagedPhotosDir, fileName)
+                assertEquals(eachBytes.toLong(), extracted.length())
+                val md = MessageDigest.getInstance("SHA-256")
+                BufferedInputStream(FileInputStream(extracted), 64 * 1024).use { bis ->
+                    while (true) {
+                        val n = bis.read(verifyBuf)
+                        if (n <= 0) break
+                        md.update(verifyBuf, 0, n)
+                    }
+                }
+                assertArrayEquals("SHA-256 mismatch for $fileName", expectedSha, md.digest())
+            }
+        } finally {
+            workDir.deleteRecursively()
+        }
     }
 }

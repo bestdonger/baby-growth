@@ -1,5 +1,6 @@
 package com.family.babygrowth.ui.care
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -33,15 +35,20 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,20 +60,33 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.family.babygrowth.AppContainer
+import com.family.babygrowth.data.BabyRepository
 import com.family.babygrowth.data.CareKind
 import com.family.babygrowth.data.CareQuickHelper
 import com.family.babygrowth.data.CareTimeHelper
 import com.family.babygrowth.data.Formatters
+import com.family.babygrowth.data.SolidDetails
+import com.family.babygrowth.data.SolidFoodCodec
+import com.family.babygrowth.data.SolidFoodItem
+import com.family.babygrowth.data.SolidFoodLedger
+import com.family.babygrowth.data.SolidFoodPresets
+import com.family.babygrowth.data.SolidReaction
 import com.family.babygrowth.data.db.CareLog
 import com.family.babygrowth.data.db.Child
+import com.family.babygrowth.ui.components.AppDatePickerDialog
 import com.family.babygrowth.ui.components.DateTimePickerField
 import com.family.babygrowth.ui.components.EmptyPlaceholder
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.components.rememberCurrentDate
 import com.family.babygrowth.ui.theme.AppTheme
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.LocalDate
@@ -89,48 +109,127 @@ fun CareScreen(
     onBack: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val lifecycleOwner = LocalLifecycleOwner.current
     val today = rememberCurrentDate()
+    val zone = ZoneId.systemDefault()
+    val listState = rememberLazyListState()
     var filter by rememberSaveable(child.id) { mutableStateOf(CareFilter.ALL) }
+    var jumpDateEpochDay by rememberSaveable(child.id) { mutableStateOf<Long?>(null) }
+    var visibleLimit by rememberSaveable(child.id) { mutableIntStateOf(CareHistoryHelper.DEFAULT_PAGE_SIZE) }
+    var showJumpDatePicker by remember { mutableStateOf(false) }
+    var showSolidLedger by remember { mutableStateOf(false) }
+
+    val jumpDate = jumpDateEpochDay?.let(LocalDate::ofEpochDay)
+    val beforeExclusive = remember(jumpDate, zone) { CareHistoryHelper.beforeExclusiveMillis(jumpDate, zone) }
+    val pageQueryKey = remember(child.id, filter, beforeExclusive) { Triple(child.id, filter, beforeExclusive) }
+    val earliestQueryKey = remember(child.id, filter) { child.id to filter }
+
     val activeSleepFlow = remember(child.id) { container.repo.activeSleepLogs(child.id) }
-    val filteredLogsFlow = remember(child.id, filter) {
-        val kinds = filter.kinds
-        if (kinds == null) container.repo.careLogs(child.id)
-        else container.repo.careLogsByKinds(child.id, kinds)
+    val pageLogsFlow = remember(child.id, filter, beforeExclusive, visibleLimit) {
+        container.repo.careLogsPage(
+            childId = child.id,
+            kinds = filter.kinds,
+            beforeExclusive = beforeExclusive,
+            limitPlusOne = visibleLimit + 1,
+        ).map { pageQueryKey to it }
+    }
+    val earliestStartFlow = remember(child.id, filter) {
+        container.repo.earliestCareStart(child.id, filter.kinds).map { earliestQueryKey to it }
+    }
+    val allSolidFlow = remember(child.id) {
+        container.repo.allSolidLogs(child.id).map { child.id to it }
     }
     val recentMilkFlow = remember(child.id) { container.repo.recentMilk(child.id, 30) }
+
     val rawActiveSleep by activeSleepFlow.collectAsState(initial = emptyList())
-    val rawFilteredLogs by filteredLogsFlow.collectAsState(initial = emptyList())
+    val rawPageEmission by pageLogsFlow.collectAsState(initial = null)
+    val rawEarliestEmission by earliestStartFlow.collectAsState(initial = null)
+    val rawSolidEmission by allSolidFlow.collectAsState(initial = null)
     val rawRecentMilk by recentMilkFlow.collectAsState(initial = emptyList())
+
+    // 同一查询键下加载更多时保留当前前缀避免闪烁；切换宝宝/分类/日期直达时严格隔离旧数据
+    var stablePageRows by remember(pageQueryKey) { mutableStateOf<List<CareLog>?>(null) }
+    if (rawPageEmission != null && rawPageEmission!!.first == pageQueryKey) {
+        stablePageRows = rawPageEmission!!.second
+    }
+    val isPageLoading = stablePageRows == null
+    val earliestStart = if (rawEarliestEmission?.first == earliestQueryKey) rawEarliestEmission!!.second else null
+    val solidHistoryLoaded = rawSolidEmission?.first == child.id
+    val allSolidLogs = remember(rawSolidEmission, child.id) {
+        if (rawSolidEmission?.first == child.id) {
+            rawSolidEmission!!.second.filter { it.childId == child.id && it.kind == CareKind.SOLID }
+        } else {
+            emptyList()
+        }
+    }
+
     val activeSleepTimers = remember(rawActiveSleep, child.id) {
         rawActiveSleep.filter { it.childId == child.id && it.end == null && it.kind == CareKind.SLEEP }
     }
-    val filteredLogs = remember(rawFilteredLogs, child.id, filter) {
-        val kinds = filter.kinds
-        rawFilteredLogs.filter { it.childId == child.id && (kinds == null || it.kind in kinds) }
+    val pageSlice = remember(stablePageRows, child.id, filter, visibleLimit, jumpDate, beforeExclusive, zone) {
+        CareHistoryHelper.slicePage(
+            rawRows = stablePageRows.orEmpty(),
+            expectedChildId = child.id,
+            kinds = filter.kinds,
+            visibleLimit = visibleLimit,
+            jumpDate = jumpDate,
+            zone = zone,
+            beforeExclusive = beforeExclusive,
+        )
+    }
+    val solidLedger = remember(allSolidLogs) { SolidFoodLedger.build(allSolidLogs) }
+    val firstMonthDate = remember(earliestStart, today, zone) {
+        CareHistoryHelper.firstMonthJumpDate(earliestStart, today, zone)
     }
     val recentMilk = remember(rawRecentMilk, child.id) { rawRecentMilk.filter { it.childId == child.id } }
     val topMilkAmounts = remember(recentMilk) { CareQuickHelper.topThreeMilkAmounts(recentMilk) }
     val nextBreastSide = remember(recentMilk) { CareQuickHelper.nextBreastSide(recentMilk) }
 
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(activeSleepTimers.isNotEmpty()) {
-        while (activeSleepTimers.isNotEmpty()) {
-            nowMillis = System.currentTimeMillis()
-            delay(1000)
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                nowMillis = System.currentTimeMillis()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(activeSleepTimers.size) {
+        nowMillis = System.currentTimeMillis()
+        if (activeSleepTimers.isNotEmpty()) {
+            while (true) {
+                delay(1000)
+                nowMillis = System.currentTimeMillis()
+            }
+        } else {
+            // 无活跃计时器时在 08:00 夜间结算边界与 00:00 跨日边界自动刷新时钟，避免「统计中」停滞
+            while (true) {
+                val cur = System.currentTimeMillis()
+                nowMillis = cur
+                val zdt = Instant.ofEpochMilli(cur).atZone(zone)
+                val todayEight = CareAnalytics.localClockToEpochMillis(zdt.toLocalDate(), CareAnalytics.NIGHT_END_HOUR, 0, zone)
+                val nextMidnight = zdt.toLocalDate().plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+                val nextTarget = if (cur < todayEight) todayEight else nextMidnight
+                val waitMs = (nextTarget - cur + 500L).coerceIn(1_000L, 60_000L * 15L)
+                delay(waitMs)
+            }
         }
     }
 
     var sheetKind by remember(child.id, initialDialog) { mutableStateOf(initialDialog) }
     var editingLog by remember(child.id) { mutableStateOf<CareLog?>(null) }
 
-    val groupedByDay = remember(filteredLogs) {
-        filteredLogs.groupBy {
-            Instant.ofEpochMilli(it.start).atZone(ZoneId.systemDefault()).toLocalDate()
+    val groupedByDay = remember(pageSlice.items, zone) {
+        pageSlice.items.groupBy {
+            Instant.ofEpochMilli(it.start).atZone(zone).toLocalDate()
         }.entries.toList()
     }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = { Text("${child.name}的日常记录") },
@@ -144,6 +243,7 @@ fun CareScreen(
         },
     ) { innerPadding ->
         LazyColumn(
+            state = listState,
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.fillMaxSize().padding(innerPadding),
@@ -269,21 +369,127 @@ fun CareScreen(
                     CareFilter.entries.forEach { f ->
                         FilterChip(
                             selected = filter == f,
-                            onClick = { filter = f },
+                            onClick = {
+                                if (filter != f) {
+                                    filter = f
+                                    visibleLimit = CareHistoryHelper.DEFAULT_PAGE_SIZE
+                                }
+                            },
                             label = { Text(f.label, style = MaterialTheme.typography.labelMedium) },
                         )
                     }
                 }
             }
 
-            if (groupedByDay.isEmpty()) {
+            // 历史直达与辅食排敏台账工具栏
+            item(key = "history_bar") {
+                val sem = AppTheme.colors
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        FilterChip(
+                            selected = jumpDate != null,
+                            onClick = { showJumpDatePicker = true },
+                            label = {
+                                Text(
+                                    jumpDate?.let { "直达 ${Formatters.date(it)}" } ?: "按日期直达",
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            },
+                        )
+                        if (firstMonthDate != null) {
+                            FilterChip(
+                                selected = jumpDate == firstMonthDate,
+                                onClick = {
+                                    jumpDateEpochDay = firstMonthDate.toEpochDay()
+                                    visibleLimit = CareHistoryHelper.DEFAULT_PAGE_SIZE
+                                },
+                                label = { Text("首个记录月", style = MaterialTheme.typography.labelMedium) },
+                            )
+                        }
+                        Surface(
+                            onClick = { showSolidLedger = true },
+                            shape = RoundedCornerShape(10.dp),
+                            color = sem.accentSolidBg,
+                        ) {
+                            Text(
+                                text = if (solidLedger.foods.isNotEmpty()) {
+                                    "辅食台账 (${solidLedger.foods.size}种)"
+                                } else {
+                                    "辅食台账"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = sem.accentSolid,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+
+                    if (jumpDate != null) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "正在查看 ${Formatters.date(jumpDate)} 及更早记录",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    if (!pageSlice.jumpDateHasRecords && pageSlice.items.isNotEmpty()) {
+                                        Text(
+                                            text = "当天暂无${if (filter == CareFilter.ALL) "" else filter.label}记录，已展示更早记录",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                TextButton(
+                                    onClick = {
+                                        jumpDateEpochDay = null
+                                        visibleLimit = CareHistoryHelper.DEFAULT_PAGE_SIZE
+                                    },
+                                ) {
+                                    Text("回到最新")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (isPageLoading) {
+                item(key = "loading") {
+                    Text(
+                        text = "正在加载记录…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                    )
+                }
+            } else if (groupedByDay.isEmpty()) {
                 item(key = "empty") {
                     EmptyPlaceholder(
-                        title = if (filter == CareFilter.ALL) "还没有日常记录" else "暂无「${filter.label}」记录",
-                        subtitle = if (filter == CareFilter.ALL) {
-                            "点上方按钮可以快速记录母乳、奶粉、睡眠、辅食和换尿布。"
-                        } else {
-                            "切换到「全部」或点上方按钮新增一条${filter.label}记录。"
+                        title = when {
+                            jumpDate != null -> "${Formatters.date(jumpDate)} 及之前暂无记录"
+                            filter == CareFilter.ALL -> "还没有日常记录"
+                            else -> "暂无「${filter.label}」记录"
+                        },
+                        subtitle = when {
+                            jumpDate != null -> "点上方「回到最新」恢复查看全部最新记录，或改选其他日期。"
+                            filter == CareFilter.ALL -> "点上方按钮可以快速记录母乳、奶粉、睡眠、辅食和换尿布。"
+                            else -> "切换到「全部」或点上方按钮新增一条${filter.label}记录。"
                         },
                     )
                 }
@@ -308,8 +514,61 @@ fun CareScreen(
                         )
                     }
                 }
+
+                item(key = "history_footer") {
+                    if (pageSlice.hasMore) {
+                        OutlinedButton(
+                            onClick = { visibleLimit += CareHistoryHelper.DEFAULT_PAGE_SIZE },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                        ) {
+                            Text("加载更早记录（已显示 ${pageSlice.items.size} 条）")
+                        }
+                    } else {
+                        Text(
+                            text = if (jumpDate != null) {
+                                "已显示 ${Formatters.date(jumpDate)} 及之前全部 ${pageSlice.items.size} 条记录"
+                            } else {
+                                "已显示全部 ${pageSlice.items.size} 条记录"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        )
+                    }
+                }
             }
         }
+    }
+
+    if (showJumpDatePicker) {
+        AppDatePickerDialog(
+            initialDate = jumpDate ?: today,
+            onDismiss = { showJumpDatePicker = false },
+            onConfirm = { selected ->
+                jumpDateEpochDay = selected.toEpochDay()
+                visibleLimit = CareHistoryHelper.DEFAULT_PAGE_SIZE
+                showJumpDatePicker = false
+            },
+        )
+    }
+
+    if (showSolidLedger) {
+        SolidFoodLedgerSheet(
+            snapshot = solidLedger,
+            onEditMeal = { meal ->
+                showSolidLedger = false
+                editingLog = meal
+                sheetKind = CareKind.SOLID
+            },
+            onAddSolidMeal = {
+                showSolidLedger = false
+                editingLog = null
+                sheetKind = CareKind.SOLID
+            },
+            onDismiss = { showSolidLedger = false },
+        )
     }
 
     sheetKind?.let { kind ->
@@ -320,6 +579,8 @@ fun CareScreen(
             suggestedMilkAmounts = topMilkAmounts,
             defaultBreastSide = nextBreastSide,
             hasActiveSleepTimer = activeSleepTimers.isNotEmpty(),
+            existingSolidLogs = allSolidLogs,
+            solidHistoryLoaded = solidHistoryLoaded,
             onDismiss = {
                 sheetKind = null
                 editingLog = null
@@ -329,6 +590,20 @@ fun CareScreen(
                     container.repo.saveCare(log)
                     sheetKind = null
                     editingLog = null
+                }
+            },
+            onSaveSolid = { log, structureEdited, expectedSolidRevisedAt ->
+                scope.launch {
+                    val savedId = container.repo.saveCare(
+                        log = log,
+                        solidStructureEdited = structureEdited,
+                        expectedSolidRevisedAt = expectedSolidRevisedAt,
+                    )
+                    sheetKind = null
+                    editingLog = null
+                    if (savedId == BabyRepository.SAVE_CARE_SOLID_CONFLICT) {
+                        snackbarHostState.showSnackbar("该辅食记录刚被家人同步更新，请重新打开查看后再修改")
+                    }
                 }
             },
         )
@@ -358,6 +633,7 @@ private fun QuickCareButton(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CareLogCard(
     log: CareLog,
@@ -371,6 +647,9 @@ private fun CareLogCard(
         CareKind.SOLID -> sem.accentSolid to sem.accentSolidBg
         else -> sem.accentMilk to sem.accentMilkBg
     }
+    val solidClean = remember(log.solidDetails) { log.solidDetails?.let(SolidFoodCodec::sanitize) }
+    val solidItems = solidClean?.items.orEmpty()
+    val solidReaction = solidClean?.reaction
     val detail = buildString {
         if (log.side != null) append(CareKind.sideLabel(log.side)).append(" · ")
         if (log.amountMl != null) append("${log.amountMl} ml · ")
@@ -396,10 +675,27 @@ private fun CareLogCard(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
         ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     StatusBadge(text = CareKind.label(log.kind), fg = accent, bg = badgeBg)
                     Text(Formatters.time(log.start), style = MaterialTheme.typography.titleSmall)
+                    if (log.kind == CareKind.SOLID && solidReaction != null) {
+                        val isAdverse = SolidReaction.isAdverse(solidReaction)
+                        val fg = if (isAdverse) sem.statusOverdue else sem.statusDone
+                        val bg = if (isAdverse) sem.statusOverdueBg else sem.statusDoneBg
+                        StatusBadge(text = SolidReaction.label(solidReaction), fg = fg, bg = bg)
+                    }
+                }
+                if (log.kind == CareKind.SOLID && solidItems.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        solidItems.forEach { item ->
+                            val tag = if (item.firstTry) "${item.name} · 首次" else item.name
+                            StatusBadge(text = tag, fg = sem.accentSolid, bg = sem.accentSolidBg)
+                        }
+                    }
                 }
                 if (detail.isNotBlank()) {
                     Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -421,8 +717,11 @@ internal fun CareAddSheet(
     suggestedMilkAmounts: List<Int> = CareQuickHelper.DEFAULT_MILK_AMOUNTS,
     defaultBreastSide: String = "L",
     hasActiveSleepTimer: Boolean = false,
+    existingSolidLogs: List<CareLog> = emptyList(),
+    solidHistoryLoaded: Boolean = true,
     onDismiss: () -> Unit,
     onSave: (CareLog) -> Unit,
+    onSaveSolid: ((log: CareLog, structureEdited: Boolean, expectedSolidRevisedAt: Long?) -> Unit)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val isEditing = editing != null
@@ -448,6 +747,25 @@ internal fun CareAddSheet(
     }
     var diaperType by remember(editing) { mutableStateOf(editing?.diaper ?: "WET") }
     var note by remember(editing) { mutableStateOf(editing?.note ?: "") }
+    var solidItems by remember(editing, kind) {
+        mutableStateOf(
+            editing?.solidDetails?.let { SolidFoodCodec.sanitize(it).items } ?: emptyList()
+        )
+    }
+    var solidReaction by remember(editing, kind) {
+        mutableStateOf(SolidReaction.normalize(editing?.solidDetails?.reaction))
+    }
+    var customFoodInput by remember(editing, kind) { mutableStateOf("") }
+    var solidStructureEdited by remember(editing, kind) { mutableStateOf(false) }
+    var userToggledFirstTryKeys by remember(editing, kind) {
+        mutableStateOf(
+            // 编辑已有记录时，原记录里的首次标记视作已确认，不因改时间而擅自覆盖
+            editing?.solidDetails?.items.orEmpty().map { SolidFoodCodec.normalizeKey(it.name) }.toSet()
+        )
+    }
+    val originalSolidRevisedAt = remember(editing, kind) {
+        if (editing == null) null else (editing.solidDetails?.revisedAt ?: BabyRepository.NO_SOLID_REVISION)
+    }
     val initialOpenedMillis = remember(editing, kind) {
         editing?.start ?: System.currentTimeMillis()
     }
@@ -805,6 +1123,46 @@ internal fun CareAddSheet(
                 }
 
                 CareKind.SOLID -> {
+                    val sem = AppTheme.colors
+                    val excludeId = editing?.id ?: 0L
+                    fun suggestFirstTry(foodName: String, mealMillis: Long): Boolean {
+                        if (!solidHistoryLoaded) return false
+                        return !SolidFoodLedger.hasTriedBefore(
+                            solidLogs = existingSolidLogs,
+                            foodName = foodName,
+                            excludeLogId = excludeId,
+                            beforeMillis = mealMillis,
+                        )
+                    }
+                    // 当历史加载完成或用户改选补录日期时，自动更新未手动覆盖的新增食材首次提示
+                    LaunchedEffect(solidHistoryLoaded, existingSolidLogs, selectedRecordMillis) {
+                        if (!solidHistoryLoaded || solidItems.isEmpty()) return@LaunchedEffect
+                        solidItems = solidItems.map { cur ->
+                            val k = SolidFoodCodec.normalizeKey(cur.name)
+                            if (k in userToggledFirstTryKeys) cur
+                            else cur.copy(firstTry = suggestFirstTry(cur.name, selectedRecordMillis))
+                        }
+                    }
+                    fun addSolidFood(rawName: String) {
+                        val display = SolidFoodCodec.normalizeDisplayName(rawName)
+                        if (display.isEmpty()) return
+                        val key = SolidFoodCodec.normalizeKey(display)
+                        if (solidItems.any { SolidFoodCodec.normalizeKey(it.name) == key }) return
+                        solidStructureEdited = true
+                        val autoFirstTry = suggestFirstTry(display, selectedRecordMillis)
+                        solidItems = solidItems + SolidFoodItem(name = display, firstTry = autoFirstTry)
+                    }
+                    fun togglePresetFood(presetName: String) {
+                        val key = SolidFoodCodec.normalizeKey(presetName)
+                        if (solidItems.any { SolidFoodCodec.normalizeKey(it.name) == key }) {
+                            solidStructureEdited = true
+                            solidItems = solidItems.filterNot { SolidFoodCodec.normalizeKey(it.name) == key }
+                            userToggledFirstTryKeys = userToggledFirstTryKeys - key
+                        } else {
+                            addSolidFood(presetName)
+                        }
+                    }
+
                     Text(if (isEditing) "修改辅食记录" else "记录辅食", style = MaterialTheme.typography.titleLarge)
                     DateTimePickerField(
                         label = "辅食时间",
@@ -815,23 +1173,196 @@ internal fun CareAddSheet(
                         onTimeChange = onRecordTimeChange,
                         errorText = if (isFutureRecordTime) "记录时间不能晚于当前时间" else null,
                     )
+
+                    if (solidItems.isNotEmpty()) {
+                        Text(
+                            "已选食材（点「首次」可切换标记，点 × 移除）",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            solidItems.forEach { item ->
+                                val itemKey = SolidFoodCodec.normalizeKey(item.name)
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = sem.accentSolidBg,
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            text = item.name,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = sem.accentSolid,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Surface(
+                                            onClick = {
+                                                solidStructureEdited = true
+                                                userToggledFirstTryKeys = userToggledFirstTryKeys + itemKey
+                                                solidItems = solidItems.map { cur ->
+                                                    if (SolidFoodCodec.normalizeKey(cur.name) == itemKey) {
+                                                        cur.copy(firstTry = !cur.firstTry)
+                                                    } else cur
+                                                }
+                                            },
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = if (item.firstTry) sem.accentSolid else MaterialTheme.colorScheme.surface.copy(alpha = 0.7f),
+                                        ) {
+                                            Text(
+                                                text = if (item.firstTry) "首次 ✓" else "首次",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (item.firstTry) sem.onAccentSolid else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                        Text(
+                                            text = "×",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier
+                                                .clickable {
+                                                    solidStructureEdited = true
+                                                    solidItems = solidItems.filterNot { SolidFoodCodec.normalizeKey(it.name) == itemKey }
+                                                    userToggledFirstTryKeys = userToggledFirstTryKeys - itemKey
+                                                }
+                                                .padding(horizontal = 2.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Text(
+                        "常见食材（点击选择，首次尝试自动提示）",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        SolidFoodPresets.COMMON_FOODS.forEach { preset ->
+                            val selected = solidItems.any { SolidFoodCodec.normalizeKey(it.name) == SolidFoodCodec.normalizeKey(preset) }
+                            FilterChip(
+                                selected = selected,
+                                onClick = { togglePresetFood(preset) },
+                                label = { Text(preset, style = MaterialTheme.typography.labelMedium) },
+                            )
+                        }
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        OutlinedTextField(
+                            value = customFoodInput,
+                            onValueChange = { customFoodInput = it },
+                            label = { Text("自定义食材（如：猕猴桃）") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                addSolidFood(customFoodInput)
+                                customFoodInput = ""
+                            },
+                            enabled = customFoodInput.isNotBlank(),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text("添加")
+                        }
+                    }
+
+                    Text(
+                        "观察到的反应（可选，仅记录客观现象）",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        SolidReaction.ALL_OPTIONS.forEach { (code, label) ->
+                            FilterChip(
+                                selected = solidReaction == code,
+                                onClick = {
+                                    solidStructureEdited = true
+                                    solidReaction = if (solidReaction == code) null else code
+                                },
+                                label = { Text(label, style = MaterialTheme.typography.labelMedium) },
+                            )
+                        }
+                    }
+
                     OutlinedTextField(
                         value = note,
                         onValueChange = { note = it },
-                        label = { Text("吃了什么（如：强化铁米粉、南瓜泥）") },
+                        label = { Text("补充备注（食量、做法或观察时间，可选）") },
                         modifier = Modifier.fillMaxWidth(),
                     )
+
+                    val pendingCustom = SolidFoodCodec.normalizeDisplayName(customFoodInput)
+                    val canSaveSolid = (solidItems.isNotEmpty() || pendingCustom.isNotEmpty() || note.isNotBlank() || solidReaction != null) && !isFutureRecordTime
                     Button(
                         onClick = {
                             val targetMillis = resolveRecordSaveMillis()
                             if (CareTimeHelper.isFutureTime(targetMillis, System.currentTimeMillis())) return@Button
-                            if (editing != null) {
-                                onSave(editing.copy(start = targetMillis, end = targetMillis, note = note.trim()))
+                            val hasNewPending = pendingCustom.isNotEmpty() &&
+                                solidItems.none { SolidFoodCodec.normalizeKey(it.name) == SolidFoodCodec.normalizeKey(pendingCustom) }
+                            val effectiveStructureEdited = solidStructureEdited || hasNewPending
+                            val finalItems = if (hasNewPending) {
+                                solidItems + SolidFoodItem(
+                                    name = pendingCustom,
+                                    firstTry = suggestFirstTry(pendingCustom, targetMillis),
+                                )
                             } else {
-                                onSave(CareLog(childId = childId, kind = CareKind.SOLID, start = targetMillis, end = targetMillis, note = note.trim()))
+                                solidItems
+                            }
+                            val nextDetails = if (finalItems.isEmpty() && solidReaction == null) {
+                                null
+                            } else {
+                                SolidDetails(
+                                    items = finalItems,
+                                    reaction = solidReaction,
+                                    revisedAt = editing?.solidDetails?.revisedAt ?: 0L,
+                                )
+                            }
+                            val targetLog = if (editing != null) {
+                                editing.copy(
+                                    start = targetMillis,
+                                    end = targetMillis,
+                                    note = note.trim(),
+                                    solidDetails = nextDetails,
+                                )
+                            } else {
+                                CareLog(
+                                    childId = childId,
+                                    kind = CareKind.SOLID,
+                                    start = targetMillis,
+                                    end = targetMillis,
+                                    note = note.trim(),
+                                    solidDetails = nextDetails,
+                                )
+                            }
+                            if (onSaveSolid != null) {
+                                onSaveSolid(targetLog, effectiveStructureEdited, originalSolidRevisedAt)
+                            } else {
+                                onSave(targetLog)
                             }
                         },
-                        enabled = note.isNotBlank() && !isFutureRecordTime,
+                        enabled = canSaveSolid,
                         modifier = Modifier.fillMaxWidth().height(48.dp),
                         shape = RoundedCornerShape(12.dp),
                     ) { Text(if (isEditing) "保存修改" else "保存") }
