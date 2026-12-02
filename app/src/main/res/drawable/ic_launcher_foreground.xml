@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 宝宝笑脸：108dp 画布，主体落在中间 66dp 安全区内 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 脸 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,30a24,24 0,1 1,0 48a24,24 0,1 1,0 -48z" />
+    <!-- 头顶一撮卷发 -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:pathData="M54,31c-1,-6 4,-9 7,-6" />
+    <!-- 眼睛 -->
+    <path
+        android:fillColor="#5B3A32"
+        android:pathData="M45,51a3,3 0,1 1,0 6a3,3 0,1 1,0 -6z M63,51a3,3 0,1 1,0 6a3,3 0,1 1,0 -6z" />
+    <!-- 腮红 -->
+    <path
+        android:fillColor="#F7B3A8"
+        android:pathData="M40,60a3.5,2.5 0,1 1,0 5a3.5,2.5 0,1 1,0 -5z M68,60a3.5,2.5 0,1 1,0 5a3.5,2.5 0,1 1,0 -5z" />
+    <!-- 微笑 -->
+    <path
+        android:strokeColor="#5B3A32"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M48,64q6,6 12,0" />
+</vector>

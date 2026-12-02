@@ -1,0 +1,173 @@
+package com.family.babygrowth.data.db
+
+import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Index
+import androidx.room.PrimaryKey
+import kotlinx.serialization.Serializable
+
+// 约定：日期字段 *Day = LocalDate.toEpochDay()；时间字段 = epoch 毫秒。
+// syncId + updatedAt + SyncTombstone 用于多家人手机之间的无冲突双向合并同步。
+
+@Serializable
+@Entity(tableName = "child")
+data class Child(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    val gender: String, // "M" / "F"
+    val birthDay: Long,
+    val avatarPath: String? = null,
+    val syncId: String = "",
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
+@Entity(
+    tableName = "growth",
+    foreignKeys = [ForeignKey(Child::class, ["id"], ["childId"], onDelete = ForeignKey.CASCADE)],
+    indices = [Index("childId")],
+)
+data class GrowthRecord(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val childId: Long,
+    val day: Long,
+    val heightCm: Double? = null,
+    val weightKg: Double? = null,
+    val headCm: Double? = null,
+    val note: String = "",
+    val syncId: String = "",
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
+@Entity(
+    tableName = "vaccination",
+    foreignKeys = [ForeignKey(Child::class, ["id"], ["childId"], onDelete = ForeignKey.CASCADE)],
+    indices = [Index(value = ["childId", "doseKey"], unique = true)],
+)
+data class VaccinationRecord(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val childId: Long,
+    val doseKey: String, // 如 "DTaP#3"
+    val status: String = PLANNED, // PLANNED（仅改期）/ DONE / SKIPPED
+    val doneDay: Long? = null,
+    val plannedDay: Long? = null, // 手动改期，覆盖自动计算
+    val location: String = "",
+    val batchNo: String = "",
+    val note: String = "",
+    val syncId: String = "",
+    val updatedAt: Long = 0L,
+) {
+    companion object {
+        const val PLANNED = "PLANNED"
+        const val DONE = "DONE"
+        const val SKIPPED = "SKIPPED"
+    }
+}
+
+@Serializable
+@Entity(
+    tableName = "vaccine_option",
+    primaryKeys = ["childId", "optionKey"],
+    foreignKeys = [ForeignKey(Child::class, ["id"], ["childId"], onDelete = ForeignKey.CASCADE)],
+)
+data class ChildVaccineOption(
+    val childId: Long,
+    val optionKey: String,
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
+@Entity(
+    tableName = "diary",
+    foreignKeys = [ForeignKey(Child::class, ["id"], ["childId"], onDelete = ForeignKey.CASCADE)],
+    indices = [Index("childId")],
+)
+data class DiaryEntry(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val childId: Long,
+    val time: Long,
+    val title: String = "",
+    val content: String = "",
+    val milestone: String? = null,
+    val syncId: String = "",
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
+@Entity(
+    tableName = "care_log",
+    foreignKeys = [ForeignKey(Child::class, ["id"], ["childId"], onDelete = ForeignKey.CASCADE)],
+    indices = [Index("childId"), Index("start")],
+)
+data class CareLog(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val childId: Long,
+    val kind: String, // 见 CareKind
+    val start: Long,
+    val end: Long? = null, // 睡眠计时进行中为 null
+    val amountMl: Int? = null,
+    val side: String? = null, // 母乳：L / R
+    val diaper: String? = null, // WET / DIRTY / BOTH
+    val note: String = "",
+    val syncId: String = "",
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
+@Entity(
+    tableName = "medical",
+    foreignKeys = [ForeignKey(Child::class, ["id"], ["childId"], onDelete = ForeignKey.CASCADE)],
+    indices = [Index("childId")],
+)
+data class MedicalRecord(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val childId: Long,
+    val day: Long,
+    val kind: String = CHECKUP, // CHECKUP / VISIT
+    val hospital: String = "",
+    val title: String = "",
+    val note: String = "",
+    val syncId: String = "",
+    val updatedAt: Long = 0L,
+) {
+    companion object {
+        const val CHECKUP = "CHECKUP"
+        const val VISIT = "VISIT"
+    }
+}
+
+@Serializable
+@Entity(tableName = "photo", indices = [Index(value = ["ownerType", "ownerId"])])
+data class Photo(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val ownerType: String, // DIARY / MEDICAL / VACCINE
+    val ownerId: Long,
+    val path: String, // 相对 filesDir，如 "photos/xxx.jpg"
+    val sort: Int = 0,
+) {
+    companion object {
+        const val DIARY = "DIARY"
+        const val MEDICAL = "MEDICAL"
+        const val VACCINE = "VACCINE"
+    }
+}
+
+/** 软删除墓碑表：保证某位家人删除的记录同步到其他家人手机时不会“复活” */
+@Serializable
+@Entity(tableName = "sync_tombstone", primaryKeys = ["entityType", "syncKey"])
+data class SyncTombstone(
+    val entityType: String,
+    val syncKey: String,
+    val deletedAt: Long,
+) {
+    companion object {
+        const val CHILD = "CHILD"
+        const val GROWTH = "GROWTH"
+        const val VACCINATION = "VACCINATION"
+        const val OPTION = "OPTION"
+        const val DIARY = "DIARY"
+        const val CARE = "CARE"
+        const val MEDICAL = "MEDICAL"
+    }
+}

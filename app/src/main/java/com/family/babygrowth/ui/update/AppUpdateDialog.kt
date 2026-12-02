@@ -1,0 +1,244 @@
+package com.family.babygrowth.ui.update
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.family.babygrowth.BuildConfig
+import com.family.babygrowth.data.Formatters
+import com.family.babygrowth.data.update.AppUpdateManager
+import com.family.babygrowth.data.update.AppUpdatePolicy
+import com.family.babygrowth.data.update.AppUpdateState
+import kotlinx.coroutines.launch
+
+@Composable
+fun AppUpdateDialogHost(manager: AppUpdateManager) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val state by manager.state.collectAsState()
+
+    var waitingInstallPermission by remember { mutableStateOf(false) }
+    var autoLaunchedApkPath by remember { mutableStateOf<String?>(null) }
+
+    fun launchInstaller(apkPath: java.io.File): Boolean {
+        return runCatching {
+            context.startActivity(AppUpdateManager.buildInstallApkIntent(context, apkPath))
+            true
+        }.getOrDefault(false)
+    }
+
+    // 下载校验完毕后，如果已拥有「安装未知应用」权限，自动调起系统安装器一次
+    LaunchedEffect(state) {
+        val ready = state as? AppUpdateState.ReadyToInstall ?: run {
+            autoLaunchedApkPath = null
+            waitingInstallPermission = false
+            return@LaunchedEffect
+        }
+        val path = ready.apkFile.absolutePath
+        if (autoLaunchedApkPath != path && AppUpdateManager.canInstallPackages(context)) {
+            autoLaunchedApkPath = path
+            launchInstaller(ready.apkFile)
+        }
+    }
+
+    // 用户从系统「允许安装未知应用」设置页返回后，自动继续拉起安装器
+    DisposableEffect(lifecycleOwner, state, waitingInstallPermission) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && waitingInstallPermission) {
+                val ready = state as? AppUpdateState.ReadyToInstall
+                if (ready != null && AppUpdateManager.canInstallPackages(context)) {
+                    waitingInstallPermission = false
+                    autoLaunchedApkPath = ready.apkFile.absolutePath
+                    launchInstaller(ready.apkFile)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    when (val s = state) {
+        AppUpdateState.Idle, AppUpdateState.Checking -> Unit
+
+        is AppUpdateState.Available -> {
+            val m = s.manifest
+            val metaParts = buildList {
+                add("当前 v${BuildConfig.VERSION_NAME}")
+                val sizeStr = AppUpdatePolicy.formatSizeMb(m.sizeBytes)
+                if (sizeStr.isNotEmpty()) add(sizeStr)
+                if (m.publishedAt > 0L) add(Formatters.dateTime(m.publishedAt))
+            }
+            AlertDialog(
+                onDismissRequest = { manager.dismissDialog() },
+                title = { Text("发现新版本 v${m.versionName}") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = metaParts.joinToString(" · "),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (m.releaseNotes.isNotBlank()) {
+                            Text(
+                                text = m.releaseNotes,
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                        Text(
+                            text = "覆盖升级会完整保留宝宝的所有本地记录和照片。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { scope.launch { manager.downloadAndVerify(m) } },
+                    ) { Text("立即下载更新") }
+                },
+                dismissButton = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = { manager.ignoreVersion(m.versionCode) }) {
+                            Text("忽略此版")
+                        }
+                        TextButton(onClick = { manager.dismissDialog() }) {
+                            Text("明天再提醒")
+                        }
+                    }
+                },
+            )
+        }
+
+        is AppUpdateState.Downloading -> {
+            val pct = (s.progress * 100).toInt()
+            val progressText = if (s.totalBytes > 0L) {
+                "已下载 ${AppUpdatePolicy.formatSizeMb(s.downloadedBytes)} / ${AppUpdatePolicy.formatSizeMb(s.totalBytes)} ($pct%)"
+            } else {
+                "已下载 ${AppUpdatePolicy.formatSizeMb(s.downloadedBytes)}…"
+            }
+            AlertDialog(
+                onDismissRequest = {},
+                title = { Text("正在下载 v${s.manifest.versionName}") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        if (s.totalBytes > 0L) {
+                            LinearProgressIndicator(
+                                progress = { s.progress },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                        Text(
+                            text = progressText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { manager.cancelDownload() }) {
+                        Text("取消下载")
+                    }
+                },
+            )
+        }
+
+        is AppUpdateState.ReadyToInstall -> {
+            val canInstall = AppUpdateManager.canInstallPackages(context)
+            AlertDialog(
+                onDismissRequest = { manager.dismissDialog() },
+                title = { Text("v${s.manifest.versionName} 已校验就绪") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = if (canInstall) {
+                                "安装包已通过 SHA-256 完整性、包名、版本号与签名证书校验。如系统安装页未弹出，请点击下方按钮继续安装。"
+                            } else {
+                                "安装包已通过 SHA-256 完整性、包名、版本号与签名证书校验。\n首次应用内更新需在系统设置中开启「允许来自此来源的应用」，开启后返回本 App 即可自动安装。"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(
+                            text = "SHA-256 · 包名 · 版本 · 签名证书 校验通过",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            if (AppUpdateManager.canInstallPackages(context)) {
+                                launchInstaller(s.apkFile)
+                            } else {
+                                waitingInstallPermission = true
+                                runCatching {
+                                    context.startActivity(AppUpdateManager.buildUnknownSourcesSettingsIntent(context))
+                                }
+                            }
+                        },
+                    ) {
+                        Text(if (canInstall) "立即安装" else "去开启安装权限")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { manager.dismissDialog() }) {
+                        Text("稍后")
+                    }
+                },
+            )
+        }
+
+        is AppUpdateState.Error -> {
+            AlertDialog(
+                onDismissRequest = { manager.dismissDialog() },
+                title = { Text("更新未完成") },
+                text = { Text(s.message, style = MaterialTheme.typography.bodyMedium) },
+                confirmButton = {
+                    val m = s.manifest
+                    if (m != null) {
+                        Button(onClick = { scope.launch { manager.downloadAndVerify(m) } }) {
+                            Text("重试下载")
+                        }
+                    } else {
+                        Button(onClick = { manager.dismissDialog() }) {
+                            Text("知道了")
+                        }
+                    }
+                },
+                dismissButton = {
+                    if (s.manifest != null) {
+                        TextButton(onClick = { manager.dismissDialog() }) {
+                            Text("取消")
+                        }
+                    }
+                },
+            )
+        }
+    }
+}

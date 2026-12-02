@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.BabyGrowth" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/launch_window_bg</item>
+    </style>
+    <color name="launch_window_bg">#1A1514</color>
+</resources>

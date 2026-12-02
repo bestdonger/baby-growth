@@ -1,0 +1,255 @@
+package com.family.babygrowth.data.db
+
+import androidx.room.Dao
+import androidx.room.Database
+import androidx.room.Delete
+import androidx.room.Insert
+import androidx.room.InvalidationTracker
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.RoomDatabase
+import androidx.room.Upsert
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.conflate
+
+val MIGRATION_1_2 = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE child ADD COLUMN avatarPath TEXT")
+    }
+}
+
+val MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        for (table in listOf("child", "growth", "vaccination", "diary", "care_log", "medical")) {
+            db.execSQL("ALTER TABLE $table ADD COLUMN syncId TEXT NOT NULL DEFAULT ''")
+            db.execSQL("ALTER TABLE $table ADD COLUMN updatedAt INTEGER NOT NULL DEFAULT 0")
+        }
+        db.execSQL("ALTER TABLE vaccine_option ADD COLUMN updatedAt INTEGER NOT NULL DEFAULT 0")
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS `sync_tombstone` (
+                `entityType` TEXT NOT NULL,
+                `syncKey` TEXT NOT NULL,
+                `deletedAt` INTEGER NOT NULL,
+                PRIMARY KEY(`entityType`, `syncKey`)
+            )"""
+        )
+    }
+}
+
+@Database(
+    entities = [
+        Child::class, GrowthRecord::class, VaccinationRecord::class, ChildVaccineOption::class,
+        DiaryEntry::class, CareLog::class, MedicalRecord::class, Photo::class, SyncTombstone::class,
+    ],
+    version = 3,
+    exportSchema = true,
+)
+abstract class AppDatabase : RoomDatabase() {
+    abstract fun dao(): BabyDao
+
+    /** 监听所有业务表变更（含普通写入、备份恢复、远端同步合并），供首页只读刷新待同步状态 */
+    fun allTableChanges(): Flow<Unit> = callbackFlow {
+        val tables = arrayOf(
+            "child", "growth", "vaccination", "vaccine_option",
+            "diary", "care_log", "medical", "photo", "sync_tombstone",
+        )
+        val observer = object : InvalidationTracker.Observer(tables) {
+            override fun onInvalidated(tables: Set<String>) {
+                trySend(Unit)
+            }
+        }
+        invalidationTracker.addObserver(observer)
+        trySend(Unit)
+        awaitClose { invalidationTracker.removeObserver(observer) }
+    }.conflate()
+}
+
+@Dao
+interface BabyDao {
+    // ---- 孩子 ----
+    @Query("SELECT * FROM child ORDER BY birthDay")
+    fun children(): Flow<List<Child>>
+
+    @Query("SELECT * FROM child ORDER BY birthDay")
+    suspend fun childrenNow(): List<Child>
+
+    @Query("SELECT * FROM child WHERE id = :id")
+    fun child(id: Long): Flow<Child?>
+
+    @Query("SELECT * FROM child WHERE id = :id")
+    suspend fun childById(id: Long): Child?
+
+    @Upsert
+    suspend fun upsertChild(c: Child): Long
+
+    @Query("DELETE FROM child WHERE id = :id")
+    suspend fun deleteChild(id: Long)
+
+    // ---- 生长 ----
+    @Query("SELECT * FROM growth WHERE childId = :childId ORDER BY day DESC, id DESC")
+    fun growth(childId: Long): Flow<List<GrowthRecord>>
+
+    @Query("SELECT * FROM growth WHERE id = :id")
+    suspend fun growthById(id: Long): GrowthRecord?
+
+    @Upsert
+    suspend fun upsertGrowth(r: GrowthRecord): Long
+
+    @Delete
+    suspend fun deleteGrowth(r: GrowthRecord)
+
+    // ---- 疫苗 ----
+    @Query("SELECT * FROM vaccination WHERE childId = :childId")
+    fun vaccinations(childId: Long): Flow<List<VaccinationRecord>>
+
+    @Query("SELECT * FROM vaccination WHERE childId = :childId")
+    suspend fun vaccinationsNow(childId: Long): List<VaccinationRecord>
+
+    @Query("SELECT * FROM vaccination WHERE childId = :childId AND doseKey = :doseKey LIMIT 1")
+    suspend fun vaccinationByKey(childId: Long, doseKey: String): VaccinationRecord?
+
+    @Upsert
+    suspend fun upsertVaccination(r: VaccinationRecord): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putVaccination(r: VaccinationRecord): Long
+
+    @Query("DELETE FROM vaccination WHERE childId = :childId AND doseKey = :doseKey")
+    suspend fun deleteVaccination(childId: Long, doseKey: String)
+
+    @Query("SELECT optionKey FROM vaccine_option WHERE childId = :childId")
+    fun options(childId: Long): Flow<List<String>>
+
+    @Query("SELECT optionKey FROM vaccine_option WHERE childId = :childId")
+    suspend fun optionsNow(childId: Long): List<String>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun addOption(o: ChildVaccineOption)
+
+    @Delete
+    suspend fun removeOption(o: ChildVaccineOption)
+
+    // ---- 日记 ----
+    @Query("SELECT * FROM diary WHERE childId = :childId ORDER BY time DESC, id DESC")
+    fun diary(childId: Long): Flow<List<DiaryEntry>>
+
+    @Query("SELECT * FROM diary WHERE id = :id")
+    suspend fun diaryById(id: Long): DiaryEntry?
+
+    @Upsert
+    suspend fun upsertDiary(e: DiaryEntry): Long
+
+    @Query("DELETE FROM diary WHERE id = :id")
+    suspend fun deleteDiary(id: Long)
+
+    // ---- 日常记录 ----
+    @Query("SELECT * FROM care_log WHERE childId = :childId ORDER BY start DESC LIMIT :limit")
+    fun care(childId: Long, limit: Int = 2000): Flow<List<CareLog>>
+
+    @Query("SELECT * FROM care_log WHERE childId = :childId AND kind IN (:kinds) ORDER BY start DESC LIMIT :limit")
+    fun careByKinds(childId: Long, kinds: List<String>, limit: Int = 2000): Flow<List<CareLog>>
+
+    @Query("SELECT * FROM care_log WHERE childId = :childId AND kind = 'SLEEP' AND end IS NULL ORDER BY start DESC, id DESC")
+    fun activeSleep(childId: Long): Flow<List<CareLog>>
+
+    @Query("SELECT * FROM care_log WHERE childId = :childId AND (start >= :from OR end IS NULL OR end >= :from) ORDER BY start DESC")
+    fun careSince(childId: Long, from: Long): Flow<List<CareLog>>
+
+    @Query("SELECT * FROM care_log WHERE childId = :childId AND start < :to AND (end IS NULL OR end >= :from OR start >= :from) ORDER BY start DESC")
+    fun careInRange(childId: Long, from: Long, to: Long): Flow<List<CareLog>>
+
+    @Query("SELECT * FROM care_log WHERE childId = :childId AND kind IN ('BREAST', 'BOTTLE', 'FORMULA') ORDER BY start DESC LIMIT 1")
+    fun latestMilk(childId: Long): Flow<CareLog?>
+
+    @Query("SELECT * FROM care_log WHERE childId = :childId AND kind IN ('BREAST', 'BOTTLE', 'FORMULA') ORDER BY start DESC LIMIT :limit")
+    fun recentMilk(childId: Long, limit: Int = 30): Flow<List<CareLog>>
+
+    @Query("SELECT * FROM care_log WHERE id = :id")
+    suspend fun careById(id: Long): CareLog?
+
+    @Upsert
+    suspend fun upsertCare(c: CareLog): Long
+
+    @Delete
+    suspend fun deleteCare(c: CareLog)
+
+    // ---- 体检就医 ----
+    @Query("SELECT * FROM medical WHERE childId = :childId ORDER BY day DESC, id DESC")
+    fun medical(childId: Long): Flow<List<MedicalRecord>>
+
+    @Query("SELECT * FROM medical WHERE id = :id")
+    suspend fun medicalById(id: Long): MedicalRecord?
+
+    @Upsert
+    suspend fun upsertMedical(m: MedicalRecord): Long
+
+    @Query("DELETE FROM medical WHERE id = :id")
+    suspend fun deleteMedical(id: Long)
+
+    // ---- 照片 ----
+    @Query("SELECT * FROM photo WHERE ownerType = :type ORDER BY ownerId, sort, id")
+    fun photosOfType(type: String): Flow<List<Photo>>
+
+    @Query("SELECT * FROM photo WHERE ownerType = :type AND ownerId = :ownerId ORDER BY sort, id")
+    suspend fun photosOf(type: String, ownerId: Long): List<Photo>
+
+    @Query("SELECT COUNT(*) FROM photo WHERE path = :path")
+    suspend fun photoReferenceCount(path: String): Int
+
+    @Query("SELECT COUNT(*) FROM child WHERE avatarPath = :path")
+    suspend fun avatarReferenceCount(path: String): Int
+
+    @Insert
+    suspend fun insertPhotos(p: List<Photo>)
+
+    @Query("DELETE FROM photo WHERE ownerType = :type AND ownerId = :ownerId")
+    suspend fun deletePhotosOf(type: String, ownerId: Long)
+
+    @Query(
+        """SELECT * FROM photo WHERE
+           (ownerType = 'DIARY' AND ownerId IN (SELECT id FROM diary WHERE childId = :childId)) OR
+           (ownerType = 'MEDICAL' AND ownerId IN (SELECT id FROM medical WHERE childId = :childId)) OR
+           (ownerType = 'VACCINE' AND ownerId IN (SELECT id FROM vaccination WHERE childId = :childId))"""
+    )
+    suspend fun photosOfChild(childId: Long): List<Photo>
+
+    @Delete
+    suspend fun deletePhotos(p: List<Photo>)
+
+    // ---- 墓碑 ----
+    @Query("SELECT * FROM sync_tombstone")
+    suspend fun allTombstones(): List<SyncTombstone>
+
+    @Query("SELECT * FROM sync_tombstone WHERE entityType = :type AND syncKey = :key LIMIT 1")
+    suspend fun tombstone(type: String, key: String): SyncTombstone?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putTombstone(t: SyncTombstone)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTombstones(l: List<SyncTombstone>)
+
+    @Query("DELETE FROM sync_tombstone WHERE entityType = :type AND syncKey = :key")
+    suspend fun clearTombstone(type: String, key: String)
+
+    // ---- 备份 ----
+    @Query("SELECT * FROM growth") suspend fun allGrowth(): List<GrowthRecord>
+    @Query("SELECT * FROM vaccination") suspend fun allVaccinations(): List<VaccinationRecord>
+    @Query("SELECT * FROM vaccine_option") suspend fun allOptions(): List<ChildVaccineOption>
+    @Query("SELECT * FROM diary") suspend fun allDiary(): List<DiaryEntry>
+    @Query("SELECT * FROM care_log") suspend fun allCare(): List<CareLog>
+    @Query("SELECT * FROM medical") suspend fun allMedical(): List<MedicalRecord>
+    @Query("SELECT * FROM photo") suspend fun allPhotos(): List<Photo>
+
+    @Insert suspend fun insertChildren(l: List<Child>)
+    @Insert suspend fun insertGrowth(l: List<GrowthRecord>)
+    @Insert suspend fun insertVaccinations(l: List<VaccinationRecord>)
+    @Insert suspend fun insertOptions(l: List<ChildVaccineOption>)
+    @Insert suspend fun insertDiary(l: List<DiaryEntry>)
+    @Insert suspend fun insertCare(l: List<CareLog>)
+    @Insert suspend fun insertMedical(l: List<MedicalRecord>)
+}
