@@ -1,0 +1,347 @@
+{
+  "version": "2026.2",
+  "note": "依据《国家免疫规划疫苗儿童免疫程序及说明（2026年版）》及常见非免疫规划疫苗说明书整理，仅供参考，具体以当地预防接种门诊和接种证为准。",
+  "options": [
+    {
+      "key": "PENTA",
+      "name": "五联疫苗（自费）",
+      "desc": "替代免费百白破前4剂、脊灰疫苗及Hib，少打8针（2/3/4/18月龄）",
+      "category": "PAID"
+    },
+    {
+      "key": "PCV13",
+      "name": "13价肺炎疫苗（自费）",
+      "desc": "预防13种血清型肺炎链球菌引起的肺炎、脑膜炎等（2/4/6/12月龄）",
+      "category": "PAID"
+    },
+    {
+      "key": "ROTA5",
+      "name": "五价口服轮状病毒疫苗（自费）",
+      "desc": "口服，预防轮状病毒引起的婴幼儿重症腹泻（6-12周龄首剂，最迟32周龄完成）",
+      "category": "PAID"
+    },
+    {
+      "key": "EV71",
+      "name": "EV71手足口疫苗（自费）",
+      "desc": "预防EV71病毒引起的重症手足口病（6/7月龄，5岁前可补种）",
+      "category": "PAID"
+    },
+    {
+      "key": "VAR",
+      "name": "水痘疫苗（自费/部分地区免费）",
+      "desc": "预防水痘-带状疱疹病毒感染（1岁、4岁各1剂）",
+      "category": "PAID"
+    },
+    {
+      "key": "HIB",
+      "name": "Hib疫苗（自费）",
+      "desc": "预防b型流感嗜血杆菌感染（如已选五联疫苗则无需勾选）",
+      "category": "PAID"
+    },
+    {
+      "key": "AC_CONJ",
+      "name": "AC群流脑结合疫苗（自费）",
+      "desc": "替代免费A群流脑多糖疫苗，免疫持久性更佳（6/7月龄）",
+      "category": "PAID"
+    },
+    {
+      "key": "FLU",
+      "name": "流感疫苗（自费，6月龄起）",
+      "desc": "6月龄首年2剂，之后每年秋季（10月）接种1剂（内置至6岁前）",
+      "category": "PAID"
+    },
+    {
+      "key": "JE_I",
+      "name": "乙脑灭活疫苗（替代减毒）",
+      "desc": "用4剂乙脑灭活疫苗替代默认2剂乙脑减毒活疫苗",
+      "category": "ALT"
+    },
+    {
+      "key": "HepA_I",
+      "name": "甲肝灭活疫苗（替代减毒）",
+      "desc": "用2剂甲肝灭活疫苗替代默认1剂甲肝减毒活疫苗",
+      "category": "ALT"
+    }
+  ],
+  "vaccines": [
+    {
+      "id": "HepB",
+      "name": "乙肝疫苗",
+      "free": true,
+      "prevents": "乙型病毒性肝炎",
+      "tips": "出生后24小时内尽早接种第1剂，第1、2剂间隔≥28天，第2、3剂间隔≥60天。",
+      "doses": [
+        { "n": 1, "ageMonths": 0, "ageDays": 0 },
+        { "n": 2, "ageMonths": 1, "minIntervalDays": 28 },
+        { "n": 3, "ageMonths": 6, "minIntervalDays": 60 }
+      ]
+    },
+    {
+      "id": "BCG",
+      "name": "卡介苗",
+      "free": true,
+      "prevents": "儿童结核性脑膜炎、粟粒性肺结核",
+      "tips": "出生时接种1剂。接种后2~3周局部可能红肿化脓并结痂，属于正常反应，切勿挤压或涂药。",
+      "doses": [
+        { "n": 1, "ageMonths": 0, "ageDays": 0 }
+      ]
+    },
+    {
+      "id": "IPV",
+      "name": "脊灰灭活疫苗 (IPV)",
+      "free": true,
+      "prevents": "脊髓灰质炎（小儿麻痹症）",
+      "tips": "国家免疫规划采用“2剂IPV + 2剂bOPV”程序；如接种五联疫苗则包含4剂IPV。",
+      "replacedBy": [
+        { "option": "PENTA", "doses": [1, 2] }
+      ],
+      "doses": [
+        { "n": 1, "ageMonths": 2 },
+        { "n": 2, "ageMonths": 3, "minIntervalDays": 28 }
+      ]
+    },
+    {
+      "id": "bOPV",
+      "name": "脊灰减毒活疫苗 (bOPV)",
+      "free": true,
+      "prevents": "脊髓灰质炎（小儿麻痹症）",
+      "tips": "口服滴剂。服苗前后半小时内不要喝热水或喂热奶。第1剂需与IPV第2剂间隔≥28天。",
+      "replacedBy": [
+        { "option": "PENTA", "doses": [1, 2] }
+      ],
+      "doses": [
+        { "n": 1, "ageMonths": 4, "minIntervalDays": 28, "afterDose": "IPV#2" },
+        { "n": 2, "ageMonths": 48, "minIntervalDays": 365 }
+      ]
+    },
+    {
+      "id": "DTaP",
+      "name": "百白破疫苗 (DTaP)",
+      "free": true,
+      "prevents": "百日咳、白喉、破伤风",
+      "tips": "2025年起全国统一调整为2、4、6、18月龄及6周岁共5剂次百白破疫苗（替代原6岁白破疫苗）。",
+      "replacedBy": [
+        { "option": "PENTA", "doses": [1, 2, 3, 4] }
+      ],
+      "doses": [
+        { "n": 1, "ageMonths": 2 },
+        { "n": 2, "ageMonths": 4, "minIntervalDays": 28 },
+        { "n": 3, "ageMonths": 6, "minIntervalDays": 28 },
+        { "n": 4, "ageMonths": 18, "minIntervalDays": 180 },
+        { "n": 5, "ageMonths": 72, "minIntervalDays": 365 }
+      ]
+    },
+    {
+      "id": "MPSV_A",
+      "name": "A群流脑多糖疫苗",
+      "free": true,
+      "prevents": "A群流行性脑脊髓膜炎",
+      "tips": "6月龄、9月龄各接种1剂，两剂间隔不少于3个月。",
+      "replacedBy": [
+        { "option": "AC_CONJ", "doses": [1, 2] }
+      ],
+      "doses": [
+        { "n": 1, "ageMonths": 6 },
+        { "n": 2, "ageMonths": 9, "minIntervalDays": 90 }
+      ]
+    },
+    {
+      "id": "MMR",
+      "name": "麻腮风疫苗 (MMR)",
+      "free": true,
+      "prevents": "麻疹、流行性腮腺炎、风疹",
+      "tips": "8月龄、18月龄各接种1剂。接种后5~12天部分宝宝可能出现低热或轻微皮疹，通常1~2天自愈。",
+      "doses": [
+        { "n": 1, "ageMonths": 8 },
+        { "n": 2, "ageMonths": 18, "minIntervalDays": 28 }
+      ]
+    },
+    {
+      "id": "JE_L",
+      "name": "乙脑减毒活疫苗",
+      "free": true,
+      "prevents": "流行性乙型脑炎",
+      "tips": "8月龄、2周岁各接种1剂。若选择乙脑灭活疫苗，可在“我的-自费疫苗与替代方案”中切换。",
+      "replacedBy": [
+        { "option": "JE_I", "doses": [1, 2] }
+      ],
+      "doses": [
+        { "n": 1, "ageMonths": 8 },
+        { "n": 2, "ageMonths": 24, "minIntervalDays": 365 }
+      ]
+    },
+    {
+      "id": "JE_I",
+      "name": "乙脑灭活疫苗",
+      "free": true,
+      "optionKey": "JE_I",
+      "prevents": "流行性乙型脑炎",
+      "tips": "8月龄接种2剂（间隔7~10天），2周岁、6周岁各加强1剂。",
+      "doses": [
+        { "n": 1, "ageMonths": 8 },
+        { "n": 2, "ageMonths": 8, "ageDays": 7, "minIntervalDays": 7 },
+        { "n": 3, "ageMonths": 24, "minIntervalDays": 365 },
+        { "n": 4, "ageMonths": 72, "minIntervalDays": 365 }
+      ]
+    },
+    {
+      "id": "HepA_L",
+      "name": "甲肝减毒活疫苗",
+      "free": true,
+      "prevents": "甲型病毒性肝炎",
+      "tips": "18月龄接种1剂。若选择甲肝灭活疫苗，可在“我的-自费疫苗与替代方案”中切换。",
+      "replacedBy": [
+        { "option": "HepA_I", "doses": [1] }
+      ],
+      "doses": [
+        { "n": 1, "ageMonths": 18 }
+      ]
+    },
+    {
+      "id": "HepA_I",
+      "name": "甲肝灭活疫苗",
+      "free": true,
+      "optionKey": "HepA_I",
+      "prevents": "甲型病毒性肝炎",
+      "tips": "18月龄、24月龄各接种1剂，两剂间隔不少于6个月。",
+      "doses": [
+        { "n": 1, "ageMonths": 18 },
+        { "n": 2, "ageMonths": 24, "minIntervalDays": 180 }
+      ]
+    },
+    {
+      "id": "MPSV_AC",
+      "name": "A+C群流脑多糖疫苗",
+      "free": true,
+      "prevents": "A群、C群流行性脑脊髓膜炎",
+      "tips": "3周岁、6周岁各接种1剂，两剂间隔不少于3年。",
+      "doses": [
+        { "n": 1, "ageMonths": 36 },
+        { "n": 2, "ageMonths": 72, "minIntervalDays": 1095 }
+      ]
+    },
+    {
+      "id": "HPV2",
+      "name": "双价HPV疫苗",
+      "free": true,
+      "gender": "F",
+      "prevents": "高危型人乳头瘤病毒(16/18型)感染及宫颈癌",
+      "tips": "2026版国家免疫规划新增：满13周岁女孩免费接种2剂，第2剂在第1剂后6~12个月内完成。",
+      "doses": [
+        { "n": 1, "ageMonths": 156 },
+        { "n": 2, "ageMonths": 162, "minIntervalDays": 180 }
+      ]
+    },
+    {
+      "id": "PENTA",
+      "name": "五联疫苗",
+      "free": false,
+      "optionKey": "PENTA",
+      "prevents": "百日咳、白喉、破伤风、脊髓灰质炎、b型流感嗜血杆菌感染",
+      "tips": "2、3、4月龄基础免疫3剂，18月龄加强1剂。可替代免费百白破前4剂、脊灰疫苗和Hib。",
+      "doses": [
+        { "n": 1, "ageMonths": 2 },
+        { "n": 2, "ageMonths": 3, "minIntervalDays": 28 },
+        { "n": 3, "ageMonths": 4, "minIntervalDays": 28 },
+        { "n": 4, "ageMonths": 18, "minIntervalDays": 180 }
+      ]
+    },
+    {
+      "id": "PCV13",
+      "name": "13价肺炎疫苗",
+      "free": false,
+      "optionKey": "PCV13",
+      "prevents": "13种血清型肺炎链球菌引起的侵袭性疾病",
+      "tips": "常见程序为2、4、6月龄基础免疫，12~15月龄加强1剂。不同品牌起始月龄略有差异，可手动微调计划日期。",
+      "doses": [
+        { "n": 1, "ageMonths": 2 },
+        { "n": 2, "ageMonths": 4, "minIntervalDays": 28 },
+        { "n": 3, "ageMonths": 6, "minIntervalDays": 28 },
+        { "n": 4, "ageMonths": 12, "minIntervalDays": 60 }
+      ]
+    },
+    {
+      "id": "ROTA5",
+      "name": "五价口服轮状病毒疫苗",
+      "free": false,
+      "optionKey": "ROTA5",
+      "prevents": "轮状病毒胃肠炎（秋季腹泻）",
+      "tips": "严格时间窗：第1剂需在6~12周龄（≤84天）口服，每剂间隔4~10周，第3剂最迟不超过32周龄（≤224天），超龄不可补种。",
+      "doses": [
+        { "n": 1, "ageMonths": 2, "maxAgeDays": 84 },
+        { "n": 2, "ageMonths": 3, "minIntervalDays": 28, "maxAgeDays": 196 },
+        { "n": 3, "ageMonths": 4, "minIntervalDays": 28, "maxAgeDays": 224 }
+      ]
+    },
+    {
+      "id": "HIB",
+      "name": "Hib疫苗",
+      "free": false,
+      "optionKey": "HIB",
+      "prevents": "b型流感嗜血杆菌引起的脑膜炎、肺炎等",
+      "tips": "2、3、4月龄各1剂，18月龄加强1剂。若已选择五联疫苗会自动隐藏。",
+      "replacedBy": [
+        { "option": "PENTA", "doses": [1, 2, 3, 4] }
+      ],
+      "doses": [
+        { "n": 1, "ageMonths": 2 },
+        { "n": 2, "ageMonths": 3, "minIntervalDays": 28 },
+        { "n": 3, "ageMonths": 4, "minIntervalDays": 28 },
+        { "n": 4, "ageMonths": 18, "minIntervalDays": 180 }
+      ]
+    },
+    {
+      "id": "EV71",
+      "name": "EV71手足口疫苗",
+      "free": false,
+      "optionKey": "EV71",
+      "prevents": "肠道病毒71型引起的重症手足口病",
+      "tips": "6月龄起接种2剂，间隔1个月。建议在12月龄前完成，5周岁后不再接种。",
+      "doses": [
+        { "n": 1, "ageMonths": 6, "maxAgeDays": 1825 },
+        { "n": 2, "ageMonths": 7, "minIntervalDays": 28, "maxAgeDays": 1825 }
+      ]
+    },
+    {
+      "id": "AC_CONJ",
+      "name": "AC群流脑结合疫苗",
+      "free": false,
+      "optionKey": "AC_CONJ",
+      "prevents": "A群、C群流行性脑脊髓膜炎",
+      "tips": "6月龄起接种2剂（间隔≥1个月），可替代免费A群流脑多糖疫苗。",
+      "doses": [
+        { "n": 1, "ageMonths": 6 },
+        { "n": 2, "ageMonths": 7, "minIntervalDays": 28 }
+      ]
+    },
+    {
+      "id": "FLU",
+      "name": "流感疫苗",
+      "free": false,
+      "optionKey": "FLU",
+      "prevents": "季节性流行性感冒",
+      "tips": "6月龄起首次接种需2剂（间隔≥4周），之后每年秋季（默认排在10月）加强1剂；应用内置至6岁前共5个流感季。",
+      "doses": [
+        { "n": 1, "ageMonths": 6 },
+        { "n": 2, "ageMonths": 7, "minIntervalDays": 28 },
+        { "n": 3, "ageMonths": 12, "minIntervalDays": 180, "seasonalMonth": 10 },
+        { "n": 4, "ageMonths": 24, "minIntervalDays": 180, "seasonalMonth": 10 },
+        { "n": 5, "ageMonths": 36, "minIntervalDays": 180, "seasonalMonth": 10 },
+        { "n": 6, "ageMonths": 48, "minIntervalDays": 180, "seasonalMonth": 10 },
+        { "n": 7, "ageMonths": 60, "minIntervalDays": 180, "seasonalMonth": 10 }
+      ]
+    },
+    {
+      "id": "VAR",
+      "name": "水痘疫苗",
+      "free": false,
+      "optionKey": "VAR",
+      "prevents": "水痘",
+      "tips": "12月龄接种第1剂，4周岁接种第2剂。部分省市已将水痘疫苗纳入地方免费接种。",
+      "doses": [
+        { "n": 1, "ageMonths": 12 },
+        { "n": 2, "ageMonths": 48, "minIntervalDays": 90 }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.BabyGrowth" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/launch_window_bg</item>
+    </style>
+    <color name="launch_window_bg">#FFFBF6</color>
+    <color name="cream">#FFFBF6</color>
+    <color name="coral">#E8776B</color>
+</resources>

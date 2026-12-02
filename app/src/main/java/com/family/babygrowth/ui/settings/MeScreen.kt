@@ -1,0 +1,992 @@
+package com.family.babygrowth.ui.settings
+
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.family.babygrowth.AppContainer
+import com.family.babygrowth.BuildConfig
+import com.family.babygrowth.data.Formatters
+import com.family.babygrowth.data.ThemeMode
+import com.family.babygrowth.data.db.Child
+import com.family.babygrowth.data.sync.QiniuPresets
+import com.family.babygrowth.data.sync.SyncProvider
+import com.family.babygrowth.data.sync.SyncResult
+import com.family.babygrowth.data.sync.WebDavConfig
+import com.family.babygrowth.data.sync.WebDavConfigStore
+import com.family.babygrowth.data.sync.WebDavSyncPolicy
+import com.family.babygrowth.data.update.AppUpdateCheckOutcome
+import com.family.babygrowth.data.update.AppUpdateState
+import com.family.babygrowth.ui.child.ChildFormDialogContent
+import com.family.babygrowth.ui.components.BabyAvatar
+import com.family.babygrowth.ui.theme.AppTheme
+import com.family.babygrowth.ui.vaccine.VaccineOptionsSheet
+import com.family.babygrowth.work.VaccineNotifications
+import kotlinx.coroutines.launch
+import java.time.LocalDate
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MeScreen(
+    container: AppContainer,
+    activeChild: Child,
+    allChildren: List<Child>,
+    onSelectChild: (Long) -> Unit,
+    onOpenMedical: () -> Unit,
+    onOpenCare: () -> Unit,
+    onOpenShareCard: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
+
+    val reminderEnabled by container.prefs.reminderEnabled.collectAsState()
+    val reminderDays by container.prefs.reminderDaysBefore.collectAsState()
+    val themeMode by container.prefs.themeMode.collectAsState()
+    val enabledOptions by container.repo.vaccineOptions(activeChild.id).collectAsState(initial = emptySet())
+    val webDavConfig by container.webDavConfigStore.configFlow.collectAsState()
+    val isSyncing by container.webDavSync.isSyncing.collectAsState()
+    val updateState by container.appUpdateManager.state.collectAsState()
+    val latestAvailableUpdate by container.appUpdateManager.latestAvailable.collectAsState()
+
+    var editingChild by remember { mutableStateOf<Child?>(null) }
+    var showChildSheet by remember { mutableStateOf(false) }
+    var deletingChild by remember { mutableStateOf<Child?>(null) }
+    var showVaccineOptions by remember { mutableStateOf(false) }
+    var showWebDavSheet by remember { mutableStateOf(false) }
+    var showReminderSheet by remember { mutableStateOf(false) }
+    var showLocalBackupSheet by remember { mutableStateOf(false) }
+    var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip"),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                busy = true
+                val res = container.backupManager.exportToUri(uri)
+                busy = false
+                snackbar.showSnackbar(res.getOrElse { "导出失败：${it.message}" })
+            }
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) pendingImportUri = uri
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbar) },
+        topBar = {
+            TopAppBar(
+                title = { Text("我的") },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+            )
+        },
+    ) { innerPadding ->
+        LazyColumn(
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxSize().padding(innerPadding),
+        ) {
+            // 顶部紧凑家庭云同步状态条
+            item(key = "sync_strip") {
+                FamilySyncStatusStrip(
+                    config = webDavConfig,
+                    isSyncing = isSyncing,
+                    enabled = !busy,
+                    onOpenSettings = { showWebDavSheet = true },
+                    onSyncNow = {
+                        scope.launch {
+                            val msg = when (val res = container.webDavSync.syncNow(isBackgroundAuto = false)) {
+                                is SyncResult.Success -> res.message
+                                is SyncResult.Skipped -> res.reason
+                                is SyncResult.Error -> "同步失败：${res.message}"
+                            }
+                            snackbar.showSnackbar(msg)
+                        }
+                    },
+                )
+            }
+
+            // 1. 宝宝档案
+            item(key = "children") {
+                SectionCard(title = "宝宝档案") {
+                    allChildren.forEachIndexed { idx, c ->
+                        if (idx > 0) HorizontalDivider()
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelectChild(c.id) }
+                                .padding(vertical = 8.dp),
+                        ) {
+                            BabyAvatar(child = c, photoStore = container.photoStore, sizeDp = 42)
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(c.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    if (c.id == activeChild.id) {
+                                        Text("当前", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                    }
+                                }
+                                Text(
+                                    "${if (c.gender == "F") "女宝" else "男宝"} · 生日 ${Formatters.date(c.birthDay)} · ${Formatters.ageText(c.birthDay)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            IconButton(onClick = {
+                                editingChild = c
+                                showChildSheet = true
+                            }) {
+                                Icon(Icons.Default.Edit, contentDescription = "编辑")
+                            }
+                            if (allChildren.size > 1) {
+                                IconButton(onClick = { deletingChild = c }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "删除")
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider()
+                    TextButton(
+                        onClick = {
+                            editingChild = null
+                            showChildSheet = true
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null)
+                        Text(" 添加一位宝宝")
+                    }
+                }
+            }
+
+            // 2. 成长与健康
+            item(key = "tools") {
+                SectionCard(title = "成长与健康") {
+                    MenuRow(
+                        title = "生成宝宝成长纪念卡",
+                        subtitle = "一键生成月龄/体重/照片精美海报，发微信给家人",
+                        onClick = onOpenShareCard,
+                    )
+                    HorizontalDivider()
+                    MenuRow(
+                        title = "体检与就医记录",
+                        subtitle = "儿保体检报告、医院就诊与医嘱拍照归档",
+                        onClick = onOpenMedical,
+                    )
+                    HorizontalDivider()
+                    MenuRow(
+                        title = "日常喂养 / 睡眠 / 尿布明细",
+                        subtitle = "24h 节律条、近 7 天趋势与完整记录明细",
+                        onClick = onOpenCare,
+                    )
+                    HorizontalDivider()
+                    MenuRow(
+                        title = "自费疫苗与替代方案（已选 ${enabledOptions.size} 项）",
+                        subtitle = "勾选五联、13价肺炎、轮状、EV71、水痘、流感等",
+                        onClick = { showVaccineOptions = true },
+                    )
+                }
+            }
+
+            // 3. 设置与数据（外观、提醒、本地备份与软件更新）
+            item(key = "settings_and_data") {
+                SectionCard(title = "设置与数据") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 6.dp)) {
+                        Text("外观", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
+                        Text(
+                            "仅对当前手机生效，夜间喂奶推荐暖棕深色模式",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            ThemeMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = themeMode == mode,
+                                    onClick = { container.prefs.setThemeMode(mode) },
+                                    label = { Text(mode.label, style = MaterialTheme.typography.labelMedium) },
+                                )
+                            }
+                        }
+                    }
+                    HorizontalDivider()
+                    MenuRow(
+                        title = "疫苗到期提醒设置",
+                        subtitle = if (reminderEnabled) "已开启 · 每日约 9:00 检查，提前 ${reminderDays} 天提醒" else "已关闭 · 点此开启每日提醒",
+                        onClick = { showReminderSheet = true },
+                    )
+                    HorizontalDivider()
+                    MenuRow(
+                        title = "本地文件备份与恢复",
+                        subtitle = "导出或导入完整 .zip 备份包（含所有记录与照片）",
+                        onClick = { showLocalBackupSheet = true },
+                    )
+                    HorizontalDivider()
+                    val updateSubtitle = when {
+                        updateState is AppUpdateState.Checking -> "正在从七牛云检查最新版本…"
+                        latestAvailableUpdate != null -> "发现新版本 v${latestAvailableUpdate!!.versionName}，点此立即更新"
+                        else -> "当前版本 v${BuildConfig.VERSION_NAME} · 从七牛云检测并更新"
+                    }
+                    MenuRow(
+                        title = "检查软件更新",
+                        subtitle = updateSubtitle,
+                        onClick = {
+                            if (updateState !is AppUpdateState.Checking) {
+                                scope.launch {
+                                    when (val res = container.appUpdateManager.checkForUpdate(manual = true)) {
+                                        is AppUpdateCheckOutcome.UpdateAvailable -> Unit
+                                        AppUpdateCheckOutcome.UpToDate ->
+                                            snackbar.showSnackbar("当前已是最新版本 (v${BuildConfig.VERSION_NAME})")
+                                        AppUpdateCheckOutcome.NotConfigured ->
+                                            snackbar.showSnackbar("请先点击顶部「家庭云同步」配置七牛云空间")
+                                        is AppUpdateCheckOutcome.Error ->
+                                            snackbar.showSnackbar("检查更新失败：${res.message}")
+                                    }
+                                }
+                            }
+                        },
+                    )
+                }
+            }
+
+            // 关于
+            item(key = "about") {
+                Text(
+                    text = "宝宝成长记 v${BuildConfig.VERSION_NAME} · 疫苗目录版本 ${container.vaccineCatalog.version}（国家免疫规划 2026 版）· WHO 2006 生长标准",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
+        }
+    }
+
+    if (showChildSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(onDismissRequest = { showChildSheet = false }, sheetState = sheetState) {
+            Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)) {
+                ChildFormDialogContent(
+                    initial = editingChild,
+                    onDismiss = { showChildSheet = false },
+                    onSave = { child, w, h ->
+                        scope.launch {
+                            container.repo.saveChild(child, w, h, selectAfterSave = true)
+                            showChildSheet = false
+                        }
+                    },
+                )
+                Spacer(Modifier.height(20.dp))
+            }
+        }
+    }
+
+    if (showWebDavSheet) {
+        WebDavConfigSheet(
+            initial = webDavConfig,
+            onTest = { cfg -> container.webDavSync.testConnection(cfg) },
+            onSave = { cfg ->
+                container.webDavConfigStore.save(cfg).onSuccess {
+                    container.webDavSync.rescheduleAutoSync(cfg)
+                    showWebDavSheet = false
+                    scope.launch {
+                        snackbar.showSnackbar("云同步配置已加密保存（每 ${cfg.syncIntervalMinutes} 分钟自动双向同步）")
+                    }
+                }
+            },
+            onDismiss = { showWebDavSheet = false },
+        )
+    }
+
+    deletingChild?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deletingChild = null },
+            title = { Text("删除「${target.name}」的档案？") },
+            text = { Text("该宝宝的所有疫苗、生长、日记、照片和日常记录都会被删除，且无法撤销。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    scope.launch {
+                        container.repo.deleteChild(target.id)
+                        deletingChild = null
+                    }
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingChild = null }) { Text("取消") }
+            },
+        )
+    }
+
+    pendingImportUri?.let { uri ->
+        AlertDialog(
+            onDismissRequest = { pendingImportUri = null },
+            title = { Text("确认从备份恢复？") },
+            text = { Text("导入备份将覆盖当前手机上的所有宝宝记录和照片。建议先导出当前数据以防误操作。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val u = uri
+                    pendingImportUri = null
+                    scope.launch {
+                        busy = true
+                        val res = container.backupManager.importFromUri(u)
+                        if (res.isSuccess) container.webDavConfigStore.clearProcessedCache(forceReuploadPhotos = true)
+                        busy = false
+                        snackbar.showSnackbar(res.getOrElse { "恢复失败：${it.message}" })
+                    }
+                }) { Text("确认覆盖恢复") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingImportUri = null }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showVaccineOptions) {
+        VaccineOptionsSheet(
+            catalog = container.vaccineCatalog,
+            enabledOptions = enabledOptions,
+            onToggle = { key, enabled ->
+                scope.launch { container.repo.setVaccineOption(activeChild.id, key, enabled) }
+            },
+            onDismiss = { showVaccineOptions = false },
+        )
+    }
+
+    if (showReminderSheet) {
+        ReminderSettingsSheet(
+            enabled = reminderEnabled,
+            daysBefore = reminderDays,
+            onToggleEnabled = { container.prefs.setReminderEnabled(it) },
+            onSelectDays = { container.prefs.setReminderDaysBefore(it) },
+            onTestNotification = {
+                val sent = VaccineNotifications.notifyUser(
+                    context = context,
+                    id = 999,
+                    title = "疫苗提醒测试",
+                    content = "${activeChild.name}的疫苗到期提醒功能工作正常。",
+                )
+                scope.launch {
+                    snackbar.showSnackbar(
+                        if (sent) "已发送测试通知，请查看通知栏"
+                        else "未发送：请先在系统设置中允许本应用的通知权限"
+                    )
+                }
+            },
+            onDismiss = { showReminderSheet = false },
+        )
+    }
+
+    if (showLocalBackupSheet) {
+        LocalBackupSheet(
+            busy = busy,
+            onExport = {
+                showLocalBackupSheet = false
+                val fileName = "baby-growth-${LocalDate.now()}.zip"
+                exportLauncher.launch(fileName)
+            },
+            onImport = {
+                showLocalBackupSheet = false
+                importLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
+            },
+            onDismiss = { showLocalBackupSheet = false },
+        )
+    }
+}
+
+@Composable
+private fun FamilySyncStatusStrip(
+    config: WebDavConfig,
+    isSyncing: Boolean,
+    enabled: Boolean,
+    onOpenSettings: () -> Unit,
+    onSyncNow: () -> Unit,
+) {
+    val sem = AppTheme.colors
+    val dotColor = when {
+        isSyncing -> MaterialTheme.colorScheme.primary
+        config.isConfigured -> sem.statusDone
+        else -> MaterialTheme.colorScheme.outline
+    }
+    val headline = when {
+        isSyncing -> "家庭云同步 · 正在合并…"
+        !config.isConfigured -> "家庭云同步 · 未配置"
+        else -> {
+            val interval = if (config.autoSyncEnabled) "每${config.syncIntervalMinutes}分钟" else "手动"
+            "${config.summaryTarget()} · $interval"
+        }
+    }
+    val subline = when {
+        isSyncing -> "正在与家人设备双向合并最新记录"
+        !config.isConfigured -> "配置七牛云或 WebDAV，多部手机自动无冲突同步"
+        config.lastSyncAt > 0L -> "上次同步 ${Formatters.time(config.lastSyncAt)} · 点此调整配置"
+        else -> "已就绪 · 点右侧立即同步，或点此调整配置"
+    }
+
+    Surface(
+        onClick = onOpenSettings,
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(dotColor),
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = headline,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subline,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (config.isConfigured) {
+                Button(
+                    onClick = onSyncNow,
+                    enabled = enabled && !isSyncing,
+                    shape = RoundedCornerShape(50),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                    modifier = Modifier.height(34.dp),
+                ) {
+                    Text(if (isSyncing) "同步中" else "同步", style = MaterialTheme.typography.labelMedium)
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onOpenSettings,
+                    enabled = enabled,
+                    shape = RoundedCornerShape(50),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                    modifier = Modifier.height(34.dp),
+                ) {
+                    Text("去配置", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ReminderSettingsSheet(
+    enabled: Boolean,
+    daysBefore: Int,
+    onToggleEnabled: (Boolean) -> Unit,
+    onSelectDays: (Int) -> Unit,
+    onTestNotification: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("疫苗到期提醒设置", style = MaterialTheme.typography.titleLarge)
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("每日自动检查并通知", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "每天约上午 9:00 检查到期与待补种疫苗",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = enabled, onCheckedChange = onToggleEnabled)
+            }
+            if (enabled) {
+                Text("提前提醒天数", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(1, 3, 7).forEach { d ->
+                        FilterChip(
+                            selected = daysBefore == d,
+                            onClick = { onSelectDays(d) },
+                            label = { Text("提前${d}天") },
+                        )
+                    }
+                }
+                OutlinedButton(
+                    onClick = onTestNotification,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("发送一条测试通知")
+                }
+            }
+            Spacer(Modifier.height(20.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LocalBackupSheet(
+    busy: Boolean,
+    onExport: () -> Unit,
+    onImport: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("本地文件备份与恢复", style = MaterialTheme.typography.titleLarge)
+            Text(
+                "导出完整 .zip 备份包（包含全部宝宝档案、喂养/生长/疫苗/日记记录与照片），可保存到手机文件或发到微信收藏。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(
+                onClick = onExport,
+                enabled = !busy,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(46.dp),
+            ) {
+                Text("导出完整备份 (.zip)")
+            }
+            OutlinedButton(
+                onClick = onImport,
+                enabled = !busy,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(46.dp),
+            ) {
+                Text("从 .zip 备份恢复（覆盖当前数据）")
+            }
+            Spacer(Modifier.height(20.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+internal fun WebDavConfigSheet(
+    initial: WebDavConfig,
+    onTest: suspend (WebDavConfig) -> Result<String>,
+    onSave: (WebDavConfig) -> Result<Unit>,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    // 表单草稿仅在弹窗首次打开时初始化，避免后台同步更新 lastSyncAt 冲掉用户正在填写的内容
+    var provider by remember { mutableStateOf(initial.provider) }
+    var url by remember { mutableStateOf(initial.serverUrl) }
+    var username by remember { mutableStateOf(initial.username) }
+    var password by remember { mutableStateOf(initial.password) }
+    var s3Region by remember { mutableStateOf(initial.s3Region) }
+    var s3Bucket by remember { mutableStateOf(initial.s3Bucket) }
+    var s3Prefix by remember { mutableStateOf(initial.s3Prefix) }
+    var allowLanHttp by remember { mutableStateOf(initial.allowLanHttp) }
+    var autoSyncEnabled by remember { mutableStateOf(initial.autoSyncEnabled) }
+    var intervalText by remember { mutableStateOf(initial.syncIntervalMinutes.toString()) }
+    var syncOnlyWifi by remember { mutableStateOf(initial.syncOnlyWifi) }
+    var testResult by remember { mutableStateOf<String?>(null) }
+    var testing by remember { mutableStateOf(false) }
+
+    fun parsedInterval(): Int = WebDavSyncPolicy.clampIntervalMinutes(
+        intervalText.toIntOrNull() ?: WebDavConfig.DEFAULT_INTERVAL_MINUTES
+    )
+
+    fun buildDraft() = initial.copy(
+        provider = provider,
+        serverUrl = url.trim(),
+        username = username.trim(),
+        password = password,
+        s3Region = s3Region.trim(),
+        s3Bucket = s3Bucket.trim(),
+        s3Prefix = s3Prefix.trim().trim('/'),
+        allowLanHttp = allowLanHttp,
+        autoSyncEnabled = autoSyncEnabled,
+        syncIntervalMinutes = parsedInterval(),
+        syncOnlyWifi = syncOnlyWifi,
+    )
+
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("家庭云端同步设置", style = MaterialTheme.typography.titleLarge)
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                SyncProvider.entries.forEach { p ->
+                    FilterChip(
+                        selected = provider == p,
+                        onClick = {
+                            provider = p
+                            testResult = null
+                        },
+                        label = { Text(p.label) },
+                    )
+                }
+            }
+
+            when (provider) {
+                SyncProvider.QINIU_S3 -> {
+                    Text(
+                        "七牛云 Kodo 原生 S3 兼容接口（免自建中转）：选择空间所在区域，填空间名与控制台 AccessKey / SecretKey。全家手机填同一配置即可自动双向合并。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text("存储区域（自动填充官方节点）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        QiniuPresets.REGIONS.forEach { r ->
+                            FilterChip(
+                                selected = s3Region == r.id,
+                                onClick = { s3Region = r.id },
+                                label = { Text(r.label) },
+                            )
+                        }
+                    }
+                    Text(
+                        "节点：${QiniuPresets.byId(s3Region).endpoint}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    OutlinedTextField(
+                        value = s3Bucket,
+                        onValueChange = { s3Bucket = it },
+                        label = { Text("空间名（Bucket）") },
+                        placeholder = { Text("例如：baby-growth") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = s3Prefix,
+                        onValueChange = { s3Prefix = it },
+                        label = { Text("目录前缀（可选）") },
+                        placeholder = { Text("baby-growth") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text("AccessKey (AK)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("SecretKey (SK，加密保存在本机)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                SyncProvider.WEBDAV -> {
+                    Text(
+                        "支持坚果云（需在网页端生成第三方应用密码）或群晖 / Alist 等 WebDAV 服务。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = url == WebDavConfigStore.JIANGUOYUN_PRESET,
+                            onClick = {
+                                url = WebDavConfigStore.JIANGUOYUN_PRESET
+                                allowLanHttp = false
+                            },
+                            label = { Text("填入坚果云地址") },
+                        )
+                    }
+                    OutlinedTextField(
+                        value = url,
+                        onValueChange = { url = it },
+                        label = { Text("WebDAV 目录地址") },
+                        placeholder = { Text("https://dav.jianguoyun.com/dav/BabyGrowth/") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text("账号 / 邮箱") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("应用密码（加密保存在本机）") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { allowLanHttp = !allowLanHttp }) {
+                        Checkbox(checked = allowLanHttp, onCheckedChange = { allowLanHttp = it })
+                        Text("允许局域网 HTTP（仅限家庭 NAS 内网地址）", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+
+                SyncProvider.CUSTOM_S3 -> {
+                    Text(
+                        "支持 Cloudflare R2、MinIO、阿里云 OSS 等标准 S3 兼容对象存储。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = url,
+                        onValueChange = { url = it },
+                        label = { Text("S3 Endpoint 地址") },
+                        placeholder = { Text("https://s3.example.com") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedTextField(
+                            value = s3Region,
+                            onValueChange = { s3Region = it },
+                            label = { Text("Region") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedTextField(
+                            value = s3Bucket,
+                            onValueChange = { s3Bucket = it },
+                            label = { Text("Bucket") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    OutlinedTextField(
+                        value = s3Prefix,
+                        onValueChange = { s3Prefix = it },
+                        label = { Text("目录前缀（可选）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text("AccessKey (AK)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("SecretKey (SK)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { allowLanHttp = !allowLanHttp }) {
+                        Checkbox(checked = allowLanHttp, onCheckedChange = { allowLanHttp = it })
+                        Text("允许局域网 HTTP（如自建内网 MinIO）", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+
+            HorizontalDivider()
+
+            // 自动双向同步间隔（默认 10 分钟，支持自定义）
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("自动双向同步（多家人实时合并）", style = MaterialTheme.typography.titleSmall)
+                    Text("记录后 15 秒自动同步，打开 App 与定时自动拉取家人新记录", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(checked = autoSyncEnabled, onCheckedChange = { autoSyncEnabled = it })
+            }
+
+            if (autoSyncEnabled) {
+                Text("同步间隔（分钟，默认 10 分钟）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    WebDavConfig.INTERVAL_PRESETS.forEach { m ->
+                        FilterChip(
+                            selected = intervalText == m.toString(),
+                            onClick = { intervalText = m.toString() },
+                            label = { Text("${m}分钟") },
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = intervalText,
+                    onValueChange = { intervalText = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("自定义间隔（1~1440 分钟）") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { syncOnlyWifi = !syncOnlyWifi }) {
+                    Checkbox(checked = syncOnlyWifi, onCheckedChange = { syncOnlyWifi = it })
+                    Text("仅在 Wi-Fi 下自动同步（关闭则 4G/5G 也同步）", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+
+            testResult?.let { msg ->
+                Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+            }
+
+            val draft = buildDraft()
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            testing = true
+                            testResult = "正在测试连接…"
+                            val res = onTest(draft)
+                            testing = false
+                            testResult = res.getOrElse { "失败：${it.message}" }
+                        }
+                    },
+                    enabled = !testing && draft.isConfigured,
+                    modifier = Modifier.weight(1f),
+                ) { Text("测试连接") }
+
+                Button(
+                    onClick = {
+                        onSave(draft).onFailure { err ->
+                            testResult = err.message ?: "保存配置失败"
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                ) { Text("保存配置") }
+            }
+            Spacer(Modifier.height(20.dp))
+        }
+    }
+}
+
+@Composable
+private fun SectionCard(title: String, content: @Composable () -> Unit) {
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            content()
+        }
+    }
+}
+
+@Composable
+private fun MenuRow(title: String, subtitle: String, onClick: () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Text("›", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
