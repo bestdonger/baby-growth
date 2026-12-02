@@ -199,10 +199,9 @@ private fun BabyGrowthAppRoot(
                 scope.launch {
                     onboardingBusy = true
                     onboardingStatus = "正在从备份恢复…"
-                    val res = container.backupManager.importFromUri(uri)
-                    if (res.isSuccess) container.webDavConfigStore.clearProcessedCache(forceReuploadPhotos = true)
+                    val res = container.webDavSync.restoreLocalBackupFromUri(uri)
                     onboardingBusy = false
-                    onboardingStatus = res.getOrElse { "恢复失败：${it.message}" }
+                    onboardingStatus = res.fold(onSuccess = { it.summary }, onFailure = { "恢复失败：${it.message}" })
                 }
             }
         }

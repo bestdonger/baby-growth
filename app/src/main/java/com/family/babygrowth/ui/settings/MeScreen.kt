@@ -59,6 +59,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -121,6 +122,7 @@ fun MeScreen(
     var showWebDavSheet by remember { mutableStateOf(false) }
     var showReminderSheet by remember { mutableStateOf(false) }
     var showLocalBackupSheet by remember { mutableStateOf(false) }
+    var pendingExportIncludePhotos by rememberSaveable { mutableStateOf(true) }
     var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
     var busy by remember { mutableStateOf(false) }
 
@@ -128,9 +130,10 @@ fun MeScreen(
         contract = ActivityResultContracts.CreateDocument("application/zip"),
     ) { uri ->
         if (uri != null) {
+            val includePhotos = pendingExportIncludePhotos
             scope.launch {
                 busy = true
-                val res = container.backupManager.exportToUri(uri)
+                val res = container.backupManager.exportToUri(uri, includePhotos = includePhotos)
                 busy = false
                 snackbar.showSnackbar(res.getOrElse { "导出失败：${it.message}" })
             }
@@ -293,7 +296,7 @@ fun MeScreen(
                     HorizontalDivider()
                     MenuRow(
                         title = "本地文件备份与恢复",
-                        subtitle = "导出或导入完整 .zip 备份包（含所有记录与照片）",
+                        subtitle = "支持完整备份（含照片）或仅文字轻量备份，自动突破 512MB 限制",
                         onClick = { showLocalBackupSheet = true },
                     )
                     HorizontalDivider()
@@ -395,17 +398,20 @@ fun MeScreen(
         AlertDialog(
             onDismissRequest = { pendingImportUri = null },
             title = { Text("确认从备份恢复？") },
-            text = { Text("导入备份将覆盖当前手机上的所有宝宝记录和照片。建议先导出当前数据以防误操作。") },
+            text = {
+                Text(
+                    "将覆盖当前手机上的全部宝宝记录。若导入的是完整备份，会同时恢复包内照片；若导入的是「仅文字备份」，则会保留本机现有照片文件。建议先导出当前数据以防误操作。"
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     val u = uri
                     pendingImportUri = null
                     scope.launch {
                         busy = true
-                        val res = container.backupManager.importFromUri(u)
-                        if (res.isSuccess) container.webDavConfigStore.clearProcessedCache(forceReuploadPhotos = true)
+                        val res = container.webDavSync.restoreLocalBackupFromUri(u)
                         busy = false
-                        snackbar.showSnackbar(res.getOrElse { "恢复失败：${it.message}" })
+                        snackbar.showSnackbar(res.fold(onSuccess = { it.summary }, onFailure = { "恢复失败：${it.message}" }))
                     }
                 }) { Text("确认覆盖恢复") }
             },
@@ -453,9 +459,16 @@ fun MeScreen(
     if (showLocalBackupSheet) {
         LocalBackupSheet(
             busy = busy,
-            onExport = {
+            onExportFull = {
                 showLocalBackupSheet = false
-                val fileName = "baby-growth-${LocalDate.now()}.zip"
+                pendingExportIncludePhotos = true
+                val fileName = "baby-growth-full-${LocalDate.now()}.zip"
+                exportLauncher.launch(fileName)
+            },
+            onExportTextOnly = {
+                showLocalBackupSheet = false
+                pendingExportIncludePhotos = false
+                val fileName = "baby-growth-text-${LocalDate.now()}.zip"
                 exportLauncher.launch(fileName)
             },
             onImport = {
@@ -614,7 +627,8 @@ private fun ReminderSettingsSheet(
 @Composable
 private fun LocalBackupSheet(
     busy: Boolean,
-    onExport: () -> Unit,
+    onExportFull: () -> Unit,
+    onExportTextOnly: () -> Unit,
     onImport: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -626,17 +640,25 @@ private fun LocalBackupSheet(
         ) {
             Text("本地文件备份与恢复", style = MaterialTheme.typography.titleLarge)
             Text(
-                "导出完整 .zip 备份包（包含全部宝宝档案、喂养/生长/疫苗/日记记录与照片），可保存到手机文件或发到微信收藏。",
+                "完整备份包含全部记录与照片，流式写入不受 512MB 上限限制；仅文字轻量备份体积通常仅几十 KB，适合发微信留档，恢复时不会删除本机现有照片。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Button(
-                onClick = onExport,
+                onClick = onExportFull,
                 enabled = !busy,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth().height(46.dp),
             ) {
-                Text("导出完整备份 (.zip)")
+                Text("导出完整备份（含全部照片 .zip）")
+            }
+            OutlinedButton(
+                onClick = onExportTextOnly,
+                enabled = !busy,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(46.dp),
+            ) {
+                Text("导出仅文字轻量备份（不含照片 .zip）")
             }
             OutlinedButton(
                 onClick = onImport,
