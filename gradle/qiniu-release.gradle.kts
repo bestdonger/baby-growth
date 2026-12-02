@@ -312,7 +312,7 @@ fun verifyApkSignerBeforeUpload(
     if (apkSignerProc.waitFor() != 0) {
         throw GradleException("[QiniuRelease] apksigner 校验失败，拒绝上传：\n$apkSignerOut")
     }
-    val signerDigests = Regex("Signer #\\d+ certificate SHA-256 digest\\s*:\\s*([0-9a-fA-F:]{64,95})")
+    val signerDigests = Regex("(?m)^(?:Signer #\\d+|V\\d+ Signer:?)\\s+certificate SHA-256 digest\\s*:\\s*([0-9a-fA-F:]{64,95})")
         .findAll(apkSignerOut)
         .map { it.groupValues[1].replace(":", "").lowercase() }
         .toSet()
