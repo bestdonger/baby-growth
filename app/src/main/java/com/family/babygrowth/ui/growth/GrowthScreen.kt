@@ -319,14 +319,14 @@ fun GrowthScreen(
                             Surface(
                                 onClick = { selectedPoint = null },
                                 shape = RoundedCornerShape(10.dp),
-                                color = sem.coralContainer,
+                                color = sem.brandContainer,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text(
                                     text = detail,
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = sem.coralText,
+                                    color = sem.brandText,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                                 )
                             }
@@ -346,7 +346,7 @@ fun GrowthScreen(
                         )
 
                         Text(
-                            text = "色带为 WHO 百分位（P3 / P15 / P50 / P85 / P97），红线为宝宝实测值；轻点曲线圆点可看当次详情。",
+                            text = "色带与虚线为 WHO 百分位（P3 / P15 / P50 / P85 / P97），粗实线为宝宝实测值；轻点圆点可看详情。",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -446,7 +446,8 @@ private fun WhoGrowthChart(
     val bandColorInner = sem.whoBandInner
     val medianColor = sem.whoRefMedian
     val refLineColor = sem.whoRefOuter
-    val babyLineColor = MaterialTheme.colorScheme.primary
+    val babyLineColor = sem.chartBabyLine
+    val selectionLineColor = sem.chartSelectionLine
     val pointHaloColor = sem.chartPointHalo
     val gridColor = sem.chartGrid
     val labelTextColor = MaterialTheme.colorScheme.onSurfaceVariant
@@ -483,7 +484,21 @@ private fun WhoGrowthChart(
         fun xOf(day: Int): Float = padLeftPx + (day.toFloat() / maxDays.coerceAtLeast(1)) * chartW
         fun yOf(v: Double): Float = padTopPx + chartH - ((v - minY) / spanY).toFloat() * chartH
 
-        // 水平网格线 & Y轴刻度
+        // 1. 先绘制不透明 WHO 百分位参考带（P3..P97 与 P15..P85），确保后续网格与曲线清晰叠在色带之上
+        fun fillBand(low: List<Pair<Int, Double>>, high: List<Pair<Int, Double>>, color: Color) {
+            if (low.isEmpty() || high.isEmpty()) return
+            val path = Path().apply {
+                moveTo(xOf(low.first().first), yOf(low.first().second))
+                low.forEach { lineTo(xOf(it.first), yOf(it.second)) }
+                high.reversed().forEach { lineTo(xOf(it.first), yOf(it.second)) }
+                close()
+            }
+            drawPath(path, color = color)
+        }
+        fillBand(curves[0].second, curves[4].second, bandColorOuter)
+        fillBand(curves[1].second, curves[3].second, bandColorInner)
+
+        // 2. 水平与纵向网格线 & 坐标刻度（叠于色带之上不再被覆盖）
         val textPaint = android.graphics.Paint().apply {
             isAntiAlias = true
             color = android.graphics.Color.argb(
@@ -507,7 +522,6 @@ private fun WhoGrowthChart(
             )
         }
 
-        // X轴月龄刻度
         val monthStep = when (maxMonths) {
             6 -> 1
             12 -> 2
@@ -523,22 +537,9 @@ private fun WhoGrowthChart(
             m += monthStep
         }
 
-        // 绘制百分位色带：P3..P97 和 P15..P85
-        fun fillBand(low: List<Pair<Int, Double>>, high: List<Pair<Int, Double>>, color: Color) {
-            if (low.isEmpty() || high.isEmpty()) return
-            val path = Path().apply {
-                moveTo(xOf(low.first().first), yOf(low.first().second))
-                low.forEach { lineTo(xOf(it.first), yOf(it.second)) }
-                high.reversed().forEach { lineTo(xOf(it.first), yOf(it.second)) }
-                close()
-            }
-            drawPath(path, color = color)
-        }
-        fillBand(curves[0].second, curves[4].second, bandColorOuter)
-        fillBand(curves[1].second, curves[3].second, bandColorInner)
-
-        // 绘制 5 条百分位参考曲线 + 右侧文字标签
-        val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
+        // 3. 绘制 5 条百分位参考曲线（P50 采用长虚线、其余采用短虚线，与宝宝粗实线彻底区分）
+        val shortDash = PathEffect.dashPathEffect(floatArrayOf(7f, 6f), 0f)
+        val medianDash = PathEffect.dashPathEffect(floatArrayOf(15f, 7f), 0f)
         curves.forEachIndexed { idx, (name, pts) ->
             if (pts.size < 2) return@forEachIndexed
             val path = Path().apply {
@@ -550,8 +551,8 @@ private fun WhoGrowthChart(
                 path = path,
                 color = if (isMedian) medianColor else refLineColor,
                 style = Stroke(
-                    width = if (isMedian) 2.dp.toPx() else 1.2.dp.toPx(),
-                    pathEffect = if (isMedian) null else dash,
+                    width = if (isMedian) 1.9.dp.toPx() else 1.2.dp.toPx(),
+                    pathEffect = if (isMedian) medianDash else shortDash,
                 ),
             )
             val last = pts.last()
@@ -567,20 +568,21 @@ private fun WhoGrowthChart(
         if (selectedPoint != null && selectedPoint.ageDays in 0..maxDays) {
             val sx = xOf(selectedPoint.ageDays)
             drawLine(
-                color = babyLineColor.copy(alpha = 0.55f),
+                color = selectionLineColor,
                 start = Offset(sx, padTopPx),
                 end = Offset(sx, padTopPx + chartH),
                 strokeWidth = 1.4.dp.toPx(),
-                pathEffect = dash,
+                pathEffect = shortDash,
             )
         }
 
-        // 绘制宝宝实测折线与圆点
+        // 4. 绘制宝宝实测折线（先描浅底/暗底外轮廓，再绘粗实线，即使与 P50 重合也清晰可辨）与圆点
         if (visiblePoints.size >= 2) {
             val babyPath = Path().apply {
                 moveTo(xOf(visiblePoints.first().ageDays), yOf(visiblePoints.first().value))
                 visiblePoints.drop(1).forEach { lineTo(xOf(it.ageDays), yOf(it.value)) }
             }
+            drawPath(babyPath, color = pointHaloColor, style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round))
             drawPath(babyPath, color = babyLineColor, style = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round))
         }
         visiblePoints.forEach { pt ->

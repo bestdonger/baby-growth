@@ -899,7 +899,7 @@ private fun DiaryCard(
                     }
                 }
                 if (!entry.milestone.isNullOrBlank()) {
-                    StatusBadge(text = "★ ${entry.milestone}", fg = AppTheme.colors.coralText, bg = AppTheme.colors.coralContainer)
+                    StatusBadge(text = "★ ${entry.milestone}", fg = AppTheme.colors.brandText, bg = AppTheme.colors.brandContainer)
                 }
                 IconButton(onClick = onDelete) {
                     Icon(Icons.Default.Delete, contentDescription = "删除", tint = MaterialTheme.colorScheme.onSurfaceVariant)

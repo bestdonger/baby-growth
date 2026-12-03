@@ -403,4 +403,31 @@ object AppIcons {
             }
         }
     }
+
+    /** 辅食台账：宝宝辅食碗与小勺 */
+    val SolidFood: ImageVector by lazy {
+        outlineIcon("SolidFood") {
+            strokePath {
+                moveTo(4f, 12f)
+                horizontalLineTo(20f)
+                curveTo(19.7f, 16.6f, 16.5f, 19.5f, 12f, 19.5f)
+                curveTo(7.5f, 19.5f, 4.3f, 16.6f, 4f, 12f)
+                close()
+            }
+            strokePath {
+                moveTo(9f, 19.5f)
+                horizontalLineTo(15f)
+            }
+            strokePath {
+                moveTo(14.5f, 12f)
+                lineTo(18.5f, 5.5f)
+            }
+            strokePath(1.6f) {
+                moveTo(9f, 8.8f)
+                curveTo(9f, 7.6f, 10.2f, 7.2f, 10.2f, 6f)
+                moveTo(12f, 8.8f)
+                curveTo(12f, 7.6f, 13.2f, 7.2f, 13.2f, 6f)
+            }
+        }
+    }
 }

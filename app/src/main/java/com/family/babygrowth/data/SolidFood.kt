@@ -171,6 +171,8 @@ data class SolidLedgerSnapshot(
     val foods: List<SolidFoodSummary>,
     val untaggedLegacyLogs: List<CareLog>,
     val totalSolidMeals: Int,
+    /** 按唯一餐次（CareLog.id）去重统计记录过不良反应的餐次数，避免多食材同餐被重复计数 */
+    val adverseMealCount: Int = 0,
 )
 
 enum class SolidLedgerFilter(val label: String) {
@@ -271,10 +273,16 @@ object SolidFoodLedger {
                 .thenBy { it.key }
         )
 
+        val adverseMealCount = solidLogs
+            .filter { SolidReaction.isAdverse(it.solidDetails?.reaction) }
+            .distinctBy { if (it.id != 0L) it.id else System.identityHashCode(it) }
+            .size
+
         return SolidLedgerSnapshot(
             foods = summaries,
             untaggedLegacyLogs = untagged.sortedWith(compareByDescending<CareLog> { it.start }.thenByDescending { it.id }),
             totalSolidMeals = solidLogs.size,
+            adverseMealCount = adverseMealCount,
         )
     }
 
@@ -291,9 +299,8 @@ object SolidFoodLedger {
                 SolidLedgerFilter.WITH_REACTION -> summary.hasAnyAdverseReaction
                 SolidLedgerFilter.UNTAGGED -> false
             }
-            val matchesQuery = normQuery.isEmpty() ||
-                summary.key.contains(normQuery) ||
-                summary.meals.any { SolidFoodCodec.normalizeKey(it.note).contains(normQuery) }
+            // 结构化食材卡严格按食材名匹配，避免某餐仅标了南瓜但备注提到蛋黄时把南瓜卡误搜出来
+            val matchesQuery = normQuery.isEmpty() || summary.key.contains(normQuery)
             matchesFilter && matchesQuery
         }
         val matchedUntagged = snapshot.untaggedLegacyLogs.filter { log ->

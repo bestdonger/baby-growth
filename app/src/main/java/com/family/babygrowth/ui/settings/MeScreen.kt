@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,14 +20,20 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
@@ -65,6 +72,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -72,8 +84,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.family.babygrowth.AppContainer
 import com.family.babygrowth.BuildConfig
+import com.family.babygrowth.data.CareKind
 import com.family.babygrowth.data.Formatters
+import com.family.babygrowth.data.SolidFoodLedger
+import com.family.babygrowth.data.SolidReaction
 import com.family.babygrowth.data.ThemeMode
+import com.family.babygrowth.data.ThemePalette
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.sync.QiniuPresets
 import com.family.babygrowth.data.sync.SyncProvider
@@ -86,6 +102,7 @@ import com.family.babygrowth.data.update.AppUpdateState
 import com.family.babygrowth.ui.child.ChildFormDialogContent
 import com.family.babygrowth.ui.components.BabyAvatar
 import com.family.babygrowth.ui.theme.AppTheme
+import com.family.babygrowth.ui.theme.ThemePalettes
 import com.family.babygrowth.ui.vaccine.VaccineOptionsSheet
 import com.family.babygrowth.work.VaccineNotifications
 import kotlinx.coroutines.launch
@@ -97,9 +114,11 @@ fun MeScreen(
     container: AppContainer,
     activeChild: Child,
     allChildren: List<Child>,
+    isDarkTheme: Boolean,
     onSelectChild: (Long) -> Unit,
     onOpenMedical: () -> Unit,
     onOpenCare: () -> Unit,
+    onOpenSolidLedger: () -> Unit,
     onOpenShareCard: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -109,7 +128,12 @@ fun MeScreen(
     val reminderEnabled by container.prefs.reminderEnabled.collectAsState()
     val reminderDays by container.prefs.reminderDaysBefore.collectAsState()
     val themeMode by container.prefs.themeMode.collectAsState()
+    val themePalette by container.prefs.themePalette.collectAsState()
     val enabledOptions by container.repo.vaccineOptions(activeChild.id).collectAsState(initial = emptySet())
+    val rawSolidLogs by remember(activeChild.id) { container.repo.allSolidLogs(activeChild.id) }.collectAsState(initial = emptyList())
+    val solidSnapshot = remember(rawSolidLogs, activeChild.id) {
+        SolidFoodLedger.build(rawSolidLogs.filter { it.childId == activeChild.id && it.kind == CareKind.SOLID })
+    }
     val webDavConfig by container.webDavConfigStore.configFlow.collectAsState()
     val isSyncing by container.webDavSync.isSyncing.collectAsState()
     val updateState by container.appUpdateManager.state.collectAsState()
@@ -250,9 +274,23 @@ fun MeScreen(
                         onClick = onOpenMedical,
                     )
                     HorizontalDivider()
+                    val solidSubtitle = if (solidSnapshot.foods.isEmpty() && solidSnapshot.untaggedLegacyLogs.isEmpty()) {
+                        "查食材首次尝试与餐次反应观察"
+                    } else {
+                        buildString {
+                            append("已尝 ${solidSnapshot.foods.size} 种食材 · 共 ${solidSnapshot.totalSolidMeals} 餐")
+                            if (solidSnapshot.adverseMealCount > 0) append("（${solidSnapshot.adverseMealCount} 餐记录过反应）")
+                        }
+                    }
                     MenuRow(
-                        title = "日常喂养 / 睡眠 / 尿布明细",
-                        subtitle = "24h 节律条、近 7 天趋势与完整记录明细",
+                        title = "辅食台账",
+                        subtitle = solidSubtitle,
+                        onClick = onOpenSolidLedger,
+                    )
+                    HorizontalDivider()
+                    MenuRow(
+                        title = "日常照护记录",
+                        subtitle = "喂养、睡眠、尿布、辅食明细与 24h 节律趋势",
                         onClick = onOpenCare,
                     )
                     HorizontalDivider()
@@ -267,10 +305,10 @@ fun MeScreen(
             // 3. 设置与数据（外观、提醒、本地备份与软件更新）
             item(key = "settings_and_data") {
                 SectionCard(title = "设置与数据") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 6.dp)) {
-                        Text("外观", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(vertical = 6.dp)) {
+                        Text("外观与配色", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
                         Text(
-                            "仅对当前手机生效，夜间喂奶推荐暖棕深色模式",
+                            "仅对当前手机生效，夜间喂奶推荐护眼深色模式",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -283,6 +321,26 @@ fun MeScreen(
                                     selected = themeMode == mode,
                                     onClick = { container.prefs.setThemeMode(mode) },
                                     label = { Text(mode.label, style = MaterialTheme.typography.labelMedium) },
+                                )
+                            }
+                        }
+                        Text(
+                            "主题配色",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .selectableGroup(),
+                        ) {
+                            items(ThemePalette.entries, key = { it.id }) { palette ->
+                                ThemePaletteSwatchCard(
+                                    palette = palette,
+                                    isDarkTheme = isDarkTheme,
+                                    selected = themePalette == palette,
+                                    onClick = { container.prefs.setThemePalette(palette) },
                                 )
                             }
                         }
@@ -477,6 +535,89 @@ fun MeScreen(
             },
             onDismiss = { showLocalBackupSheet = false },
         )
+    }
+}
+
+@Composable
+private fun ThemePaletteSwatchCard(
+    palette: ThemePalette,
+    isDarkTheme: Boolean,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val preview = remember(palette, isDarkTheme) {
+        ThemePalettes.resolve(palette = palette, darkTheme = isDarkTheme).colorScheme
+    }
+    val borderColor = if (selected) preview.primary else MaterialTheme.colorScheme.outlineVariant
+    val borderWidth = if (selected) 2.dp else 1.dp
+    val cardBg = if (selected) preview.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow
+    val textColor = if (selected) preview.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = cardBg,
+        modifier = Modifier
+            .widthIn(min = 86.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .border(borderWidth, borderColor, RoundedCornerShape(14.dp))
+            .selectable(
+                selected = selected,
+                role = Role.RadioButton,
+                onClick = onClick,
+            )
+            .semantics(mergeDescendants = true) {
+                contentDescription = "${palette.label}，${palette.description}"
+            },
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy((-6).dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(20.dp)
+                        .clip(CircleShape)
+                        .background(preview.background)
+                        .border(1.dp, preview.outline, CircleShape),
+                )
+                Box(
+                    modifier = Modifier
+                        .size(20.dp)
+                        .clip(CircleShape)
+                        .background(preview.surfaceContainerHigh)
+                        .border(1.dp, preview.outline, CircleShape),
+                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(preview.primary),
+                ) {
+                    if (selected) {
+                        Icon(
+                            imageVector = Icons.Default.Check,
+                            contentDescription = null,
+                            tint = preview.onPrimary,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                }
+            }
+            Text(
+                text = palette.label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = textColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

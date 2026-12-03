@@ -41,6 +41,27 @@ enum class ThemeMode(val label: String) {
     }
 }
 
+enum class ThemePalette(
+    val id: String,
+    val label: String,
+    val description: String,
+) {
+    CORAL("coral", "暖珊瑚", "经典暖桃奶油"),
+    SAGE("sage", "鼠尾草绿", "清新植物森系"),
+    SEA_MIST("sea_mist", "海雾蓝", "柔和通透北欧蓝"),
+    DUSK_PLUM("dusk_plum", "暮梅紫", "静谧温柔晚安紫"),
+    OAT_LATTE("oat_latte", "燕麦奶咖", "温润极简奶茶");
+
+    companion object {
+        fun fromStoredId(raw: String?): ThemePalette {
+            val cleaned = raw?.trim().orEmpty()
+            if (cleaned.isEmpty()) return CORAL
+            return entries.firstOrNull { it.id.equals(cleaned, ignoreCase = true) || it.name.equals(cleaned, ignoreCase = true) }
+                ?: CORAL
+        }
+    }
+}
+
 class AppPrefs(context: Context) {
     private val sp = context.getSharedPreferences("baby_growth_prefs", Context.MODE_PRIVATE)
 
@@ -56,9 +77,17 @@ class AppPrefs(context: Context) {
     private val _themeMode = MutableStateFlow(ThemeMode.fromStoredName(sp.getString(KEY_THEME_MODE, null)))
     val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
 
+    private val _themePalette = MutableStateFlow(ThemePalette.fromStoredId(sp.getString(KEY_THEME_PALETTE, null)))
+    val themePalette: StateFlow<ThemePalette> = _themePalette.asStateFlow()
+
     fun setThemeMode(mode: ThemeMode) {
         _themeMode.value = mode
         sp.edit().putString(KEY_THEME_MODE, mode.name).apply()
+    }
+
+    fun setThemePalette(palette: ThemePalette) {
+        _themePalette.value = palette
+        sp.edit().putString(KEY_THEME_PALETTE, palette.id).apply()
     }
 
     fun setActiveChildId(id: Long?) {
@@ -137,6 +166,7 @@ class AppPrefs(context: Context) {
         private const val KEY_CACHED_UPDATE_MANIFEST = "cached_update_manifest_json"
         private const val KEY_IGNORED_UPDATE_CODE = "ignored_update_version_code"
         private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_THEME_PALETTE = "theme_palette"
     }
 }
 

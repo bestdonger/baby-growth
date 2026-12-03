@@ -23,13 +23,20 @@ object CareHistoryHelper {
         zone: ZoneId = ZoneId.systemDefault(),
     ): Long? = jumpDate?.plusDays(1)?.atStartOfDay(zone)?.toInstant()?.toEpochMilli()
 
+    fun earliestRecordDate(
+        earliestStartMillis: Long?,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): LocalDate? {
+        if (earliestStartMillis == null || earliestStartMillis <= 0L) return null
+        return Instant.ofEpochMilli(earliestStartMillis).atZone(zone).toLocalDate()
+    }
+
     fun firstMonthJumpDate(
         earliestStartMillis: Long?,
         today: LocalDate = LocalDate.now(),
         zone: ZoneId = ZoneId.systemDefault(),
     ): LocalDate? {
-        if (earliestStartMillis == null || earliestStartMillis <= 0L) return null
-        val earliestDate = Instant.ofEpochMilli(earliestStartMillis).atZone(zone).toLocalDate()
+        val earliestDate = earliestRecordDate(earliestStartMillis, zone) ?: return null
         val endOfMonth = YearMonth.from(earliestDate).atEndOfMonth()
         return if (endOfMonth.isAfter(today)) today else endOfMonth
     }

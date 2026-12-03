@@ -435,13 +435,13 @@ private fun VaccineSummaryCard(
                 Surface(
                     onClick = onOpenBatch,
                     shape = RoundedCornerShape(10.dp),
-                    color = AppTheme.colors.coralContainer,
+                    color = AppTheme.colors.brandContainer,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
                         text = "有 $overdueCount 剂历史剂次未勾选 · 点此一键批量补录 ›",
                         style = MaterialTheme.typography.labelMedium,
-                        color = AppTheme.colors.coralText,
+                        color = AppTheme.colors.brandText,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     )

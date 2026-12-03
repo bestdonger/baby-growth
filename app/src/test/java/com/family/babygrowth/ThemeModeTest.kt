@@ -2,12 +2,11 @@ package com.family.babygrowth
 
 import androidx.compose.ui.graphics.Color
 import com.family.babygrowth.data.ThemeMode
-import com.family.babygrowth.ui.theme.BabyDarkColorScheme
-import com.family.babygrowth.ui.theme.BabyLightColorScheme
-import com.family.babygrowth.ui.theme.DarkSemanticColors
-import com.family.babygrowth.ui.theme.LightSemanticColors
+import com.family.babygrowth.data.ThemePalette
+import com.family.babygrowth.ui.theme.ThemePalettes
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.pow
@@ -15,10 +14,15 @@ import kotlin.math.pow
 class ThemeModeTest {
 
     @Test
-    fun missingOrUnknownPreferenceUsesSystem() {
+    fun missingOrUnknownPreferenceUsesDefaultModeAndPalette() {
         assertEquals(ThemeMode.SYSTEM, ThemeMode.fromStoredName(null))
         assertEquals(ThemeMode.SYSTEM, ThemeMode.fromStoredName(""))
         assertEquals(ThemeMode.SYSTEM, ThemeMode.fromStoredName("UNKNOWN_MODE"))
+
+        assertEquals(ThemePalette.CORAL, ThemePalette.fromStoredId(null))
+        assertEquals(ThemePalette.CORAL, ThemePalette.fromStoredId(""))
+        assertEquals(ThemePalette.CORAL, ThemePalette.fromStoredId("   "))
+        assertEquals(ThemePalette.CORAL, ThemePalette.fromStoredId("NON_EXISTENT_PALETTE"))
     }
 
     @Test
@@ -32,69 +36,114 @@ class ThemeModeTest {
     }
 
     @Test
-    fun quickToggleUsesEffectiveAppearanceAndPersistedNamesRoundTrip() {
+    fun quickToggleUsesEffectiveAppearanceAndPersistedIdsRoundTrip() {
         assertEquals(ThemeMode.DARK, ThemeMode.toggledFromEffective(currentlyDark = false))
         assertEquals(ThemeMode.LIGHT, ThemeMode.toggledFromEffective(currentlyDark = true))
         for (mode in ThemeMode.entries) {
             assertEquals(mode, ThemeMode.fromStoredName(mode.name))
         }
+        val ids = ThemePalette.entries.map { it.id }
+        assertEquals(ids.size, ids.toSet().size)
+        for (palette in ThemePalette.entries) {
+            assertEquals(palette, ThemePalette.fromStoredId(palette.id))
+            assertEquals(palette, ThemePalette.fromStoredId(palette.name))
+        }
     }
 
     @Test
-    fun semanticLightAndDarkPalettesMeetWcagContrastOverActualSurfaces() {
-        val textPairs = listOf(
-            // Light mode text pairs (>= 4.5:1)
-            Triple("light syncing chip onPrimaryContainer/primaryContainer", BabyLightColorScheme.onPrimaryContainer, BabyLightColorScheme.primaryContainer),
-            Triple("light coralText/surface", LightSemanticColors.coralText, BabyLightColorScheme.surface),
-            Triple("light coralText/coralContainer", LightSemanticColors.coralText, LightSemanticColors.coralContainer),
-            Triple("light onCoralContainer/coralContainer", LightSemanticColors.onCoralContainer, LightSemanticColors.coralContainer),
-            Triple("light statusDone/statusDoneBg", LightSemanticColors.statusDone, LightSemanticColors.statusDoneBg),
-            Triple("light statusSoon/statusSoonBg", LightSemanticColors.statusSoon, LightSemanticColors.statusSoonBg),
-            Triple("light statusOverdue/statusOverdueBg", LightSemanticColors.statusOverdue, LightSemanticColors.statusOverdueBg),
-            Triple("light statusUpcoming/statusUpcomingBg", LightSemanticColors.statusUpcoming, LightSemanticColors.statusUpcomingBg),
-            Triple("light accentMilk/accentMilkBg", LightSemanticColors.accentMilk, LightSemanticColors.accentMilkBg),
-            Triple("light onAccentMilk/accentMilk", LightSemanticColors.onAccentMilk, LightSemanticColors.accentMilk),
-            Triple("light accentSleep/accentSleepBg", LightSemanticColors.accentSleep, LightSemanticColors.accentSleepBg),
-            Triple("light onAccentSleep/accentSleep", LightSemanticColors.onAccentSleep, LightSemanticColors.accentSleep),
-            Triple("light accentDiaper/accentDiaperBg", LightSemanticColors.accentDiaper, LightSemanticColors.accentDiaperBg),
-            Triple("light accentSolid/accentSolidBg", LightSemanticColors.accentSolid, LightSemanticColors.accentSolidBg),
-            Triple("light accentPaid/accentPaidBg", LightSemanticColors.accentPaid, LightSemanticColors.accentPaidBg),
-            // Dark mode text pairs (>= 4.5:1)
-            Triple("dark syncing chip onPrimaryContainer/primaryContainer", BabyDarkColorScheme.onPrimaryContainer, BabyDarkColorScheme.primaryContainer),
-            Triple("dark onBackground/background", BabyDarkColorScheme.onBackground, BabyDarkColorScheme.background),
-            Triple("dark onSurface/surface", BabyDarkColorScheme.onSurface, BabyDarkColorScheme.surface),
-            Triple("dark onSurfaceVariant/surface", BabyDarkColorScheme.onSurfaceVariant, BabyDarkColorScheme.surface),
-            Triple("dark coralText/surface", DarkSemanticColors.coralText, BabyDarkColorScheme.surface),
-            Triple("dark coralText/coralContainer", DarkSemanticColors.coralText, DarkSemanticColors.coralContainer),
-            Triple("dark onCoralContainer/coralContainer", DarkSemanticColors.onCoralContainer, DarkSemanticColors.coralContainer),
-            Triple("dark statusDone/statusDoneBg", DarkSemanticColors.statusDone, DarkSemanticColors.statusDoneBg),
-            Triple("dark onStatusDone/statusDone", DarkSemanticColors.onStatusDone, DarkSemanticColors.statusDone),
-            Triple("dark statusSoon/statusSoonBg", DarkSemanticColors.statusSoon, DarkSemanticColors.statusSoonBg),
-            Triple("dark statusOverdue/statusOverdueBg", DarkSemanticColors.statusOverdue, DarkSemanticColors.statusOverdueBg),
-            Triple("dark statusUpcoming/statusUpcomingBg", DarkSemanticColors.statusUpcoming, DarkSemanticColors.statusUpcomingBg),
-            Triple("dark accentMilk/accentMilkBg", DarkSemanticColors.accentMilk, DarkSemanticColors.accentMilkBg),
-            Triple("dark onAccentMilk/accentMilk", DarkSemanticColors.onAccentMilk, DarkSemanticColors.accentMilk),
-            Triple("dark accentSleep/accentSleepBg", DarkSemanticColors.accentSleep, DarkSemanticColors.accentSleepBg),
-            Triple("dark onAccentSleep/accentSleep", DarkSemanticColors.onAccentSleep, DarkSemanticColors.accentSleep),
-            Triple("dark accentDiaper/accentDiaperBg", DarkSemanticColors.accentDiaper, DarkSemanticColors.accentDiaperBg),
-            Triple("dark accentSolid/accentSolidBg", DarkSemanticColors.accentSolid, DarkSemanticColors.accentSolidBg),
-            Triple("dark accentPaid/accentPaidBg", DarkSemanticColors.accentPaid, DarkSemanticColors.accentPaidBg),
-        )
-        for ((name, fg, bg) in textPairs) {
-            val ratio = contrastRatio(compositeOver(fg, bg), bg)
-            assertTrue("$name contrast $ratio < 4.5", ratio >= 4.5)
+    fun sagePaletteUsesDistinctNonGreenBabyChartLineAndCoralDarkAvoidsMilkCollision() {
+        for (dark in listOf(false, true)) {
+            val sage = ThemePalettes.resolve(ThemePalette.SAGE, darkTheme = dark)
+            assertNotEquals("SAGE chartBabyLine must not reuse green primary", sage.colorScheme.primary, sage.semantic.chartBabyLine)
+            val coral = ThemePalettes.resolve(ThemePalette.CORAL, darkTheme = dark)
+            assertNotEquals("CORAL primary must remain distinct from accentMilk", coral.colorScheme.primary, coral.semantic.accentMilk)
         }
+    }
 
-        // Chart & meaningful graphical marks (>= 3.0:1)
-        val graphicPairs = listOf(
-            Triple("light whoRefMedian/surface", LightSemanticColors.whoRefMedian, BabyLightColorScheme.surface),
-            Triple("dark whoRefMedian/surface", DarkSemanticColors.whoRefMedian, BabyDarkColorScheme.surface),
-            Triple("dark whoRefOuter/surface", DarkSemanticColors.whoRefOuter, BabyDarkColorScheme.surface),
-            Triple("dark primary/surface", BabyDarkColorScheme.primary, BabyDarkColorScheme.surface),
-        )
-        for ((name, fg, bg) in graphicPairs) {
-            val ratio = contrastRatio(compositeOver(fg, bg), bg)
-            assertTrue("$name contrast $ratio < 3.0", ratio >= 3.0)
+    @Test
+    fun allFivePalettesAcrossLightAndDarkMeetWcagContrastForTextHeroAndCharts() {
+        for (palette in ThemePalette.entries) {
+            for (dark in listOf(false, true)) {
+                val tag = "${palette.id}_${if (dark) "dark" else "light"}"
+                val resolved = ThemePalettes.resolve(palette = palette, darkTheme = dark)
+                val cs = resolved.colorScheme
+                val sem = resolved.semantic
+
+                val textPairs = listOf(
+                    Triple("$tag onPrimary/primary", cs.onPrimary, cs.primary),
+                    Triple("$tag primary/surface", cs.primary, cs.surface),
+                    Triple("$tag primary/surfaceVariant", cs.primary, cs.surfaceVariant),
+                    Triple("$tag onPrimaryContainer/primaryContainer", cs.onPrimaryContainer, cs.primaryContainer),
+                    Triple("$tag brandText/surface", sem.brandText, cs.surface),
+                    Triple("$tag brandText/brandContainer", sem.brandText, sem.brandContainer),
+                    Triple("$tag onBrandContainer/brandContainer", sem.onBrandContainer, sem.brandContainer),
+                    Triple("$tag onSecondary/secondary", cs.onSecondary, cs.secondary),
+                    Triple("$tag onSecondaryContainer/secondaryContainer", cs.onSecondaryContainer, cs.secondaryContainer),
+                    Triple("$tag onTertiary/tertiary", cs.onTertiary, cs.tertiary),
+                    Triple("$tag onTertiaryContainer/tertiaryContainer", cs.onTertiaryContainer, cs.tertiaryContainer),
+                    Triple("$tag onError/error", cs.onError, cs.error),
+                    Triple("$tag onErrorContainer/errorContainer", cs.onErrorContainer, cs.errorContainer),
+                    Triple("$tag inverseOnSurface/inverseSurface", cs.inverseOnSurface, cs.inverseSurface),
+                    Triple("$tag inversePrimary/inverseSurface", cs.inversePrimary, cs.inverseSurface),
+                    Triple("$tag onBackground/background", cs.onBackground, cs.background),
+                    Triple("$tag onSurface/surface", cs.onSurface, cs.surface),
+                    Triple("$tag onSurfaceVariant/surface", cs.onSurfaceVariant, cs.surface),
+                    Triple("$tag onSurfaceVariant/surfaceVariant", cs.onSurfaceVariant, cs.surfaceVariant),
+                    Triple("$tag statusDone/statusDoneBg", sem.statusDone, sem.statusDoneBg),
+                    Triple("$tag onStatusDone/statusDone", sem.onStatusDone, sem.statusDone),
+                    Triple("$tag statusSoon/statusSoonBg", sem.statusSoon, sem.statusSoonBg),
+                    Triple("$tag onStatusSoon/statusSoon", sem.onStatusSoon, sem.statusSoon),
+                    Triple("$tag statusOverdue/statusOverdueBg", sem.statusOverdue, sem.statusOverdueBg),
+                    Triple("$tag onStatusOverdue/statusOverdue", sem.onStatusOverdue, sem.statusOverdue),
+                    Triple("$tag statusUpcoming/statusUpcomingBg", sem.statusUpcoming, sem.statusUpcomingBg),
+                    Triple("$tag accentMilk/accentMilkBg", sem.accentMilk, sem.accentMilkBg),
+                    Triple("$tag onAccentMilk/accentMilk", sem.onAccentMilk, sem.accentMilk),
+                    Triple("$tag accentSleep/accentSleepBg", sem.accentSleep, sem.accentSleepBg),
+                    Triple("$tag onAccentSleep/accentSleep", sem.onAccentSleep, sem.accentSleep),
+                    Triple("$tag accentDiaper/accentDiaperBg", sem.accentDiaper, sem.accentDiaperBg),
+                    Triple("$tag onAccentDiaper/accentDiaper", sem.onAccentDiaper, sem.accentDiaper),
+                    Triple("$tag accentSolid/accentSolidBg", sem.accentSolid, sem.accentSolidBg),
+                    Triple("$tag onAccentSolid/accentSolid", sem.onAccentSolid, sem.accentSolid),
+                    Triple("$tag accentPaid/accentPaidBg", sem.accentPaid, sem.accentPaidBg),
+                    Triple("$tag accentFree/accentFreeBg", sem.accentFree, sem.accentFreeBg),
+                )
+                for ((name, fg, bg) in textPairs) {
+                    val ratio = contrastRatio(compositeOver(fg, bg), bg)
+                    assertTrue("$name contrast $ratio < 4.5", ratio >= 4.5)
+                }
+
+                // 首页 Hero 渐变（primaryContainer -> surfaceVariant）全 257 采样点文字对比度 >= 4.5
+                for (step in 0..256) {
+                    val t = step / 256f
+                    val bg = Color(
+                        red = cs.primaryContainer.red * (1f - t) + cs.surfaceVariant.red * t,
+                        green = cs.primaryContainer.green * (1f - t) + cs.surfaceVariant.green * t,
+                        blue = cs.primaryContainer.blue * (1f - t) + cs.surfaceVariant.blue * t,
+                        alpha = 1f,
+                    )
+                    val ratio = contrastRatio(cs.onPrimaryContainer, bg)
+                    assertTrue("$tag hero gradient step=$step contrast $ratio < 4.5", ratio >= 4.5)
+                }
+
+                val nightTintBg = compositeOver(sem.accentSleep.copy(alpha = 0.14f), cs.surfaceVariant)
+                val graphicPairs = listOf(
+                    Triple("$tag outline/surface", cs.outline, cs.surface),
+                    Triple("$tag outline/background", cs.outline, cs.background),
+                    Triple("$tag chartGrid/surface", sem.chartGrid, cs.surface),
+                    Triple("$tag chartGrid/whoBandInner", sem.chartGrid, sem.whoBandInner),
+                    Triple("$tag chartBabyLine/surface", sem.chartBabyLine, cs.surface),
+                    Triple("$tag chartBabyLine/whoBandInner", sem.chartBabyLine, sem.whoBandInner),
+                    Triple("$tag chartSelectionLine/whoBandInner", sem.chartSelectionLine, sem.whoBandInner),
+                    Triple("$tag whoRefMedian/surface", sem.whoRefMedian, cs.surface),
+                    Triple("$tag whoRefMedian/whoBandInner", sem.whoRefMedian, sem.whoBandInner),
+                    Triple("$tag whoRefOuter/whoBandOuter", sem.whoRefOuter, sem.whoBandOuter),
+                    Triple("$tag accentSleep/nightTintTrack", sem.accentSleep, nightTintBg),
+                )
+                for ((name, fg, bg) in graphicPairs) {
+                    val ratio = contrastRatio(compositeOver(fg, bg), bg)
+                    assertTrue("$name contrast $ratio < 3.0", ratio >= 3.0)
+                }
+            }
         }
     }
 

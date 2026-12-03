@@ -109,6 +109,11 @@ class CareHistoryPaginationTest {
         assertEquals(1L, slice.items.single().id)
         assertFalse(slice.jumpDateHasRecords)
 
+        // 最早记录日直接返回实际本地日期（不再强制跳到月底）
+        assertEquals(dEarly, CareHistoryHelper.earliestRecordDate(earlyStart, zone = zone))
+        assertNull(CareHistoryHelper.earliestRecordDate(null, zone = zone))
+        assertNull(CareHistoryHelper.earliestRecordDate(0L, zone = zone))
+
         // 首个记录月在当月时，自动截断到 today
         assertEquals(today, CareHistoryHelper.firstMonthJumpDate(earlyStart, today = today, zone = zone))
         // 首个记录月在历史月份时，跳到该月月底
