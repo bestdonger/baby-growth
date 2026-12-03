@@ -90,10 +90,15 @@ object ManifestSignatureVerifier {
 
 object GitHubUpdatePolicy {
     const val DEFAULT_REPO = "bestdonger/baby-growth"
-    const val DIRECT_TIMEOUT_MS = 2_500L
-    const val CACHED_PROXY_TIMEOUT_MS = 3_500L
-    const val PROXY_RACE_TIMEOUT_MS = 4_500L
+    const val DIRECT_TIMEOUT_MS = 5_000L
+    const val CACHED_PROXY_TIMEOUT_MS = 3_000L
+    const val PROXY_RACE_TIMEOUT_MS = 4_000L
     const val MIRROR_LIST_TIMEOUT_MS = 3_500L
+    const val FAST_CONNECT_TIMEOUT_MS = 5_000L
+    const val HEADER_DEADLINE_MS = 6_000L
+    const val SPEED_WARMUP_MS = 4_000L
+    const val SPEED_WINDOW_MS = 4_000L
+    const val MIN_ACCEPTABLE_SPEED_BPS = 150L * 1024L
     const val MAX_MANIFEST_BYTES = 64 * 1024
     const val MAX_REMOTE_PROXIES = 16
     const val MAX_APK_BYTES = 120L * 1024L * 1024L
@@ -191,22 +196,76 @@ object GitHubUpdatePolicy {
         builtInProxies: List<String> = BUILT_IN_PROXIES,
     ): List<GitHubRoute> {
         val seen = LinkedHashSet<GitHubRoute>()
-        if (preferred != null) seen.add(preferred)
-        seen.add(GitHubRoute.Direct)
+        if (preferred is GitHubRoute.Proxy) {
+            normalizeSafeProxyPrefix(preferred.prefix)?.let { seen.add(GitHubRoute.Proxy(it)) }
+        }
         cachedProxy?.let(::normalizeSafeProxyPrefix)?.let { seen.add(GitHubRoute.Proxy(it)) }
         (extraProxies + builtInProxies)
             .mapNotNull(::normalizeSafeProxyPrefix)
             .forEach { seen.add(GitHubRoute.Proxy(it)) }
+        seen.add(GitHubRoute.Direct)
         return seen.toList()
     }
 }
 
 /**
- * GitHub Releases 动态探查器（纯 JVM 可单测）：
- * 1. 直连优先（海外或科学上网秒连）；
- * 2. 上次成功 Proxy 快速复用；
- * 3. 内置 Proxy 池并发竞速（首个返回合法且验签通过 Manifest 的胜出并取消其余请求）；
- * 4. 全部失效时从 jsDelivr 拉取远端镜像表刷新后再竞速一次。
+ * 实时下载速度与低速判定评估器（纯 JVM 可单测）：
+ * 基于滑动时间窗口计算近 N 秒吞吐速率，避开启动预热期，准确识别限速或卡顿线路。
+ */
+object DownloadSpeedEvaluator {
+    private fun interpolatedBytesAt(samples: List<Pair<Long, Long>>, targetMs: Long): Long {
+        val idx = samples.indexOfLast { it.first <= targetMs }
+        if (idx < 0) return samples.first().second
+        val prev = samples[idx]
+        if (idx == samples.lastIndex || prev.first == targetMs) return prev.second
+        val next = samples[idx + 1]
+        val span = (next.first - prev.first).coerceAtLeast(1L)
+        val fraction = (targetMs - prev.first).toDouble() / span.toDouble()
+        return prev.second + ((next.second - prev.second) * fraction).toLong()
+    }
+
+    fun evaluateWindowSpeedBps(
+        samples: List<Pair<Long, Long>>,
+        nowMs: Long,
+        windowMs: Long = GitHubUpdatePolicy.SPEED_WINDOW_MS,
+    ): Long? {
+        if (samples.isEmpty()) return null
+        val first = samples.first()
+        val latestBytes = samples.last().second
+        val totalElapsed = nowMs - first.first
+        if (totalElapsed < 1_000L) return null
+
+        return if (totalElapsed >= windowMs) {
+            val anchorBytes = interpolatedBytesAt(samples, nowMs - windowMs)
+            val deltaBytes = (latestBytes - anchorBytes).coerceAtLeast(0L)
+            (deltaBytes * 1_000L) / windowMs.coerceAtLeast(1L)
+        } else {
+            val deltaBytes = (latestBytes - first.second).coerceAtLeast(0L)
+            (deltaBytes * 1_000L) / totalElapsed.coerceAtLeast(1L)
+        }
+    }
+
+    fun isTooSlow(
+        samples: List<Pair<Long, Long>>,
+        nowMs: Long,
+        warmupMs: Long = GitHubUpdatePolicy.SPEED_WARMUP_MS,
+        windowMs: Long = GitHubUpdatePolicy.SPEED_WINDOW_MS,
+        minSpeedBps: Long = GitHubUpdatePolicy.MIN_ACCEPTABLE_SPEED_BPS,
+    ): Boolean {
+        if (samples.isEmpty()) return false
+        val first = samples.first()
+        if (nowMs - first.first < warmupMs || nowMs - first.first < windowMs) return false
+        val speedBps = evaluateWindowSpeedBps(samples, nowMs, windowMs) ?: return false
+        return speedBps < minSpeedBps
+    }
+}
+
+/**
+ * GitHub Releases 动态探查器（纯 JVM 可单测，默认 Proxy 优先，GitHub 直连兜底）：
+ * 1. 上次成功 Proxy 快速复用；
+ * 2. 内置 Proxy 池并发竞速（首个返回合法且验签通过 Manifest 的胜出并取消其余请求）；
+ * 3. 从 jsDelivr 拉取远端镜像表刷新后再竞速一次；
+ * 4. 全部 Proxy 均不可达时再回退 GitHub 直连。
  */
 class GitHubUpdateProber(
     private val repo: String,
@@ -223,20 +282,9 @@ class GitHubUpdateProber(
     ): GitHubProbeResult? {
         if (!GitHubUpdatePolicy.isValidRepoSlug(repo)) return null
         val targetManifestUrl = GitHubUpdatePolicy.manifestUrl(repo)
-
-        // 1. GitHub 直连优先
-        tryFetchManifest(
-            route = GitHubRoute.Direct,
-            targetManifestUrl = targetManifestUrl,
-            timeoutMs = GitHubUpdatePolicy.DIRECT_TIMEOUT_MS,
-            minAllowedVersionCode = minAllowedVersionCode,
-        )?.let { manifest ->
-            return GitHubProbeResult(manifest = manifest, route = GitHubRoute.Direct)
-        }
-
         val triedProxies = LinkedHashSet<String>()
 
-        // 2. 上次命中的 Proxy 快速复用
+        // 1. 上次命中的 Proxy 快速复用
         val normalizedCached = cachedProxy?.let(GitHubUpdatePolicy::normalizeSafeProxyPrefix)
         if (normalizedCached != null) {
             triedProxies.add(normalizedCached)
@@ -251,7 +299,7 @@ class GitHubUpdateProber(
             }
         }
 
-        // 3. 内置 Proxy 池并发竞速
+        // 2. 内置 Proxy 池并发竞速
         val builtInCandidates = builtInProxies
             .mapNotNull(GitHubUpdatePolicy::normalizeSafeProxyPrefix)
             .filter { triedProxies.add(it) }
@@ -266,20 +314,32 @@ class GitHubUpdateProber(
             return hit
         }
 
-        // 4. 兜底：从 jsDelivr CDN 动态拉取最新镜像表（排除已试过的）并二次竞速
+        // 3. 从 jsDelivr CDN 动态拉取最新镜像表（排除已试过的）并二次竞速
         val remoteProxies = fetchRemoteMirrorProxies(excludeProxies = triedProxies)
-        if (remoteProxies.isEmpty()) return null
-
-        return raceProxies(
-            proxyPrefixes = remoteProxies,
-            targetManifestUrl = targetManifestUrl,
-            timeoutMs = GitHubUpdatePolicy.PROXY_RACE_TIMEOUT_MS,
-            minAllowedVersionCode = minAllowedVersionCode,
-        )?.let { hit ->
-            val proxy = hit.route as GitHubRoute.Proxy
-            onProxySelected(proxy.prefix)
-            hit.copy(discoveredProxies = remoteProxies)
+        if (remoteProxies.isNotEmpty()) {
+            raceProxies(
+                proxyPrefixes = remoteProxies,
+                targetManifestUrl = targetManifestUrl,
+                timeoutMs = GitHubUpdatePolicy.PROXY_RACE_TIMEOUT_MS,
+                minAllowedVersionCode = minAllowedVersionCode,
+            )?.let { hit ->
+                val proxy = hit.route as GitHubRoute.Proxy
+                onProxySelected(proxy.prefix)
+                return hit.copy(discoveredProxies = remoteProxies)
+            }
         }
+
+        // 4. 最终兜底：全部 Proxy 均不可达时回退 GitHub 直连
+        tryFetchManifest(
+            route = GitHubRoute.Direct,
+            targetManifestUrl = targetManifestUrl,
+            timeoutMs = GitHubUpdatePolicy.DIRECT_TIMEOUT_MS,
+            minAllowedVersionCode = minAllowedVersionCode,
+        )?.let { manifest ->
+            return GitHubProbeResult(manifest = manifest, route = GitHubRoute.Direct)
+        }
+
+        return null
     }
 
     /**

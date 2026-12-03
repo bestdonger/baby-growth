@@ -1,6 +1,8 @@
 package com.family.babygrowth
 
 import com.family.babygrowth.data.update.AppReleaseManifest
+import com.family.babygrowth.data.update.AppUpdatePolicy
+import com.family.babygrowth.data.update.DownloadSpeedEvaluator
 import com.family.babygrowth.data.update.GitHubRoute
 import com.family.babygrowth.data.update.GitHubUpdatePolicy
 import com.family.babygrowth.data.update.GitHubUpdateProber
@@ -76,27 +78,7 @@ class GitHubUpdateRouterTest {
     }
 
     @Test
-    fun directSuccess_returnsDirectWithoutTouchingProxies() = runBlocking {
-        val requested = CopyOnWriteArrayList<String>()
-        val prober = GitHubUpdateProber(
-            repo = "bestdonger/baby-growth",
-            builtInProxies = listOf("https://p1.example.com/", "https://p2.example.com/"),
-            fetchText = { url, _ ->
-                requested.add(url)
-                if (url.startsWith("https://github.com/")) validManifestJson() else null
-            },
-        )
-
-        val result = prober.probeManifest(cachedProxy = "https://cached.example.com/")
-        assertNotNull(result)
-        assertEquals(GitHubRoute.Direct, result!!.route)
-        assertEquals(27, result.manifest.versionCode)
-        assertEquals(1, requested.size)
-        assertTrue(requested.first().startsWith("https://github.com/"))
-    }
-
-    @Test
-    fun directFails_reusesCachedWorkingProxyBeforeRacingPool() = runBlocking {
+    fun proxyFirst_reusesCachedProxyWithoutTouchingDirectOrPool() = runBlocking {
         val requested = CopyOnWriteArrayList<String>()
         val prober = GitHubUpdateProber(
             repo = "bestdonger/baby-growth",
@@ -104,8 +86,8 @@ class GitHubUpdateRouterTest {
             fetchText = { url, _ ->
                 requested.add(url)
                 when {
-                    url.startsWith("https://github.com/") -> throw IOException("timeout")
                     url.startsWith("https://cached.example.com/") -> validManifestJson()
+                    url.startsWith("https://github.com/") -> validManifestJson()
                     else -> null
                 }
             },
@@ -114,8 +96,28 @@ class GitHubUpdateRouterTest {
         val result = prober.probeManifest(cachedProxy = "https://cached.example.com/")
         assertNotNull(result)
         assertEquals(GitHubRoute.Proxy("https://cached.example.com/"), result!!.route)
-        assertEquals(2, requested.size)
-        assertFalse(requested.any { it.contains("p1.example.com") })
+        assertEquals(1, requested.size)
+        assertTrue(requested.first().startsWith("https://cached.example.com/"))
+        assertFalse(requested.any { it.startsWith("https://github.com/") })
+    }
+
+    @Test
+    fun allProxiesFail_fallsBackToDirectLast() = runBlocking {
+        val requested = CopyOnWriteArrayList<String>()
+        val prober = GitHubUpdateProber(
+            repo = "bestdonger/baby-growth",
+            builtInProxies = listOf("https://p1.example.com/"),
+            mirrorListUrls = emptyList(),
+            fetchText = { url, _ ->
+                requested.add(url)
+                if (url.startsWith("https://github.com/")) validManifestJson() else throw IOException("proxy down")
+            },
+        )
+
+        val result = prober.probeManifest(cachedProxy = "https://cached.example.com/")
+        assertNotNull(result)
+        assertEquals(GitHubRoute.Direct, result!!.route)
+        assertTrue(requested.last().startsWith("https://github.com/"))
     }
 
     @Test
@@ -183,9 +185,9 @@ class GitHubUpdateRouterTest {
     }
 
     @Test
-    fun buildDownloadRouteOrder_deduplicatesAndPreservesPriority() {
+    fun buildDownloadRouteOrder_putsAllProxiesAheadOfDirectAndDeduplicates() {
         val routes = GitHubUpdatePolicy.buildDownloadRouteOrder(
-            preferred = GitHubRoute.Proxy("https://fast.example.com/"),
+            preferred = GitHubRoute.Direct,
             cachedProxy = "https://fast.example.com",
             extraProxies = listOf("https://fresh.example.com/"),
             builtInProxies = listOf("https://fast.example.com/", "https://backup.example.com/"),
@@ -193,12 +195,61 @@ class GitHubUpdateRouterTest {
         assertEquals(
             listOf(
                 GitHubRoute.Proxy("https://fast.example.com/"),
-                GitHubRoute.Direct,
                 GitHubRoute.Proxy("https://fresh.example.com/"),
                 GitHubRoute.Proxy("https://backup.example.com/"),
+                GitHubRoute.Direct,
             ),
             routes,
         )
+    }
+
+    @Test
+    fun downloadSpeedEvaluator_handlesWarmupFastSlowAndMidStreamStall() {
+        val t0 = 10_000L
+        // During warmup (< 4s), even 0 bytes must NOT trigger slow abort
+        val warmupSamples = listOf(t0 to 0L, t0 + 2_000L to 10_000L, t0 + 3_500L to 20_000L)
+        assertFalse(DownloadSpeedEvaluator.isTooSlow(warmupSamples, t0 + 3_500L))
+
+        // Sustained fast stream (~500 KB/s) -> acceptable
+        val fastSamples = listOf(
+            t0 to 0L,
+            t0 + 2_000L to 1_024_000L,
+            t0 + 4_500L to 2_304_000L,
+        )
+        val fastSpeed = DownloadSpeedEvaluator.evaluateWindowSpeedBps(fastSamples, t0 + 4_500L)
+        assertNotNull(fastSpeed)
+        assertTrue(fastSpeed!! > GitHubUpdatePolicy.MIN_ACCEPTABLE_SPEED_BPS)
+        assertFalse(DownloadSpeedEvaluator.isTooSlow(fastSamples, t0 + 4_500L))
+
+        // Steady slow stream (~25 KB/s over 4.5s) -> too slow
+        val slowSamples = listOf(
+            t0 to 0L,
+            t0 + 2_000L to 50_000L,
+            t0 + 4_500L to 112_500L,
+        )
+        assertTrue(DownloadSpeedEvaluator.isTooSlow(slowSamples, t0 + 4_500L))
+
+        // Fast start (2 MB/s for 4s) then stalled (~10 KB/s over next 4.5s) -> sliding window catches stall!
+        val stallSamples = listOf(
+            t0 to 0L,
+            t0 + 4_000L to 8_000_000L,
+            t0 + 6_000L to 8_020_000L,
+            t0 + 8_500L to 8_045_000L,
+        )
+        assertTrue(DownloadSpeedEvaluator.isTooSlow(stallSamples, t0 + 8_500L))
+
+        // Boundary case: 400ms zero-byte start, then exact 150 KiB/s over last 4s -> must NOT abort!
+        val exactThresholdSamples = listOf(
+            t0 to 0L,
+            t0 + 400L to 0L,
+            t0 + 4_400L to (4L * GitHubUpdatePolicy.MIN_ACCEPTABLE_SPEED_BPS),
+        )
+        assertFalse(DownloadSpeedEvaluator.isTooSlow(exactThresholdSamples, t0 + 4_400L))
+
+        // Speed formatting
+        assertEquals("", AppUpdatePolicy.formatSpeed(0L))
+        assertEquals("120 KB/s", AppUpdatePolicy.formatSpeed(120L * 1024L))
+        assertEquals("2.5 MB/s", AppUpdatePolicy.formatSpeed((2.5 * 1024 * 1024).toLong()))
     }
 
     @Test

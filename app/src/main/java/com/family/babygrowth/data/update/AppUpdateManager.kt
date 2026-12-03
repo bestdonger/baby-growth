@@ -14,11 +14,14 @@ import com.family.babygrowth.data.sync.S3SigV4
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -41,6 +44,7 @@ import java.security.cert.CertificateFactory
 import java.time.LocalDate
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
@@ -68,6 +72,7 @@ sealed interface AppUpdateState {
         val downloadedBytes: Long,
         val totalBytes: Long,
         val routeLabel: String = "",
+        val speedBytesPerSec: Long = 0L,
     ) : AppUpdateState {
         val progress: Float
             get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
@@ -446,6 +451,15 @@ object AppUpdatePolicy {
         if (bytes <= 0L) return ""
         return "%.1f MB".format(bytes / (1024.0 * 1024.0))
     }
+
+    fun formatSpeed(bytesPerSec: Long): String {
+        if (bytesPerSec <= 0L) return ""
+        return if (bytesPerSec < 1024L * 1024L) {
+            "${(bytesPerSec / 1024.0).toInt().coerceAtLeast(1)} KB/s"
+        } else {
+            "%.1f MB/s".format(java.util.Locale.US, bytesPerSec / (1024.0 * 1024.0))
+        }
+    }
 }
 
 class AppUpdateManager(
@@ -683,80 +697,183 @@ class AppUpdateManager(
     private fun isAttemptCurrentAndUncancelled(attemptId: Long): Boolean =
         attemptId == downloadAttemptSeq.get() && attemptId > cancelledAttemptWatermark.get()
 
+    private class LowSpeedRouteException(
+        val measuredSpeedBps: Long,
+        cause: Throwable? = null,
+    ) : IOException("当前线路速度过慢（<150 KB/s），自动切换下一加速线路", cause)
+
+    private fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
+
     private suspend fun tryDownloadRoute(
         repo: String,
         route: GitHubRoute,
         manifest: AppReleaseManifest,
         stagingApk: File,
         myAttempt: Long,
+        enforceMinSpeed: Boolean,
     ) {
         if (!isAttemptCurrentAndUncancelled(myAttempt)) throw CancellationException("下载已取消")
         stagingApk.delete()
-        _state.value = AppUpdateState.Downloading(manifest, 0L, manifest.sizeBytes, route.label)
+        synchronized(stateLock) {
+            if (isAttemptCurrentAndUncancelled(myAttempt)) {
+                _state.value = AppUpdateState.Downloading(manifest, 0L, manifest.sizeBytes, route.label, 0L)
+            }
+        }
         val url = route.buildUrl(GitHubUpdatePolicy.apkUrl(repo, manifest))
         val req = Request.Builder().url(url).get().build()
-        val call = client.newCall(req)
+        val routeClient = if (enforceMinSpeed) {
+            client.newBuilder()
+                .connectTimeout(GitHubUpdatePolicy.FAST_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .build()
+        } else {
+            client
+        }
+        val call = routeClient.newCall(req)
         activeCall.set(call)
+
+        val requestStartMs = monotonicNowMs()
+        val streamStartMs = AtomicLong(0L)
+        val totalBytesAtomic = AtomicLong(manifest.sizeBytes)
+        val downloadedAtomic = AtomicLong(0L)
+        val currentSpeedAtomic = AtomicLong(0L)
+        val abortedForSlowSpeed = AtomicBoolean(false)
+
         try {
-            val resp = suspendCancellableCoroutine<Response> { cont ->
-                cont.invokeOnCancellation { call.cancel() }
-                call.enqueue(object : Callback {
-                    override fun onFailure(call: Call, e: IOException) {
-                        if (cont.isActive) cont.resumeWithException(e)
-                    }
-
-                    override fun onResponse(call: Call, response: Response) {
-                        if (cont.isActive) cont.resume(response) else response.close()
-                    }
-                })
-            }
-            resp.use { response ->
-                if (!response.isSuccessful) {
-                    throw IOException("下载安装包失败（HTTP ${response.code}）")
-                }
-                val body = response.body
-                val declaredLen = body.contentLength()
-                if (declaredLen > GitHubUpdatePolicy.MAX_APK_BYTES) {
-                    throw IOException("安装包体积异常，已拒绝下载")
-                }
-                val total = declaredLen.takeIf { it > 0L } ?: manifest.sizeBytes
-                var downloaded = 0L
-                var lastEmit = 0L
-                val buf = ByteArray(16 * 1024)
-
-                body.byteStream().use { ins ->
-                    FileOutputStream(stagingApk).use { out ->
+            coroutineScope {
+                val watchdogJob = if (enforceMinSpeed) {
+                    launch {
+                        val samples = ArrayDeque<Pair<Long, Long>>()
                         while (true) {
-                            currentCoroutineContext().ensureActive()
-                            if (!isAttemptCurrentAndUncancelled(myAttempt)) {
-                                throw CancellationException("下载已取消")
-                            }
-                            val n = ins.read(buf)
-                            if (n <= 0) break
-                            downloaded += n
-                            if (downloaded > GitHubUpdatePolicy.MAX_APK_BYTES) {
-                                throw IOException("安装包体积超出安全上限，已中止下载")
-                            }
-                            out.write(buf, 0, n)
-                            val now = System.currentTimeMillis()
-                            if (now - lastEmit >= 120L || (total > 0L && downloaded >= total)) {
-                                lastEmit = now
+                            delay(500L)
+                            if (!isAttemptCurrentAndUncancelled(myAttempt)) break
+                            val now = monotonicNowMs()
+                            val sStart = streamStartMs.get()
+                            if (sStart == 0L) {
+                                if (now - requestStartMs > GitHubUpdatePolicy.HEADER_DEADLINE_MS) {
+                                    abortedForSlowSpeed.set(true)
+                                    call.cancel()
+                                    break
+                                }
+                            } else {
+                                if (samples.isEmpty()) {
+                                    samples.addLast(sStart to 0L)
+                                }
+                                val curBytes = downloadedAtomic.get()
+                                samples.addLast(now to curBytes)
+                                val pruneBefore = now - (GitHubUpdatePolicy.SPEED_WINDOW_MS + 2_000L)
+                                while (samples.size > 2 && samples.first().first < pruneBefore) {
+                                    samples.removeFirst()
+                                }
+                                val speedBps = DownloadSpeedEvaluator.evaluateWindowSpeedBps(samples, now) ?: 0L
+                                currentSpeedAtomic.set(speedBps)
                                 synchronized(stateLock) {
                                     if (isAttemptCurrentAndUncancelled(myAttempt)) {
                                         _state.value = AppUpdateState.Downloading(
                                             manifest = manifest,
-                                            downloadedBytes = downloaded,
-                                            totalBytes = total,
+                                            downloadedBytes = downloadedAtomic.get(),
+                                            totalBytes = totalBytesAtomic.get(),
                                             routeLabel = route.label,
+                                            speedBytesPerSec = speedBps,
                                         )
                                     }
                                 }
+                                if (DownloadSpeedEvaluator.isTooSlow(samples, now)) {
+                                    abortedForSlowSpeed.set(true)
+                                    call.cancel()
+                                    break
+                                }
                             }
                         }
-                        out.flush()
                     }
+                } else {
+                    null
+                }
+
+                try {
+                    val resp = suspendCancellableCoroutine<Response> { cont ->
+                        cont.invokeOnCancellation { call.cancel() }
+                        call.enqueue(object : Callback {
+                            override fun onFailure(call: Call, e: IOException) {
+                                if (cont.isActive) cont.resumeWithException(e)
+                            }
+
+                            override fun onResponse(call: Call, response: Response) {
+                                if (cont.isActive) cont.resume(response) else response.close()
+                            }
+                        })
+                    }
+                    resp.use { response ->
+                        if (!response.isSuccessful) {
+                            throw IOException("下载安装包失败（HTTP ${response.code}）")
+                        }
+                        val body = response.body
+                        val declaredLen = body.contentLength()
+                        if (declaredLen > GitHubUpdatePolicy.MAX_APK_BYTES) {
+                            throw IOException("安装包体积异常，已拒绝下载")
+                        }
+                        val total = declaredLen.takeIf { it > 0L } ?: manifest.sizeBytes
+                        totalBytesAtomic.set(total)
+                        streamStartMs.set(monotonicNowMs())
+
+                        var downloaded = 0L
+                        var lastEmit = 0L
+                        val buf = ByteArray(16 * 1024)
+
+                        body.byteStream().use { ins ->
+                            FileOutputStream(stagingApk).use { out ->
+                                while (true) {
+                                    currentCoroutineContext().ensureActive()
+                                    if (!isAttemptCurrentAndUncancelled(myAttempt)) {
+                                        throw CancellationException("下载已取消")
+                                    }
+                                    val n = ins.read(buf)
+                                    if (n <= 0) break
+                                    downloaded += n
+                                    downloadedAtomic.set(downloaded)
+                                    if (downloaded > GitHubUpdatePolicy.MAX_APK_BYTES) {
+                                        throw IOException("安装包体积超出安全上限，已中止下载")
+                                    }
+                                    out.write(buf, 0, n)
+                                    val now = monotonicNowMs()
+                                    if (now - lastEmit >= 120L || (total > 0L && downloaded >= total)) {
+                                        lastEmit = now
+                                        val speedBps = if (enforceMinSpeed) {
+                                            currentSpeedAtomic.get()
+                                        } else {
+                                            val elapsed = (now - streamStartMs.get()).coerceAtLeast(1L)
+                                            if (elapsed >= 1_000L) (downloaded * 1_000L) / elapsed else 0L
+                                        }
+                                        synchronized(stateLock) {
+                                            if (isAttemptCurrentAndUncancelled(myAttempt)) {
+                                                _state.value = AppUpdateState.Downloading(
+                                                    manifest = manifest,
+                                                    downloadedBytes = downloaded,
+                                                    totalBytes = total,
+                                                    routeLabel = route.label,
+                                                    speedBytesPerSec = speedBps,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                out.flush()
+                            }
+                        }
+                    }
+                } catch (e: IOException) {
+                    if (!isAttemptCurrentAndUncancelled(myAttempt)) {
+                        throw CancellationException("下载已取消")
+                    }
+                    if (abortedForSlowSpeed.get()) {
+                        throw LowSpeedRouteException(currentSpeedAtomic.get(), e)
+                    }
+                    throw e
+                } finally {
+                    watchdogJob?.cancel()
                 }
             }
+
             val actualSha = runCatching { S3SigV4.sha256Hex(stagingApk) }.getOrDefault("")
             if (!actualSha.equals(manifest.sha256.trim(), ignoreCase = true)) {
                 throw IOException("当前线路返回安装包校验不匹配，切换下一线路")
@@ -781,34 +898,50 @@ class AppUpdateManager(
         activeDownloadJob = coroutineContext[Job]
         try {
             val outcome = installGate.acquireVerifiedApk(manifest) { stagingApk ->
-                val initialRoutes = GitHubUpdatePolicy.buildDownloadRouteOrder(
+                val proxyRoutes = GitHubUpdatePolicy.buildDownloadRouteOrder(
                     preferred = activeRoute,
                     cachedProxy = prefs.lastWorkingUpdateProxy(),
                     extraProxies = lastDiscoveredProxies,
-                )
+                ).filterIsInstance<GitHubRoute.Proxy>()
                 var lastDownloadError: Throwable? = null
                 var downloadedOk = false
+                var bestSlowProxy: Pair<GitHubRoute.Proxy, Long>? = null
                 val triedProxyPrefixes = LinkedHashSet<String>()
 
-                for (route in initialRoutes) {
-                    if (route is GitHubRoute.Proxy) triedProxyPrefixes.add(route.prefix)
+                fun recordSlowProxy(route: GitHubRoute.Proxy, speedBps: Long) {
+                    if (speedBps > 0L && (bestSlowProxy == null || speedBps > bestSlowProxy!!.second)) {
+                        bestSlowProxy = route to speedBps
+                    }
+                }
+
+                // 1. 优先依次尝试全部已知 Proxy（均开启 >=150 KB/s 低速自动切换监控）
+                for (route in proxyRoutes) {
+                    triedProxyPrefixes.add(route.prefix)
                     try {
-                        tryDownloadRoute(githubRepo, route, manifest, stagingApk, myAttempt)
+                        tryDownloadRoute(githubRepo, route, manifest, stagingApk, myAttempt, enforceMinSpeed = true)
                         activeRoute = route
-                        if (route is GitHubRoute.Proxy) {
-                            prefs.setLastWorkingUpdateProxy(route.prefix)
-                        }
+                        prefs.setLastWorkingUpdateProxy(route.prefix)
                         downloadedOk = true
                         break
                     } catch (e: CancellationException) {
                         throw e
+                    } catch (e: LowSpeedRouteException) {
+                        stagingApk.delete()
+                        recordSlowProxy(route, e.measuredSpeedBps)
+                        if (prefs.lastWorkingUpdateProxy() == route.prefix) {
+                            prefs.setLastWorkingUpdateProxy(null)
+                        }
+                        lastDownloadError = e
                     } catch (t: Throwable) {
                         stagingApk.delete()
+                        if (prefs.lastWorkingUpdateProxy() == route.prefix) {
+                            prefs.setLastWorkingUpdateProxy(null)
+                        }
                         lastDownloadError = t
                     }
                 }
 
-                // 已知线路全失败时，通过 jsDelivr 刷新一次远端镜像表并尝试新增线路
+                // 2. 已知 Proxy 全失败或速度过慢时，通过 jsDelivr 刷新一次远端镜像表并尝试新增 Proxy
                 if (!downloadedOk && isAttemptCurrentAndUncancelled(myAttempt)) {
                     val freshProxies = createProber(githubRepo).fetchRemoteMirrorProxies(excludeProxies = triedProxyPrefixes)
                     if (freshProxies.isNotEmpty()) {
@@ -817,18 +950,51 @@ class AppUpdateManager(
                         for (prefix in freshProxies) {
                             val route = GitHubRoute.Proxy(prefix)
                             try {
-                                tryDownloadRoute(githubRepo, route, manifest, stagingApk, myAttempt)
+                                tryDownloadRoute(githubRepo, route, manifest, stagingApk, myAttempt, enforceMinSpeed = true)
                                 activeRoute = route
                                 prefs.setLastWorkingUpdateProxy(prefix)
                                 downloadedOk = true
                                 break
                             } catch (e: CancellationException) {
                                 throw e
+                            } catch (e: LowSpeedRouteException) {
+                                stagingApk.delete()
+                                recordSlowProxy(route, e.measuredSpeedBps)
+                                lastDownloadError = e
                             } catch (t: Throwable) {
                                 stagingApk.delete()
                                 lastDownloadError = t
                             }
                         }
+                    }
+                }
+
+                // 3. 回退 GitHub 直连（不强制低速掐断）
+                if (!downloadedOk && isAttemptCurrentAndUncancelled(myAttempt)) {
+                    try {
+                        tryDownloadRoute(githubRepo, GitHubRoute.Direct, manifest, stagingApk, myAttempt, enforceMinSpeed = false)
+                        activeRoute = GitHubRoute.Direct
+                        downloadedOk = true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        stagingApk.delete()
+                        lastDownloadError = t
+                    }
+                }
+
+                // 4. 终极兜底：若直连也不可达，回退先前实测最快的可达低速 Proxy 完成下载（不掐断）
+                val fallbackSlow = bestSlowProxy?.first
+                if (!downloadedOk && fallbackSlow != null && isAttemptCurrentAndUncancelled(myAttempt)) {
+                    try {
+                        tryDownloadRoute(githubRepo, fallbackSlow, manifest, stagingApk, myAttempt, enforceMinSpeed = false)
+                        activeRoute = fallbackSlow
+                        downloadedOk = true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        stagingApk.delete()
+                        lastDownloadError = t
                     }
                 }
 

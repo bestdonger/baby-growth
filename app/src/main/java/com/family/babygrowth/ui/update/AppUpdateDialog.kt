@@ -134,10 +134,12 @@ fun AppUpdateDialogHost(manager: AppUpdateManager) {
 
         is AppUpdateState.Downloading -> {
             val pct = (s.progress * 100).toInt()
+            val speedStr = AppUpdatePolicy.formatSpeed(s.speedBytesPerSec)
+            val speedSuffix = if (speedStr.isNotEmpty()) " · $speedStr" else ""
             val progressText = if (s.totalBytes > 0L) {
-                "已下载 ${AppUpdatePolicy.formatSizeMb(s.downloadedBytes)} / ${AppUpdatePolicy.formatSizeMb(s.totalBytes)} ($pct%)"
+                "已下载 ${AppUpdatePolicy.formatSizeMb(s.downloadedBytes)} / ${AppUpdatePolicy.formatSizeMb(s.totalBytes)} ($pct%)$speedSuffix"
             } else {
-                "已下载 ${AppUpdatePolicy.formatSizeMb(s.downloadedBytes)}…"
+                "已下载 ${AppUpdatePolicy.formatSizeMb(s.downloadedBytes)}…$speedSuffix"
             }
             AlertDialog(
                 onDismissRequest = {},
