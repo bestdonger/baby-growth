@@ -10,6 +10,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -90,6 +92,10 @@ import com.family.babygrowth.AppContainer
 import com.family.babygrowth.data.CareKind
 import com.family.babygrowth.data.CareQuickHelper
 import com.family.babygrowth.data.Formatters
+import com.family.babygrowth.data.IllnessHandoverSummary
+import com.family.babygrowth.data.IllnessHelper
+import com.family.babygrowth.data.IllnessPreset
+import com.family.babygrowth.data.MeasureSite
 import com.family.babygrowth.data.SolidFoodLedger
 import com.family.babygrowth.data.db.CareLog
 import com.family.babygrowth.data.db.Child
@@ -127,6 +133,7 @@ fun HomeScreen(
     onOpenCare: (String?) -> Unit,
     onOpenSolidLedger: () -> Unit,
     onOpenMedical: () -> Unit,
+    onOpenIllness: (openEditor: Boolean) -> Unit,
     onOpenShareCard: () -> Unit,
 ) {
     val sem = AppTheme.colors
@@ -146,6 +153,7 @@ fun HomeScreen(
     val activeSleepFlow = remember(child.id) { container.repo.activeSleepLogs(child.id) }
     val recentMilkFlow = remember(child.id) { container.repo.recentMilk(child.id, 30) }
     val allSolidFlow = remember(child.id) { container.repo.allSolidLogs(child.id) }
+    val medicalFlow = remember(child.id) { container.repo.medical(child.id) }
     val diaryFlow = remember(child.id) { container.repo.diaryWithPhotos(child.id) }
 
     val vacRecords by vacRecordsFlow.collectAsState(initial = emptyList())
@@ -165,12 +173,14 @@ fun HomeScreen(
     }
     val rawRecentMilk by recentMilkFlow.collectAsState(initial = emptyList())
     val rawAllSolid by allSolidFlow.collectAsState(initial = emptyList())
+    val rawMedical by medicalFlow.collectAsState(initial = emptyList())
     val diaryList by diaryFlow.collectAsState(initial = emptyList())
 
     // 切换宝宝时立即按当前 child.id 过滤，防止短暂残留上一位宝宝的计时器或喂奶状态
     val todayCare = remember(rawTodayCare, child.id) { rawTodayCare.filter { it.childId == child.id } }
     val recentMilk = remember(rawRecentMilk, child.id) { rawRecentMilk.filter { it.childId == child.id } }
     val childSolidLogs = remember(rawAllSolid, child.id) { rawAllSolid.filter { it.childId == child.id && it.kind == CareKind.SOLID } }
+    val childMedical = remember(rawMedical, child.id) { rawMedical.filter { it.childId == child.id } }
     val solidFoodCount = remember(childSolidLogs) { SolidFoodLedger.build(childSolidLogs).foods.size }
 
     val latestMilk = recentMilk.firstOrNull()
@@ -240,6 +250,9 @@ fun HomeScreen(
             activeTimers = rawActiveSleeps,
             nowMillis = nowMillis,
         )
+    }
+    val illnessHandover = remember(childMedical, nowMillis) {
+        IllnessHelper.activeHandoverSummary(childMedical, nowMillis)
     }
 
     var quickCareSheetKind by remember(child.id) { mutableStateOf<String?>(null) }
@@ -346,6 +359,18 @@ fun HomeScreen(
                     onOpenGrowth = onOpenGrowth,
                     onOpenShareCard = onOpenShareCard,
                 )
+            }
+
+            // 1.5 生病/发烧 24 小时交接条（健康期自动隐藏，零打扰）
+            if (illnessHandover != null) {
+                item(key = "illness_handover") {
+                    IllnessHandoverCard(
+                        summary = illnessHandover,
+                        nowMillis = nowMillis,
+                        onOpenTimeline = { onOpenIllness(false) },
+                        onQuickRecord = { onOpenIllness(true) },
+                    )
+                }
             }
 
             // 2. 今日照护主舞台（同步新鲜度 + 统一睡眠计时 + 可点击三格今日总结 + 极简母乳左/右快记 + 底部直达完整明细）
@@ -1187,6 +1212,93 @@ private fun HeroStatPill(
                 }
             }
             Text(value, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun IllnessHandoverCard(
+    summary: IllnessHandoverSummary,
+    nowMillis: Long,
+    onOpenTimeline: () -> Unit,
+    onQuickRecord: () -> Unit,
+) {
+    val sem = AppTheme.colors
+    val isHighFever = (summary.latestTempC ?: 0.0) >= IllnessPreset.HIGH_FEVER_REF_C
+    val accentFg = if (isHighFever) sem.statusOverdue else sem.statusSoon
+    val accentBg = if (isHighFever) sem.statusOverdueBg else sem.statusSoonBg
+
+    Card(
+        onClick = onOpenTimeline,
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.2.dp, accentFg.copy(alpha = 0.65f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                StatusBadge(text = "发烧 / 用药交接（近24h）", fg = accentFg, bg = accentBg)
+                Text(
+                    text = "病程与摘要 ›",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+
+            summary.latestMedName?.let { medName ->
+                val elapsedMin = summary.elapsedMedMinutes(nowMillis) ?: 0L
+                val doseSuffix = summary.latestMedDose?.let { " $it" } ?: ""
+                Text(
+                    text = "距上次用药（$medName$doseSuffix）已过 ${Formatters.durationMinutes(elapsedMin)}",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+
+            summary.latestTempC?.let { temp ->
+                val elapsedMin = summary.elapsedTempMinutes(nowMillis) ?: 0L
+                val site = MeasureSite.label(summary.latestTempSite)
+                val siteSuffix = if (site.isNotEmpty()) "（$site）" else ""
+                val agoText = if (elapsedMin == 0L) "刚刚" else "${Formatters.durationMinutes(elapsedMin)}前"
+                Text(
+                    text = "最近体温 ${"%.1f".format(temp)}℃$siteSuffix · $agoText",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Surface(
+                    onClick = onQuickRecord,
+                    shape = RoundedCornerShape(10.dp),
+                    color = sem.brandContainer,
+                ) {
+                    Text(
+                        text = "+ 记体温 / 用药",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = sem.onBrandContainer,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    )
+                }
+                Text(
+                    text = "近24小时已记 ${summary.eventCount24h} 条",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }

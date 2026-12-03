@@ -278,12 +278,56 @@ fun VaccineScreen(
             }
 
             item(key = "disclaimer") {
-                Text(
-                    text = container.vaccineCatalog.note,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 8.dp, bottom = 12.dp),
-                )
+                val doneCount = allPlans.count { it.status == DoseStatus.DONE }
+                val freeCount = allPlans.count { it.vaccine.free && it.status != DoseStatus.SKIPPED && it.status != DoseStatus.EXPIRED }
+                val paidCount = allPlans.count { !it.vaccine.free && it.status != DoseStatus.SKIPPED && it.status != DoseStatus.EXPIRED }
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = androidx.compose.foundation.BorderStroke(
+                        0.8.dp,
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
+                    ),
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 12.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "疫苗目录说明",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            StatusBadge(
+                                text = "目录 v${container.vaccineCatalog.version}",
+                                fg = AppTheme.colors.brandText,
+                                bg = AppTheme.colors.brandContainer,
+                            )
+                        }
+                        Text(
+                            text = "当前计划：免费 ${freeCount} 剂 · 自费 ${paidCount} 剂 · 已完成 ${doneCount} 剂",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = container.vaccineCatalog.note,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = "提示：点击任意剂次均可调整计划日期、补录批号/接种照片或设为跳过。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
         }
     }
@@ -834,7 +878,7 @@ private fun DoseActionSheet(
             }
 
             if (mode == 0) {
-                val today = remember { LocalDate.now() }
+                val today = rememberCurrentDate()
                 val isFutureDoneDate = doneDate.isAfter(today)
                 DatePickerField(label = "实际接种日期", date = doneDate, onDateChange = { doneDate = it })
                 if (isFutureDoneDate) {

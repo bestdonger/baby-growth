@@ -13,6 +13,7 @@ data class PendingRestoreMarker(
     val stagedDirName: String,
     val oldDirName: String,
     val expectedSignature: String,
+    val markerVersion: Int = 2,
 )
 
 /**
@@ -31,6 +32,7 @@ data class PendingRestoreMarker(
  */
 object RestorePhotoSwapJournal {
     const val MARKER_FILE_NAME = "restore_commit_pending.marker"
+    const val MARKER_V2_HEADER = "MARKER_V2"
     const val STAGED_PREFIX = "restore_staging_"
     const val OLD_PHOTOS_PREFIX = "photos_old_"
 
@@ -77,10 +79,18 @@ object RestorePhotoSwapJournal {
         )
     }
 
+    fun normalizeSignature(raw: String): String =
+        raw.replace("\r\n", "\n").trim()
+
     fun writeMarker(rootDir: File, marker: PendingRestoreMarker) {
         val tmp = File(rootDir, "$MARKER_FILE_NAME.tmp")
         val target = markerFile(rootDir)
-        val content = "${marker.stagedDirName}\n${marker.oldDirName}\n${marker.expectedSignature}\n"
+        val normalizedSig = normalizeSignature(marker.expectedSignature)
+        val content = if (marker.markerVersion >= 2) {
+            "$MARKER_V2_HEADER\n${marker.stagedDirName}\n${marker.oldDirName}\n$normalizedSig\n"
+        } else {
+            "${marker.stagedDirName}\n${marker.oldDirName}\n$normalizedSig\n"
+        }
         FileOutputStream(tmp).use { fos ->
             fos.write(content.toByteArray(Charsets.UTF_8))
             fos.fd.sync()
@@ -97,11 +107,18 @@ object RestorePhotoSwapJournal {
         if (!file.exists() || !file.isFile) return null
         val lines = runCatching { file.readLines(Charsets.UTF_8) }.getOrNull() ?: return null
         if (lines.size < 3) return null
-        val stagedName = lines[0].trim()
-        val oldName = lines[1].trim()
-        val sig = lines.drop(2).joinToString("\n").trim()
+        val isV2 = lines[0].trim() == MARKER_V2_HEADER
+        if (isV2 && lines.size < 4) return null
+        val stagedName = (if (isV2) lines[1] else lines[0]).trim()
+        val oldName = (if (isV2) lines[2] else lines[1]).trim()
+        val sig = normalizeSignature(lines.drop(if (isV2) 3 else 2).joinToString("\n"))
         if (stagedName.isBlank() || oldName.isBlank() || sig.isBlank()) return null
-        return PendingRestoreMarker(stagedDirName = stagedName, oldDirName = oldName, expectedSignature = sig)
+        return PendingRestoreMarker(
+            stagedDirName = stagedName,
+            oldDirName = oldName,
+            expectedSignature = sig,
+            markerVersion = if (isV2) 2 else 1,
+        )
     }
 
     /** 幂等完成 staged/photos -> live photos/ 切换（可在正常提交后或崩溃恢复时调用） */
@@ -139,13 +156,28 @@ object RestorePhotoSwapJournal {
     fun recoverPendingIfNeeded(
         rootDir: File,
         currentDbSignatureProvider: () -> String,
+    ): Boolean = recoverPendingIfNeeded(
+        rootDir = rootDir,
+        legacyDbSignatureProvider = null,
+        currentDbSignatureProvider = currentDbSignatureProvider,
+    )
+
+    fun recoverPendingIfNeeded(
+        rootDir: File,
+        legacyDbSignatureProvider: (() -> String?)?,
+        currentDbSignatureProvider: () -> String,
     ): Boolean {
         val marker = readMarker(rootDir)
         if (marker != null) {
             val stagedRoot = File(rootDir, marker.stagedDirName)
             val oldBackup = File(rootDir, marker.oldDirName)
-            val currentSig = currentDbSignatureProvider()
-            if (currentSig == marker.expectedSignature) {
+            val currentSig = normalizeSignature(currentDbSignatureProvider())
+            val expectedSig = normalizeSignature(marker.expectedSignature)
+            val matches = currentSig == expectedSig || (
+                marker.markerVersion == 1 &&
+                    legacyDbSignatureProvider?.invoke()?.let(::normalizeSignature) == expectedSig
+            )
+            if (matches) {
                 commitPhotoDirectorySwap(rootDir, stagedRoot, oldBackup)
             } else {
                 // DB 事务未提交（已回滚）：若 live 目录被挪走（极端防御），先还原；否则仅清理 staging 与 marker

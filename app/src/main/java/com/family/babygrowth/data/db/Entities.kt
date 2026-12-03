@@ -4,6 +4,7 @@ import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import com.family.babygrowth.data.IllnessDetails
 import com.family.babygrowth.data.SolidDetails
 import kotlinx.serialization.Serializable
 
@@ -124,24 +125,43 @@ data class CareLog(
 @Entity(
     tableName = "medical",
     foreignKeys = [ForeignKey(Child::class, ["id"], ["childId"], onDelete = ForeignKey.CASCADE)],
-    indices = [Index("childId")],
+    indices = [Index(value = ["childId", "day", "id"])],
 )
 data class MedicalRecord(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val childId: Long,
     val day: Long,
-    val kind: String = CHECKUP, // CHECKUP / VISIT
+    val kind: String = CHECKUP, // CHECKUP / VISIT / ILLNESS
     val hospital: String = "",
     val title: String = "",
     val note: String = "",
     val syncId: String = "",
     val updatedAt: Long = 0L,
+    val illnessDetails: IllnessDetails? = null,
 ) {
     companion object {
         const val CHECKUP = "CHECKUP"
         const val VISIT = "VISIT"
+        const val ILLNESS = "ILLNESS"
     }
 }
+
+/** 20 颗乳牙萌出记录（天然唯一键：childId + toothKey，toothKey 采用标准 FDI 编号 51..85） */
+@Serializable
+@Entity(
+    tableName = "tooth_record",
+    foreignKeys = [ForeignKey(Child::class, ["id"], ["childId"], onDelete = ForeignKey.CASCADE)],
+    indices = [Index(value = ["childId", "toothKey"], unique = true)],
+)
+data class ToothRecord(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val childId: Long,
+    val toothKey: String,
+    val eruptedDay: Long,
+    val note: String = "",
+    val syncId: String = "",
+    val updatedAt: Long = 0L,
+)
 
 @Serializable
 @Entity(tableName = "photo", indices = [Index(value = ["ownerType", "ownerId"])])
@@ -175,5 +195,6 @@ data class SyncTombstone(
         const val DIARY = "DIARY"
         const val CARE = "CARE"
         const val MEDICAL = "MEDICAL"
+        const val TOOTH = "TOOTH"
     }
 }

@@ -1,10 +1,16 @@
 package com.family.babygrowth.ui.medical
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -12,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -20,12 +27,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -33,23 +42,34 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.family.babygrowth.AppContainer
+import com.family.babygrowth.data.BabyRepository
 import com.family.babygrowth.data.Formatters
+import com.family.babygrowth.data.IllnessHelper
+import com.family.babygrowth.data.IllnessPreset
+import com.family.babygrowth.data.MeasureSite
 import com.family.babygrowth.data.PhotoStore
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.db.MedicalRecord
@@ -60,32 +80,109 @@ import com.family.babygrowth.ui.components.FullscreenPhotoDialog
 import com.family.babygrowth.ui.components.PhotoStrip
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.theme.AppTheme
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MedicalScreen(
     container: AppContainer,
     child: Child,
     onBack: () -> Unit,
+    initialFilterIllness: Boolean = false,
+    initialOpenIllnessEditor: Boolean = false,
+    onInitialRequestConsumed: () -> Unit = {},
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
     val records by container.repo.medicalWithPhotos(child.id).collectAsState(initial = emptyList())
-    var filterKind by remember { mutableStateOf<String?>(null) }
+    val growthRecords by container.repo.growth(child.id).collectAsState(initial = emptyList())
+
+    var filterKind by rememberSaveable(child.id) { mutableStateOf<String?>(null) }
+    var rangeHours by rememberSaveable(child.id) { mutableIntStateOf(72) }
     var editing by remember(child.id) { mutableStateOf<Pair<MedicalRecord, List<Photo>>?>(null) }
     var showEditor by remember(child.id) { mutableStateOf(false) }
+
+    var editingIllness by remember(child.id) { mutableStateOf<MedicalRecord?>(null) }
+    var showIllnessEditor by remember(child.id) { mutableStateOf(false) }
+    var illnessEditorFocusMed by remember(child.id) { mutableStateOf(false) }
+    var isSavingIllness by remember { mutableStateOf(false) }
+    var illnessSaveError by remember { mutableStateOf<String?>(null) }
+
     var previewPhoto by remember { mutableStateOf<String?>(null) }
 
+    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            nowMillis = System.currentTimeMillis()
+            delay(30_000L)
+        }
+    }
+
+    LaunchedEffect(initialFilterIllness, initialOpenIllnessEditor) {
+        if (initialFilterIllness || initialOpenIllnessEditor) {
+            filterKind = MedicalRecord.ILLNESS
+            if (initialOpenIllnessEditor) {
+                editingIllness = null
+                illnessEditorFocusMed = false
+                illnessSaveError = null
+                showIllnessEditor = true
+            }
+            onInitialRequestConsumed()
+        }
+    }
+
+    val allMedicalRecords = remember(records) { records.map { it.first } }
+    val hasActiveIllness = remember(allMedicalRecords, nowMillis) {
+        IllnessHelper.activeHandoverSummary(allMedicalRecords, nowMillis) != null
+    }
+    val latestWeightKg = remember(growthRecords) { growthRecords.firstOrNull { it.weightKg != null }?.weightKg }
+
     val filtered = remember(records, filterKind) {
-        if (filterKind == null) records else records.filter { it.first.kind == filterKind }
+        val list = when (filterKind) {
+            null -> records
+            MedicalRecord.ILLNESS -> records.filter { IllnessHelper.isIllnessRecord(it.first) }
+            else -> records.filter { it.first.kind == filterKind }
+        }
+        list.sortedWith(
+            compareByDescending<Pair<MedicalRecord, List<Photo>>> { IllnessHelper.effectiveEventTime(it.first) }
+                .thenByDescending { it.first.id }
+        )
+    }
+
+    val cardBorder = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+    val chipBorder = FilterChipDefaults.filterChipBorder(
+        enabled = true,
+        selected = false,
+        borderColor = MaterialTheme.colorScheme.outline,
+        selectedBorderColor = MaterialTheme.colorScheme.primary,
+    )
+
+    fun copyDoctorSummary() {
+        val summary = IllnessHelper.buildDoctorVisitSummary(
+            child = child,
+            latestWeightKg = latestWeightKg,
+            records = allMedicalRecords,
+            nowMillis = System.currentTimeMillis(),
+            rangeHours = rangeHours,
+        )
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("儿科就诊摘要", summary))
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar("已复制近 ${rangeHours} 小时就诊摘要，可直接粘贴发给医生")
+        }
     }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
-                title = { Text("${child.name}的体检与就医") },
+                title = { Text("${child.name}的健康与就医") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
@@ -97,13 +194,23 @@ fun MedicalScreen(
         floatingActionButton = {
             FloatingActionButton(
                 onClick = {
-                    editing = null
-                    showEditor = true
+                    if (filterKind == MedicalRecord.ILLNESS) {
+                        editingIllness = null
+                        illnessEditorFocusMed = false
+                        illnessSaveError = null
+                        showIllnessEditor = true
+                    } else {
+                        editing = null
+                        showEditor = true
+                    }
                 },
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
             ) {
-                Icon(Icons.Default.Add, contentDescription = "新增记录")
+                Icon(
+                    Icons.Default.Add,
+                    contentDescription = if (filterKind == MedicalRecord.ILLNESS) "新增病程记录" else "新增体检或就医记录",
+                )
             }
         },
     ) { innerPadding ->
@@ -113,54 +220,158 @@ fun MedicalScreen(
             modifier = Modifier.fillMaxSize().padding(innerPadding),
         ) {
             item(key = "filter") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = filterKind == null, onClick = { filterKind = null }, label = { Text("全部") })
-                    FilterChip(selected = filterKind == MedicalRecord.CHECKUP, onClick = { filterKind = MedicalRecord.CHECKUP }, label = { Text("儿保体检") })
-                    FilterChip(selected = filterKind == MedicalRecord.VISIT, onClick = { filterKind = MedicalRecord.VISIT }, label = { Text("就医记录") })
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        null to "全部",
+                        MedicalRecord.ILLNESS to "发烧 / 病程",
+                        MedicalRecord.CHECKUP to "儿保体检",
+                        MedicalRecord.VISIT to "就医记录",
+                    ).forEach { (kindVal, label) ->
+                        val selected = filterKind == kindVal
+                        FilterChip(
+                            selected = selected,
+                            onClick = { filterKind = kindVal },
+                            border = chipBorder,
+                            leadingIcon = if (selected) {
+                                { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                            } else null,
+                            label = { Text(label) },
+                        )
+                    }
+                }
+            }
+
+            if (filterKind == MedicalRecord.ILLNESS || (filterKind == null && hasActiveIllness)) {
+                item(key = "illness_curve") {
+                    TemperatureCurveCard(
+                        records = allMedicalRecords,
+                        nowMillis = nowMillis,
+                        rangeHours = rangeHours,
+                        onRangeHoursChange = { rangeHours = it },
+                        onQuickAddTemp = {
+                            editingIllness = null
+                            illnessEditorFocusMed = false
+                            illnessSaveError = null
+                            showIllnessEditor = true
+                        },
+                        onQuickAddMed = {
+                            editingIllness = null
+                            illnessEditorFocusMed = true
+                            illnessSaveError = null
+                            showIllnessEditor = true
+                        },
+                        onCopySummary = ::copyDoctorSummary,
+                    )
                 }
             }
 
             if (filtered.isEmpty()) {
                 item(key = "empty") {
                     EmptyPlaceholder(
-                        title = "还没有体检或就医记录",
-                        subtitle = "可以拍照保存化验单、体检报告和医生医嘱，方便复诊查看。",
+                        title = if (filterKind == MedicalRecord.ILLNESS) "暂无发烧或病程记录" else "还没有体检或就医记录",
+                        subtitle = if (filterKind == MedicalRecord.ILLNESS) {
+                            "发烧生病时可在此记录每次体温、症状与实际给药时间，并一键复制就诊摘要发给医生。"
+                        } else {
+                            "可以拍照保存化验单、体检报告和医生医嘱，或切换到「发烧 / 病程」追踪体温与给药。"
+                        },
                     )
                 }
             } else {
                 items(filtered, key = { it.first.id }) { (rec, photos) ->
+                    val sem = AppTheme.colors
+                    val illness = rec.illnessDetails
+                    val isIllness = IllnessHelper.isIllnessRecord(rec)
                     val isCheckup = rec.kind == MedicalRecord.CHECKUP
                     Card(
                         onClick = {
-                            editing = rec to photos
-                            showEditor = true
+                            if (isIllness) {
+                                editingIllness = rec
+                                illnessEditorFocusMed = illness?.tempC == null && !illness?.medName.isNullOrBlank()
+                                illnessSaveError = null
+                                showIllnessEditor = true
+                            } else {
+                                editing = rec to photos
+                                showEditor = true
+                            }
                         },
                         shape = RoundedCornerShape(16.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = cardBorder,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    val sem = AppTheme.colors
-                                    StatusBadge(
-                                        text = if (isCheckup) "儿保体检" else "就医",
-                                        fg = if (isCheckup) sem.statusDone else sem.statusSoon,
-                                        bg = if (isCheckup) sem.statusDoneBg else sem.statusSoonBg,
-                                    )
-                                    Text(Formatters.date(rec.day), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    itemVerticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    when {
+                                        isIllness -> {
+                                            val temp = illness?.tempC
+                                            val (fg, bg) = when {
+                                                temp != null && temp >= IllnessPreset.HIGH_FEVER_REF_C -> sem.statusOverdue to sem.statusOverdueBg
+                                                temp != null && temp >= IllnessPreset.FEVER_THRESHOLD_C -> sem.statusSoon to sem.statusSoonBg
+                                                else -> sem.brandText to sem.brandContainer
+                                            }
+                                            StatusBadge(text = "病程", fg = fg, bg = bg)
+                                            val timeText = if (illness != null && illness.eventTime > 0L) {
+                                                Formatters.dateTime(illness.eventTime)
+                                            } else {
+                                                Formatters.date(rec.day)
+                                            }
+                                            Text(timeText, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                        }
+                                        isCheckup -> {
+                                            StatusBadge(text = "儿保体检", fg = sem.statusDone, bg = sem.statusDoneBg)
+                                            Text(Formatters.date(rec.day), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                        }
+                                        else -> {
+                                            StatusBadge(text = "就医", fg = sem.statusSoon, bg = sem.statusSoonBg)
+                                            Text(Formatters.date(rec.day), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
                                 }
                                 IconButton(onClick = { scope.launch { container.repo.deleteMedical(rec.id) } }) {
                                     Icon(Icons.Default.Delete, contentDescription = "删除", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
-                            if (rec.title.isNotBlank()) {
+
+                            if (isIllness && illness != null) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    illness.tempC?.let { t ->
+                                        val site = MeasureSite.label(illness.measureSite)
+                                        val tLabel = "${"%.1f".format(t)}℃${if (site.isNotEmpty()) " · $site" else ""}"
+                                        val (fg, bg) = when {
+                                            t >= IllnessPreset.HIGH_FEVER_REF_C -> sem.statusOverdue to sem.statusOverdueBg
+                                            t >= IllnessPreset.FEVER_THRESHOLD_C -> sem.statusSoon to sem.statusSoonBg
+                                            else -> sem.statusDone to sem.statusDoneBg
+                                        }
+                                        StatusBadge(text = tLabel, fg = fg, bg = bg)
+                                    }
+                                    illness.medName?.takeIf { it.isNotBlank() }?.let { mName ->
+                                        val mLabel = if (!illness.medDose.isNullOrBlank()) "$mName ${illness.medDose}" else mName
+                                        StatusBadge(text = "用药：$mLabel", fg = sem.brandText, bg = sem.brandContainer)
+                                    }
+                                    illness.symptoms.forEach { sym ->
+                                        StatusBadge(text = sym, fg = sem.statusUpcoming, bg = sem.statusUpcomingBg)
+                                    }
+                                }
+                            } else if (rec.title.isNotBlank()) {
                                 Text(rec.title, style = MaterialTheme.typography.titleMedium)
                             }
+
                             if (rec.hospital.isNotBlank()) {
                                 Text("医院：${rec.hospital}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
@@ -179,6 +390,57 @@ fun MedicalScreen(
                 }
             }
         }
+    }
+
+    if (showIllnessEditor) {
+        IllnessEventEditorSheet(
+            childId = child.id,
+            initial = editingIllness,
+            initialFocusMed = illnessEditorFocusMed,
+            isSaving = isSavingIllness,
+            saveErrorText = illnessSaveError,
+            onDismiss = { showIllnessEditor = false },
+            onSave = { rec, expSyncId, expUpdatedAt, expRevisedAt ->
+                if (isSavingIllness) return@IllnessEventEditorSheet
+                scope.launch {
+                    isSavingIllness = true
+                    illnessSaveError = null
+                    val code = try {
+                        container.repo.saveIllnessMedical(
+                            record = rec,
+                            expectedSyncId = expSyncId,
+                            expectedUpdatedAt = expUpdatedAt,
+                            expectedRevisedAt = expRevisedAt,
+                        )
+                    } catch (e: CancellationException) {
+                        isSavingIllness = false
+                        throw e
+                    } catch (t: Throwable) {
+                        isSavingIllness = false
+                        illnessSaveError = "保存失败，请重试：${t.message ?: "未知错误"}"
+                        return@launch
+                    }
+                    isSavingIllness = false
+                    when (code) {
+                        BabyRepository.SAVE_OK -> {
+                            showIllnessEditor = false
+                            editingIllness = null
+                        }
+                        BabyRepository.SAVE_CONFLICT -> {
+                            illnessSaveError = "该记录刚被家人同步更新，请先关闭后重新打开查看最新内容再修改"
+                        }
+                        BabyRepository.SAVE_FUTURE_TIME -> {
+                            illnessSaveError = "记录时间不能晚于当前时间，请调整后再保存"
+                        }
+                        else -> {
+                            showIllnessEditor = false
+                            editingIllness = null
+                            snackbarHostState.showSnackbar("该记录已被同步删除")
+                        }
+                    }
+                }
+            },
+        )
     }
 
     if (showEditor) {
@@ -211,7 +473,12 @@ private fun MedicalEditorSheet(
     onSave: (MedicalRecord, List<String>) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var kind by remember(initial) { mutableStateOf(initial?.first?.kind ?: MedicalRecord.CHECKUP) }
+    var kind by remember(initial) {
+        mutableStateOf(
+            initial?.first?.kind?.takeIf { it == MedicalRecord.CHECKUP || it == MedicalRecord.VISIT }
+                ?: MedicalRecord.CHECKUP
+        )
+    }
     var date by remember(initial) { mutableStateOf(initial?.first?.day?.let(LocalDate::ofEpochDay) ?: LocalDate.now()) }
     var hospital by remember(initial) { mutableStateOf(initial?.first?.hospital ?: "") }
     var title by remember(initial) { mutableStateOf(initial?.first?.title ?: "") }

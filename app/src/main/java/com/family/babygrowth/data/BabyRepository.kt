@@ -10,6 +10,7 @@ import com.family.babygrowth.data.db.GrowthRecord
 import com.family.babygrowth.data.db.MedicalRecord
 import com.family.babygrowth.data.db.Photo
 import com.family.babygrowth.data.db.SyncTombstone
+import com.family.babygrowth.data.db.ToothRecord
 import com.family.babygrowth.data.db.VaccinationRecord
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -159,6 +160,8 @@ class BabyRepository(
         note: String,
         photoPaths: List<String> = emptyList(),
     ) {
+        val todayEpochDay = java.time.LocalDate.now().toEpochDay()
+        if (doneDay > todayEpochDay) return
         val now = System.currentTimeMillis()
         var oldPhotos: List<Photo> = emptyList()
         db.withTransaction {
@@ -577,7 +580,9 @@ class BabyRepository(
         notifyMutated()
     }
 
-    // ---- 体检就医 ----
+    // ---- 体检就医 & 生病发烧时间线 ----
+    fun medical(childId: Long): Flow<List<MedicalRecord>> = dao.medical(childId)
+
     fun medicalWithPhotos(childId: Long): Flow<List<Pair<MedicalRecord, List<Photo>>>> =
         combine(dao.medical(childId), dao.photosOfType(Photo.MEDICAL)) { records, photos ->
             val byOwner = photos.groupBy { it.ownerId }
@@ -587,18 +592,24 @@ class BabyRepository(
     suspend fun saveMedical(record: MedicalRecord, photoPaths: List<String>): Boolean {
         val now = System.currentTimeMillis()
         val isEdit = record.id != 0L
-        var oldPhotos: List<Photo> = emptyList()
+        var unreferencedPhotos: List<String> = emptyList()
         val saved = db.withTransaction {
             val existing = if (isEdit) dao.medicalById(record.id) else null
             val targetSyncId = record.syncId.ifBlank { existing?.syncId ?: "" }
             if (isEdit && (existing == null || existing.childId != record.childId || (targetSyncId.isNotBlank() && dao.tombstone(SyncTombstone.MEDICAL, targetSyncId) != null))) {
                 return@withTransaction false
             }
+            val normalizedIllness = record.illnessDetails?.let { raw ->
+                val clean = IllnessCodec.sanitize(raw)
+                val prevRev = existing?.illnessDetails?.revisedAt ?: 0L
+                clean.copy(revisedAt = maxOf(now, prevRev + 1L))
+            }
             val stamped = record.copy(
+                illnessDetails = normalizedIllness,
                 syncId = newSyncId(targetSyncId),
                 updatedAt = now,
             )
-            oldPhotos = if (stamped.id != 0L) dao.photosOf(Photo.MEDICAL, stamped.id) else emptyList()
+            val oldPhotos = if (stamped.id != 0L) dao.photosOf(Photo.MEDICAL, stamped.id) else emptyList()
             val id = dao.upsertMedical(stamped).let { if (it == -1L) stamped.id else it }
             dao.clearTombstone(SyncTombstone.MEDICAL, stamped.syncId)
             dao.deletePhotosOf(Photo.MEDICAL, id)
@@ -607,27 +618,172 @@ class BabyRepository(
                     Photo(ownerType = Photo.MEDICAL, ownerId = id, path = p, sort = idx)
                 })
             }
+            val keep = photoPaths.toSet()
+            unreferencedPhotos = oldPhotos.map { it.path }.distinct().filter { p ->
+                p !in keep && dao.photoReferenceCount(p) == 0 && dao.avatarReferenceCount(p) == 0
+            }
             true
         }
         if (!saved) return false
-        val keep = photoPaths.toSet()
-        oldPhotos.filter { it.path !in keep }.forEach { photoStore.delete(it.path) }
+        unreferencedPhotos.forEach { photoStore.delete(it) }
         notifyMutated()
         return true
     }
 
+    /**
+     * 病程/发烧事件专用保存通道：
+     * 1. 在事务内严格校验 eventTime <= now（杜绝未来事件进入首页交接条）；
+     * 2. 编辑时校验 syncId / updatedAt / illnessDetails.revisedAt 乐观锁，若已被家人同步修改则返回 SAVE_CONFLICT，避免旧草稿静默覆盖；
+     * 3. 完整保留该行已关联的 Photo.MEDICAL 照片（如旧版 v3.8 附加的化验单），绝不误删。
+     */
+    suspend fun saveIllnessMedical(
+        record: MedicalRecord,
+        expectedSyncId: String? = null,
+        expectedUpdatedAt: Long? = null,
+        expectedRevisedAt: Long? = null,
+    ): Int {
+        val now = System.currentTimeMillis()
+        val rawDetails = record.illnessDetails?.let(IllnessCodec::sanitize) ?: return SAVE_INVALID
+        if (!rawDetails.hasAnyData() || rawDetails.eventTime > now) return SAVE_FUTURE_TIME
+        val isEdit = record.id != 0L
+        val code = db.withTransaction {
+            val existing = if (isEdit) dao.medicalById(record.id) else null
+            val targetSyncId = record.syncId.ifBlank { existing?.syncId ?: "" }
+            if (isEdit) {
+                if (existing == null || existing.childId != record.childId) return@withTransaction SAVE_DELETED
+                if (targetSyncId.isNotBlank() && dao.tombstone(SyncTombstone.MEDICAL, targetSyncId) != null) {
+                    return@withTransaction SAVE_DELETED
+                }
+                val currentRev = existing.illnessDetails?.revisedAt ?: NO_SOLID_REVISION
+                if ((expectedSyncId != null && existing.syncId != expectedSyncId) ||
+                    (expectedUpdatedAt != null && existing.updatedAt != expectedUpdatedAt) ||
+                    (expectedRevisedAt != null && currentRev != expectedRevisedAt)
+                ) {
+                    return@withTransaction SAVE_CONFLICT
+                }
+            }
+            val prevRev = existing?.illnessDetails?.revisedAt ?: 0L
+            val nextRev = maxOf(now, prevRev + 1L)
+            val stamped = record.copy(
+                kind = MedicalRecord.ILLNESS,
+                illnessDetails = rawDetails.copy(revisedAt = nextRev),
+                syncId = newSyncId(targetSyncId),
+                updatedAt = maxOf(now, (existing?.updatedAt ?: 0L) + 1L),
+            )
+            dao.upsertMedical(stamped)
+            dao.clearTombstone(SyncTombstone.MEDICAL, stamped.syncId)
+            SAVE_OK
+        }
+        if (code == SAVE_OK) notifyMutated()
+        return code
+    }
+
     suspend fun deleteMedical(recordId: Long) {
         val now = System.currentTimeMillis()
-        val existing = dao.medicalById(recordId)
-        val photos = dao.photosOf(Photo.MEDICAL, recordId)
+        var unreferencedPhotos: List<String> = emptyList()
         db.withTransaction {
+            val existing = dao.medicalById(recordId)
+            val photos = dao.photosOf(Photo.MEDICAL, recordId)
             if (existing != null && existing.syncId.isNotBlank()) {
-                dao.putTombstone(SyncTombstone(SyncTombstone.MEDICAL, existing.syncId, now))
+                val stampAt = maxOf(now, existing.updatedAt, existing.illnessDetails?.revisedAt ?: 0L)
+                dao.putTombstone(SyncTombstone(SyncTombstone.MEDICAL, existing.syncId, stampAt))
             }
             dao.deletePhotosOf(Photo.MEDICAL, recordId)
             dao.deleteMedical(recordId)
+            unreferencedPhotos = photos.map { it.path }.distinct().filter { p ->
+                dao.photoReferenceCount(p) == 0 && dao.avatarReferenceCount(p) == 0
+            }
         }
-        photos.forEach { photoStore.delete(it.path) }
+        unreferencedPhotos.forEach { photoStore.delete(it) }
+        notifyMutated()
+    }
+
+    // ---- 20 颗乳牙萌出记录 ----
+    fun teeth(childId: Long): Flow<List<ToothRecord>> = dao.teeth(childId)
+
+    suspend fun saveTooth(
+        childId: Long,
+        toothKey: String,
+        eruptedDay: Long,
+        note: String = "",
+        alsoCreateDiary: Boolean = false,
+        expectedUpdatedAt: Long? = null,
+    ): Int {
+        val def = ToothCatalog.byKey(toothKey) ?: return SAVE_INVALID
+        val todayEpochDay = java.time.LocalDate.now().toEpochDay()
+        if (eruptedDay > todayEpochDay) return SAVE_FUTURE_TIME
+        val now = System.currentTimeMillis()
+        val code = db.withTransaction {
+            val child = dao.childById(childId) ?: return@withTransaction SAVE_DELETED
+            if (eruptedDay < child.birthDay) return@withTransaction SAVE_INVALID
+            val cKey = childSyncKey(childId)
+            val existing = dao.toothByKey(childId, def.key)
+            // 编辑既有乳牙时校验版本号：若期间已被家人同步删除或修改，返回冲突而非静默复活
+            if (expectedUpdatedAt != null) {
+                if (existing == null || existing.updatedAt != expectedUpdatedAt) {
+                    return@withTransaction SAVE_CONFLICT
+                }
+            }
+            val tomb = dao.tombstone(SyncTombstone.TOOTH, "$cKey:${def.key}")
+            val writeTs = maxOf(now, (existing?.updatedAt ?: 0L) + 1L, (tomb?.deletedAt ?: 0L) + 1L)
+            val existingCount = dao.allTeeth().count { it.childId == childId }
+            val record = ToothRecord(
+                id = existing?.id ?: 0L,
+                childId = childId,
+                toothKey = def.key,
+                eruptedDay = eruptedDay,
+                note = note.trim(),
+                syncId = newSyncId(existing?.syncId ?: "$cKey:${def.key}"),
+                updatedAt = writeTs,
+            )
+            dao.upsertTooth(record)
+            dao.clearTombstone(SyncTombstone.TOOTH, "$cKey:${def.key}")
+
+            if (alsoCreateDiary && existing == null) {
+                val isFirstTooth = existingCount == 0
+                val eruptedDate = java.time.LocalDate.ofEpochDay(eruptedDay)
+                val ageText = Formatters.ageText(child.birthDay, eruptedDate)
+                val diaryTime = eruptedDate
+                    .atTime(java.time.LocalTime.now())
+                    .atZone(java.time.ZoneId.systemDefault())
+                    .toInstant()
+                    .toEpochMilli()
+                    .coerceAtMost(now)
+                val diaryContent = buildString {
+                    append("${child.name}（$ageText）萌出了「${def.fullName}」！")
+                    if (note.isNotBlank()) append("\n${note.trim()}")
+                }
+                val diarySyncId = UUID.randomUUID().toString()
+                dao.upsertDiary(
+                    DiaryEntry(
+                        childId = childId,
+                        time = diaryTime,
+                        title = if (isFirstTooth) "长出第一颗小乳牙啦" else "又长出一颗新乳牙（${def.shortName}）",
+                        content = diaryContent,
+                        milestone = if (isFirstTooth) "第一颗乳牙" else "萌出新乳牙",
+                        syncId = diarySyncId,
+                        updatedAt = now,
+                    )
+                )
+                dao.clearTombstone(SyncTombstone.DIARY, diarySyncId)
+            }
+            SAVE_OK
+        }
+        if (code == SAVE_OK) notifyMutated()
+        return code
+    }
+
+    suspend fun deleteTooth(childId: Long, toothKey: String) {
+        val cleanKey = toothKey.trim()
+        if (cleanKey.isEmpty()) return
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            val cKey = childSyncKey(childId)
+            val existing = dao.toothByKey(childId, cleanKey)
+            val tombAt = maxOf(now, existing?.updatedAt ?: 0L)
+            dao.putTombstone(SyncTombstone(SyncTombstone.TOOTH, "$cKey:$cleanKey", tombAt))
+            dao.deleteTooth(childId, cleanKey)
+        }
         notifyMutated()
     }
 
@@ -637,5 +793,10 @@ class BabyRepository(
     companion object {
         const val SAVE_CARE_SOLID_CONFLICT: Long = -2L
         const val NO_SOLID_REVISION: Long = -1L
+        const val SAVE_OK: Int = 1
+        const val SAVE_DELETED: Int = 0
+        const val SAVE_INVALID: Int = -1
+        const val SAVE_CONFLICT: Int = -2
+        const val SAVE_FUTURE_TIME: Int = -3
     }
 }
