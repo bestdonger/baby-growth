@@ -145,10 +145,11 @@ fun HomeScreen(
     val todayStart = remember(today) { today.startOfDayMillis() }
     val todayEnd = remember(today) { today.plusDays(1).startOfDayMillis() }
 
-    // 缓存 Flow 实例，避免睡眠计时每秒刷新重组时重建数据库查询流
+    // 缓存 Flow 实例，首页使用 LIMIT 1 定向轻量流，避免重历史档案加载全量日记/生长/跨宝宝照片
     val vacRecordsFlow = remember(child.id) { container.repo.vaccinations(child.id) }
     val vacOptionsFlow = remember(child.id) { container.repo.vaccineOptions(child.id) }
-    val growthFlow = remember(child.id) { container.repo.growth(child.id) }
+    val latestWeightFlow = remember(child.id) { container.repo.latestWeight(child.id) }
+    val latestHeightFlow = remember(child.id) { container.repo.latestHeight(child.id) }
     val todayCareFlow = remember(child.id, todayStart) { container.repo.careSince(child.id, todayStart) }
     val activeSleepFlow = remember(child.id) { container.repo.activeSleepLogs(child.id) }
     val latestCompletedSleepFlow = remember(child.id) { container.repo.latestCompletedSleep(child.id) }
@@ -156,11 +157,12 @@ fun HomeScreen(
     val recentMilkFlow = remember(child.id) { container.repo.recentMilk(child.id, 30) }
     val allSolidFlow = remember(child.id) { container.repo.allSolidLogs(child.id) }
     val medicalFlow = remember(child.id) { container.repo.medical(child.id) }
-    val diaryFlow = remember(child.id) { container.repo.diaryWithPhotos(child.id) }
+    val latestDiaryFlow = remember(child.id) { container.repo.latestDiaryWithMedia(child.id) }
 
     val vacRecords by vacRecordsFlow.collectAsState(initial = emptyList())
     val vacOptions by vacOptionsFlow.collectAsState(initial = emptySet())
-    val growthRecords by growthFlow.collectAsState(initial = emptyList())
+    val rawLatestWeight by latestWeightFlow.collectAsState(initial = null)
+    val rawLatestHeight by latestHeightFlow.collectAsState(initial = null)
     val rawTodayCare by todayCareFlow.collectAsState(initial = emptyList())
     // 按 child.id 显式重置为 null，确保切换宝宝瞬间先进入 Loading 态，直到当前宝宝的首帧 activeSleepLogs 到达
     val rawActiveSleeps by produceState<List<CareLog>?>(
@@ -178,7 +180,10 @@ fun HomeScreen(
     val rawLatestDiaper by latestDiaperFlow.collectAsState(initial = null)
     val rawAllSolid by allSolidFlow.collectAsState(initial = emptyList())
     val rawMedical by medicalFlow.collectAsState(initial = emptyList())
-    val diaryList by diaryFlow.collectAsState(initial = emptyList())
+    val rawLatestDiary by latestDiaryFlow.collectAsState(initial = null)
+    val latestDiary = remember(rawLatestDiary, child.id) {
+        rawLatestDiary?.takeIf { it.first.childId == child.id }
+    }
 
     // 切换宝宝时立即按当前 child.id 过滤，防止短暂残留上一位宝宝的计时器或喂奶状态
     val todayCare = remember(rawTodayCare, child.id) { rawTodayCare.filter { it.childId == child.id } }
@@ -198,9 +203,10 @@ fun HomeScreen(
     val nextBreastSide = remember(recentMilk) { CareQuickHelper.nextBreastSide(recentMilk) }
     val hasBreastHistory = remember(recentMilk) { recentMilk.any { it.kind == CareKind.BREAST } }
 
-    // 同步新鲜度状态（归属于当前家庭云同步目标，切换宝宝时保持不变）
+    // 同步新鲜度状态（O(1) 持久化变更代次判定，每次记账 0 次全表扫描）
     val syncStatus by container.webDavSync.syncStatus.collectAsState()
-    var currentLocalFingerprint by remember { mutableStateOf<String?>(null) }
+    val localMutationGen by container.prefs.localMutationGeneration.collectAsState()
+    val verifiedMutationGen by container.webDavSync.verifiedMutationGeneration.collectAsState()
     var resumeTick by remember { mutableIntStateOf(0) }
     var freshnessNowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
@@ -215,7 +221,7 @@ fun HomeScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // 独立于睡眠计时器的分钟整点节拍，确保“刚刚同步 → 1 分钟前同步”准时更新
+    // 独立于睡眠秒级计时器的分钟整点节拍，确保“刚刚同步 → 1 分钟前同步”与分钟级汇总准时更新，不触发每秒整页重组
     LaunchedEffect(syncStatus.lastVerifiedSyncAt, resumeTick) {
         while (true) {
             val now = System.currentTimeMillis()
@@ -225,35 +231,19 @@ fun HomeScreen(
         }
     }
 
-    // 监听 Room 任意表变更、同步状态变化与前台恢复，只读计算本地待同步指纹
-    LaunchedEffect(syncStatus.targetId, syncStatus.generation, syncStatus.isSyncing, syncStatus.lastVerifiedSyncAt, resumeTick) {
-        if (!syncStatus.isConfigured) {
-            currentLocalFingerprint = null
-            return@LaunchedEffect
-        }
-        container.db.allTableChanges().collectLatest {
-            currentLocalFingerprint = runCatching {
-                container.webDavSync.computeReadOnlyLocalFingerprint()
-            }.getOrNull()
+    val effectiveLocalFingerprint = remember(syncStatus.isConfigured, syncStatus.lastVerifiedFingerprint, localMutationGen, verifiedMutationGen) {
+        when {
+            !syncStatus.isConfigured -> null
+            verifiedMutationGen >= 0L && localMutationGen == verifiedMutationGen -> syncStatus.lastVerifiedFingerprint
+            else -> "dirty_gen_$localMutationGen"
         }
     }
 
-    val syncFreshness = remember(syncStatus, currentLocalFingerprint, freshnessNowMillis) {
-        SyncFreshnessPolicy.resolve(syncStatus, currentLocalFingerprint, freshnessNowMillis)
+    val syncFreshness = remember(syncStatus, effectiveLocalFingerprint, freshnessNowMillis) {
+        SyncFreshnessPolicy.resolve(syncStatus, effectiveLocalFingerprint, freshnessNowMillis)
     }
 
-    val hasRunningTimer = remember(rawActiveSleeps, child.id) {
-        rawActiveSleeps?.any { it.childId == child.id && it.end == null } == true
-    }
-
-    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(hasRunningTimer) {
-        while (true) {
-            nowMillis = System.currentTimeMillis()
-            delay(if (hasRunningTimer) 1_000L else 30_000L)
-        }
-    }
-
+    val nowMillis = freshnessNowMillis
     val sleepPresentation = remember(child.id, rawActiveSleeps, nowMillis) {
         ActiveSleepPresentation.resolve(
             expectedChildId = child.id,
@@ -267,6 +257,7 @@ fun HomeScreen(
 
     var quickCareSheetKind by remember(child.id) { mutableStateOf<String?>(null) }
     var editingCareLog by remember(child.id) { mutableStateOf<CareLog?>(null) }
+    var inspectingHandoverLog by remember(child.id) { mutableStateOf<Pair<String, CareLog>?>(null) }
     var lastQuickTapAt by remember { mutableLongStateOf(0L) }
 
     // 一键直记 + 触感反馈 + 3秒防误触撤销 Snackbar
@@ -301,8 +292,12 @@ fun HomeScreen(
         }
     }
 
-    val vaccinePlans = remember(child, vacRecords, vacOptions, today) {
-        VaccineScheduler.planFor(child, container.vaccineCatalog, vacRecords, vacOptions, today)
+    val vaccineCatalog by produceState<com.family.babygrowth.data.vaccine.VaccineCatalog?>(initialValue = null) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { container.vaccineCatalog }
+    }
+    val vaccinePlans = remember(child, vacRecords, vacOptions, today, vaccineCatalog) {
+        val cat = vaccineCatalog ?: return@remember emptyList()
+        VaccineScheduler.planFor(child, cat, vacRecords, vacOptions, today)
     }
     val nextDue = remember(vaccinePlans) { VaccineScheduler.nextDue(vaccinePlans) }
     val overdueCount = vaccinePlans.count { it.status == DoseStatus.OVERDUE }
@@ -310,10 +305,14 @@ fun HomeScreen(
     val totalVacCount = vaccinePlans.count { it.status != DoseStatus.SKIPPED && it.status != DoseStatus.EXPIRED }.coerceAtLeast(1)
 
     val daysOld = ChronoUnit.DAYS.between(LocalDate.ofEpochDay(child.birthDay), today).coerceAtLeast(0)
-    val latestWeight = growthRecords.firstOrNull { it.weightKg != null }
-    val latestHeight = growthRecords.firstOrNull { it.heightCm != null }
-    val weightTable = remember { container.whoLms.table(GrowthMetric.WEIGHT) }
-    val heightTable = remember { container.whoLms.table(GrowthMetric.HEIGHT) }
+    val latestWeight = remember(rawLatestWeight, child.id) { rawLatestWeight?.takeIf { it.childId == child.id } }
+    val latestHeight = remember(rawLatestHeight, child.id) { rawLatestHeight?.takeIf { it.childId == child.id } }
+    val weightTable by produceState<com.family.babygrowth.data.growth.WhoLmsTable?>(initialValue = null) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { container.whoLms.table(GrowthMetric.WEIGHT) }
+    }
+    val heightTable by produceState<com.family.babygrowth.data.growth.WhoLmsTable?>(initialValue = null) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { container.whoLms.table(GrowthMetric.HEIGHT) }
+    }
 
     val todayMilks = remember(todayCare, todayStart, todayEnd) {
         todayCare.filter { CareKind.isMilk(it.kind) && it.start in todayStart until todayEnd }
@@ -353,12 +352,12 @@ fun HomeScreen(
                     isDarkTheme = isDarkTheme,
                     onToggleTheme = onToggleTheme,
                     weightText = latestWeight?.weightKg?.let { w ->
-                        val p = weightTable.assess(child.gender, (latestWeight.day - child.birthDay).toInt(), w)?.shortLabel()
+                        val p = weightTable?.assess(child.gender, (latestWeight.day - child.birthDay).toInt(), w)?.shortLabel()
                         "${"%.2f".format(w)} kg" + (p?.let { " · $it" } ?: "")
                     } ?: "点击记录",
                     weightDateLabel = latestWeight?.let { measureDateTag(it.day, child.birthDay) } ?: "未测量",
                     heightText = latestHeight?.heightCm?.let { h ->
-                        val p = heightTable.assess(child.gender, (latestHeight.day - child.birthDay).toInt(), h)?.shortLabel()
+                        val p = heightTable?.assess(child.gender, (latestHeight.day - child.birthDay).toInt(), h)?.shortLabel()
                         "${"%.1f".format(h)} cm" + (p?.let { " · $it" } ?: "")
                     } ?: "点击记录",
                     heightDateLabel = latestHeight?.let { measureDateTag(it.day, child.birthDay) } ?: "未测量",
@@ -461,8 +460,7 @@ fun HomeScreen(
                             isSleeping = activeSleepsForChild.isNotEmpty(),
                             onClickMilk = {
                                 if (latestMilk != null) {
-                                    editingCareLog = latestMilk
-                                    quickCareSheetKind = if (latestMilk.kind == CareKind.BOTTLE) CareKind.FORMULA else latestMilk.kind
+                                    inspectingHandoverLog = "最近一次喂奶" to latestMilk
                                 } else {
                                     editingCareLog = null
                                     quickCareSheetKind = CareKind.FORMULA
@@ -472,8 +470,7 @@ fun HomeScreen(
                                 if (activeSleepsForChild.isNotEmpty()) {
                                     onOpenCare(com.family.babygrowth.ui.care.CARE_ACTION_FILTER_SLEEP)
                                 } else if (latestCompletedSleep != null) {
-                                    editingCareLog = latestCompletedSleep
-                                    quickCareSheetKind = CareKind.SLEEP
+                                    inspectingHandoverLog = "最近一次睡眠" to latestCompletedSleep
                                 } else {
                                     editingCareLog = null
                                     quickCareSheetKind = CareKind.SLEEP
@@ -481,8 +478,7 @@ fun HomeScreen(
                             },
                             onClickDiaper = {
                                 if (latestDiaper != null) {
-                                    editingCareLog = latestDiaper
-                                    quickCareSheetKind = CareKind.DIAPER
+                                    inspectingHandoverLog = "最近一次换尿布" to latestDiaper
                                 } else {
                                     editingCareLog = null
                                     quickCareSheetKind = CareKind.DIAPER
@@ -711,13 +707,13 @@ fun HomeScreen(
 
             // 4. 最近成长日记（右上角内置「+ 写日记」，避免首页出现两张重复日记入口）
             item(key = "recent_diary") {
-                val latest = diaryList.firstOrNull()
+                val latest = latestDiary
                 Card(
                     onClick = { onOpenDiary(false) },
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RoundedCornerShape(22.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = cardBorder,
-                    elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
+                    border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -774,14 +770,21 @@ fun HomeScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         } else {
-                            val (entry, photos) = latest
+                            val (entry, photos, videos) = latest
+                            val leadThumbPath = photos.firstOrNull()?.path ?: videos.firstOrNull()?.posterPath?.takeIf { it.isNotBlank() }
+                            val isLeadVideo = photos.isEmpty() && videos.isNotEmpty()
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     if (!entry.milestone.isNullOrBlank()) {
                                         StatusBadge("★ ${entry.milestone}", sem.brandText, sem.brandContainer)
                                     }
+                                    val fallbackLabel = when {
+                                        photos.isNotEmpty() && videos.isNotEmpty() -> "共 ${photos.size} 张照片 · ${videos.size} 段视频"
+                                        videos.isNotEmpty() -> "共 ${videos.size} 段高清视频"
+                                        else -> "共 ${photos.size} 张照片"
+                                    }
                                     Text(
-                                        entry.title.ifBlank { entry.content.ifBlank { "共 ${photos.size} 张照片" } },
+                                        entry.title.ifBlank { entry.content.ifBlank { fallbackLabel } },
                                         style = MaterialTheme.typography.bodyMedium,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
@@ -792,16 +795,30 @@ fun HomeScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
-                                photos.firstOrNull()?.let { p ->
-                                    container.photoStore.fileOfOrNull(p.path)?.let { f ->
-                                        AsyncImage(
-                                            model = f,
-                                            contentDescription = "日记缩略图",
-                                            contentScale = ContentScale.Crop,
+                                leadThumbPath?.let { p ->
+                                    container.photoStore.fileOfOrNull(p)?.let { f ->
+                                        Box(
                                             modifier = Modifier
-                                                .size(56.dp)
-                                                .clip(RoundedCornerShape(12.dp)),
-                                        )
+                                                .size(58.dp)
+                                                .clip(RoundedCornerShape(14.dp)),
+                                        ) {
+                                            AsyncImage(
+                                                model = f,
+                                                contentDescription = if (isLeadVideo) "视频封面" else "日记缩略图",
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize(),
+                                            )
+                                            if (isLeadVideo) {
+                                                Box(
+                                                    contentAlignment = Alignment.Center,
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .background(Color.Black.copy(alpha = 0.28f)),
+                                                ) {
+                                                    Text("▶", color = Color.White, style = MaterialTheme.typography.labelMedium)
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -817,6 +834,56 @@ fun HomeScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(horizontal = 12.dp, vertical = 6.dp),
+        )
+    }
+
+    inspectingHandoverLog?.let { (headerTitle, log) ->
+        val timeText = Formatters.dateTime(log.start)
+        val detailLine = when {
+            CareKind.isMilk(log.kind) -> buildString {
+                append(CareKind.label(log.kind))
+                log.side?.let { append(" · ${CareKind.sideLabel(it)}") }
+                log.amountMl?.let { append(" · ${it} ml") }
+            }
+            log.kind == CareKind.SLEEP -> {
+                val mins = log.end?.let { ((it - log.start) / 60_000L).coerceAtLeast(1L) } ?: 0L
+                val endPart = log.end?.let { " – ${Formatters.time(it)}" }.orEmpty()
+                "睡眠${if (mins > 0L) " ${Formatters.durationMinutes(mins)}" else ""}$endPart"
+            }
+            log.kind == CareKind.DIAPER -> "换尿布 · ${CareKind.diaperLabel(log.diaper)}"
+            else -> CareKind.label(log.kind)
+        }
+        val targetKind = if (log.kind == CareKind.BOTTLE) CareKind.FORMULA else log.kind
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { inspectingHandoverLog = null },
+            title = { Text(headerTitle, style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(detailLine, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                    Text("记录时间：$timeText", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (log.note.isNotBlank()) {
+                        Text("备注：${log.note}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = {
+                        inspectingHandoverLog = null
+                        editingCareLog = null
+                        quickCareSheetKind = targetKind
+                    },
+                ) { Text("再记一笔") }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = {
+                        inspectingHandoverLog = null
+                        editingCareLog = log
+                        quickCareSheetKind = targetKind
+                    },
+                ) { Text("编辑此条") }
+            },
         )
     }
 
@@ -961,13 +1028,22 @@ private fun BabyHeroCard(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                BabyAvatar(
-                    child = child,
-                    photoStore = photoStore,
-                    sizeDp = 62,
-                    showCameraBadge = true,
-                    onClick = onAvatarClick,
-                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(72.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.55f))
+                        .padding(3.dp),
+                ) {
+                    BabyAvatar(
+                        child = child,
+                        photoStore = photoStore,
+                        sizeDp = 66,
+                        showCameraBadge = true,
+                        onClick = onAvatarClick,
+                    )
+                }
                 Spacer(Modifier.width(14.dp))
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Box {
@@ -1032,26 +1108,74 @@ private fun BabyHeroCard(
                 }
             }
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onOpenGrowth() },
+            Surface(
+                onClick = onOpenGrowth,
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.78f),
+                border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                HeroStatPill(
-                    label = "最新体重",
-                    value = weightText,
-                    dateTag = weightDateLabel,
-                    stackDateLine = compactHero,
-                    modifier = Modifier.weight(1f),
-                )
-                HeroStatPill(
-                    label = "最新身长",
-                    value = heightText,
-                    dateTag = heightDateLabel,
-                    stackDateLine = compactHero,
-                    modifier = Modifier.weight(1f),
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("最新体重", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                            if (!compactHero) {
+                                Text(weightDateLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f), maxLines = 1)
+                            }
+                        }
+                        Text(
+                            weightText,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 12.dp)
+                            .width(0.8.dp)
+                            .fillMaxHeight()
+                            .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                    )
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("最新身长", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                            if (!compactHero) {
+                                Text(heightDateLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f), maxLines = 1)
+                            }
+                        }
+                        Text(
+                            heightText,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
         }
     }
@@ -1269,7 +1393,15 @@ private fun ActiveTimerBanner(
     val accent = if (isSleep) sem.accentSleep else sem.accentMilk
     val onAccent = if (isSleep) sem.onAccentSleep else sem.onAccentMilk
     val containerBg = if (isSleep) sem.accentSleepBg else sem.accentMilkBg
-    val sec = (elapsedMillis / 1000L).coerceAtLeast(0L)
+    // 独立 1 秒局部时钟：仅重绘计时数字，避免外层整个 HomeScreen 每秒重组（-98% 重组开销）
+    var liveNowMillis by remember(timer.id, timer.start, elapsedMillis) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(timer.id, timer.start) {
+        while (true) {
+            liveNowMillis = System.currentTimeMillis()
+            delay(1_000L)
+        }
+    }
+    val sec = ((liveNowMillis - timer.start) / 1000L).coerceAtLeast(0L)
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = containerBg,

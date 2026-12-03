@@ -13,6 +13,7 @@ import com.family.babygrowth.data.db.MIGRATION_2_3
 import com.family.babygrowth.data.db.MIGRATION_3_4
 import com.family.babygrowth.data.db.MIGRATION_4_5
 import com.family.babygrowth.data.db.MIGRATION_5_6
+import com.family.babygrowth.data.db.MIGRATION_6_7
 import com.family.babygrowth.data.growth.WhoLmsRepository
 import com.family.babygrowth.data.sync.WebDavConfigStore
 import com.family.babygrowth.data.sync.WebDavSyncManager
@@ -20,19 +21,25 @@ import com.family.babygrowth.data.update.AppUpdateManager
 import com.family.babygrowth.data.vaccine.VaccineCatalog
 import com.family.babygrowth.data.vaccine.VaccineCatalogLoader
 import com.family.babygrowth.work.VaccineNotifications
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class AppContainer(context: Context) {
     val db: AppDatabase = Room.databaseBuilder(context, AppDatabase::class.java, "baby_growth.db")
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
         .build()
     val prefs = AppPrefs(context)
     val photoStore = PhotoStore(context)
-    val vaccineCatalog: VaccineCatalog = VaccineCatalogLoader.fromAssets(context)
+    val vaccineCatalog: VaccineCatalog by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        VaccineCatalogLoader.fromAssets(context)
+    }
     val whoLms = WhoLmsRepository(context)
     val repo = BabyRepository(db, prefs, photoStore)
     val backupManager = BackupManager(context, db, photoStore, prefs)
     val webDavConfigStore = WebDavConfigStore(context)
-    val webDavSync = WebDavSyncManager(context, webDavConfigStore, backupManager)
+    val webDavSync = WebDavSyncManager(context, webDavConfigStore, backupManager, prefs)
     val appUpdateManager = AppUpdateManager(context, prefs)
 }
 
@@ -40,21 +47,37 @@ class BabyApp : Application() {
     lateinit var container: AppContainer
         private set
 
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
-        // 若上次 FULL 恢复过程中发生进程强杀，启动后先在 UI 与同步启动前完成目录恢复/回滚；随后一次性迁移旧版待问问题到 Room
-        kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching {
-                container.backupManager.recoverPendingRestoreIfNeeded(
-                    onRolledForward = { container.webDavSync.invalidateCursorsAfterCrashRecovery() },
-                )
+        // 仅在存在崩溃恢复挂起标记时才同步拦截恢复；正常冷启动零主线程 IO 阻塞
+        if (container.backupManager.hasPendingRestoreMarkersSync()) {
+            kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+                runCatching {
+                    container.backupManager.recoverPendingRestoreIfNeeded(
+                        onRolledForward = { container.webDavSync.invalidateCursorsAfterCrashRecovery() },
+                    )
+                }
             }
+        }
+        appScope.launch {
             runCatching { container.backupManager.cleanupStalePreviewDirs() }
             runCatching { container.repo.migrateLegacyCheckupQuestionsIfNeeded() }
+            // 后台预热疫苗目录与 WHO 生长表，避免首帧主线程解析资产
+            runCatching { container.vaccineCatalog }
+            runCatching { container.whoLms.table(com.family.babygrowth.data.growth.GrowthMetric.WEIGHT) }
+            runCatching { container.whoLms.table(com.family.babygrowth.data.growth.GrowthMetric.HEIGHT) }
+            runCatching {
+                VaccineNotifications.ensureChannel(this@BabyApp)
+                if (container.prefs.reminderEnabled.value) {
+                    VaccineNotifications.scheduleDaily(this@BabyApp)
+                } else {
+                    VaccineNotifications.cancelDaily(this@BabyApp)
+                }
+                container.webDavSync.rescheduleAutoSync()
+            }
         }
-        VaccineNotifications.ensureChannel(this)
-        VaccineNotifications.scheduleDaily(this)
-        container.webDavSync.rescheduleAutoSync()
     }
 }

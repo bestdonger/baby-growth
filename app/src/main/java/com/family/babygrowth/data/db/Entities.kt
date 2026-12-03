@@ -27,7 +27,7 @@ data class Child(
 @Entity(
     tableName = "growth",
     foreignKeys = [ForeignKey(Child::class, ["id"], ["childId"], onDelete = ForeignKey.CASCADE)],
-    indices = [Index("childId")],
+    indices = [Index(value = ["childId", "day", "id"])],
 )
 data class GrowthRecord(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -83,7 +83,7 @@ data class ChildVaccineOption(
 @Entity(
     tableName = "diary",
     foreignKeys = [ForeignKey(Child::class, ["id"], ["childId"], onDelete = ForeignKey.CASCADE)],
-    indices = [Index("childId")],
+    indices = [Index(value = ["childId", "time", "id"])],
 )
 data class DiaryEntry(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -200,6 +200,32 @@ data class CheckupQuestionEntity(
     val updatedAt: Long = 0L,
 )
 
+/** 日记高清短视频附件（通过 diarySyncId 独立关联与合并，避免旧版 v4.9 同步覆盖日记时误删视频） */
+@Serializable
+@Entity(
+    tableName = "diary_video",
+    foreignKeys = [ForeignKey(Child::class, ["id"], ["childId"], onDelete = ForeignKey.CASCADE)],
+    indices = [
+        Index("childId"),
+        Index(value = ["diarySyncId", "sort", "id"]),
+        Index(value = ["syncId"], unique = true),
+    ],
+)
+data class DiaryVideo(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val childId: Long,
+    val diarySyncId: String,
+    val syncId: String,
+    val videoPath: String, // 相对 filesDir，如 "videos/<uuid>.mp4"
+    val posterPath: String = "", // 相对 filesDir，如 "videos/<uuid>_poster.jpg"
+    val durationMs: Long = 0L,
+    val sizeBytes: Long = 0L,
+    val sha256: String = "",
+    val mimeType: String = "video/mp4",
+    val sort: Int = 0,
+    val updatedAt: Long = 0L,
+)
+
 /** 软删除墓碑表：保证某位家人删除的记录同步到其他家人手机时不会“复活” */
 @Serializable
 @Entity(tableName = "sync_tombstone", primaryKeys = ["entityType", "syncKey"])
@@ -218,5 +244,6 @@ data class SyncTombstone(
         const val MEDICAL = "MEDICAL"
         const val TOOTH = "TOOTH"
         const val CHECKUP_QUESTION = "CHECKUP_QUESTION"
+        const val DIARY_VIDEO = "DIARY_VIDEO"
     }
 }

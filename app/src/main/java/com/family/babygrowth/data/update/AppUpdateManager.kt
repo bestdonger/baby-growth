@@ -339,7 +339,7 @@ class ApkInstallGate(
 /** 纯逻辑更新校验与策略（便于单元测试） */
 object AppUpdatePolicy {
     const val MANIFEST_KEY = "releases/latest.json"
-    const val DEFAULT_AUTO_CHECK_INTERVAL_MS = 6L * 3600_000L
+    const val DEFAULT_AUTO_CHECK_INTERVAL_MS = 24L * 3600_000L
     private val SAFE_APK_KEY = Regex("^releases/[A-Za-z0-9._-]+\\.apk$")
     private val SHA256_HEX = Regex("^[a-fA-F0-9]{64}$")
 
@@ -597,7 +597,6 @@ class AppUpdateManager(
             val now = System.currentTimeMillis()
             val todayEpochDay = LocalDate.now().toEpochDay()
             val shouldQueryNetwork = manual ||
-                AppUpdatePolicy.shouldAutoCheckForDay(todayEpochDay, prefs.lastUpdateCheckDay()) ||
                 AppUpdatePolicy.shouldAutoCheck(now, prefs.lastUpdateCheckAt())
 
             if (!shouldQueryNetwork) {

@@ -364,21 +364,21 @@ fun GrowthScreen(
                                 val label = GrowthChartHelper.formatValue(metric, latest.value) +
                                     (assess?.let { " · ${it.shortLabel()}" } ?: "")
                                 val sem = AppTheme.colors
+                                val isOutsideOuterBand = assess != null && (assess.percentile < 3.0 || assess.percentile > 97.0)
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     StatusBadge(
                                         text = label,
-                                        fg = if (assess != null && assess.percentile in 15.0..85.0) sem.statusDone else sem.statusSoon,
-                                        bg = if (assess != null && assess.percentile in 15.0..85.0) sem.statusDoneBg else sem.statusSoonBg,
+                                        fg = if (isOutsideOuterBand) sem.statusSoon else sem.brandText,
+                                        bg = if (isOutsideOuterBand) sem.statusSoonBg else sem.brandContainer,
                                     )
                                     latest.deltaFromPrev?.let { delta ->
-                                        val positive = delta >= 0.0
                                         StatusBadge(
                                             text = GrowthChartHelper.formatDelta(metric, delta),
-                                            fg = if (positive) sem.statusDone else sem.statusSoon,
-                                            bg = if (positive) sem.statusDoneBg else sem.statusSoonBg,
+                                            fg = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            bg = MaterialTheme.colorScheme.surfaceContainerHigh,
                                         )
                                     }
                                 }

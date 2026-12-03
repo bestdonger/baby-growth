@@ -12,8 +12,8 @@ val localProps = Properties().apply {
     val f = rootProject.file("local.properties")
     if (f.exists()) f.inputStream().use { load(it) }
 }
-val appVersionCode = 32
-val appVersionName = "4.9"
+val appVersionCode = 33
+val appVersionName = "5.0"
 val expectedApplicationId = "com.family.babygrowth"
 val expectedSignerSha256 = (
     project.findProperty("signing.expectedSha256")?.toString()
@@ -107,7 +107,12 @@ android {
             signingConfigs.findByName("family")?.let { signingConfig = it }
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             // 家庭自用：复用已归档的固定家族签名，确保双机无缝覆盖安装不丢数据
             signingConfig = signingConfigs.findByName("family") ?: signingConfigs.getByName("debug")
         }

@@ -12,6 +12,7 @@ import com.family.babygrowth.data.db.CheckupQuestionEntity
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.db.ChildVaccineOption
 import com.family.babygrowth.data.db.DiaryEntry
+import com.family.babygrowth.data.db.DiaryVideo
 import com.family.babygrowth.data.db.GrowthRecord
 import com.family.babygrowth.data.db.MedicalRecord
 import com.family.babygrowth.data.db.Photo
@@ -62,6 +63,8 @@ data class BackupPayload(
     val photoChecksums: Map<String, String> = emptyMap(),
     val checkupQuestions: List<CheckupQuestionEntity> = emptyList(),
     val hasCheckupQuestionsSection: Boolean = false,
+    val diaryVideos: List<DiaryVideo> = emptyList(),
+    val hasDiaryVideosSection: Boolean = false,
 ) {
     fun hasV39OnlyData(): Boolean =
         teeth.isNotEmpty() || medical.any { it.illnessDetails != null }
@@ -71,13 +74,17 @@ data class BackupPayload(
             medical.any { !it.linkedGrowthSyncId.isNullOrBlank() } ||
             tombstones.any { it.entityType == SyncTombstone.CHECKUP_QUESTION }
 
+    fun hasV50VideoData(): Boolean =
+        diaryVideos.isNotEmpty() ||
+            tombstones.any { it.entityType == SyncTombstone.DIARY_VIDEO }
+
     companion object {
-        const val CURRENT_VERSION = 5
+        const val CURRENT_VERSION = 6
         /**
          * 云同步 state.json.gz 维持协议版本 2：
-         * v3.5–v3.8 端校验 version in 1..2 且开启 ignoreUnknownKeys，可平滑读取并忽略新字段；
-         * WebDAV 另存独立 v39-ext-state.json.gz 保护 v3.9 独有数据不被旧端两轮发布清理；
-         * 本地手动 .zip 备份统一写入 CURRENT_VERSION = 5，防止旧版误导入静默丢失待问清单与儿保生长关联。
+         * v3.5–v4.9 端校验 version in 1..2 且开启 ignoreUnknownKeys，可平滑读取并忽略新字段；
+         * WebDAV 另存独立 v39-ext-state.json.gz 与 v50-video-state.json.gz 保护扩展数据不被旧端覆盖；
+         * 本地手动 .zip 备份统一写入 CURRENT_VERSION = 6，防止旧版误导入静默丢失高清视频与新字段。
          */
         const val CLOUD_SYNC_VERSION = 2
         const val MEDIA_MODE_FULL = "FULL"
@@ -125,6 +132,7 @@ data class BackupPreviewInfo(
     val medicalCount: Int,
     val toothCount: Int,
     val questionCount: Int,
+    val videoCount: Int = 0,
     val extractedPhotoCount: Int,
     val verifiedPhotoCount: Int,
     val corruptedPhotoCount: Int,
@@ -154,6 +162,17 @@ object BackupCodec {
     fun referencedPhotoPaths(payload: BackupPayload): List<String> =
         (payload.photos.map { it.path } + payload.children.mapNotNull { it.avatarPath }).distinct()
 
+    fun referencedVideoPaths(payload: BackupPayload): List<String> =
+        payload.diaryVideos.flatMap { v ->
+            listOfNotNull(
+                v.videoPath.takeIf { it.isNotBlank() },
+                v.posterPath.takeIf { it.isNotBlank() },
+            )
+        }.distinct()
+
+    fun referencedMediaPaths(payload: BackupPayload): List<String> =
+        (referencedPhotoPaths(payload) + referencedVideoPaths(payload)).distinct()
+
     /** 恢复前校验主键唯一性与外键引用完整性，防止损坏包在 Room 事务阶段才回滚 */
     fun validatePayloadIntegrity(payload: BackupPayload) {
         val childIds = HashSet<Long>(payload.children.size)
@@ -179,6 +198,19 @@ object BackupCodec {
         for (q in payload.checkupQuestions) {
             if (q.syncId.isNotBlank() && !questionSyncIds.add(q.syncId)) {
                 throw IllegalArgumentException("备份包包含重复的待问问题标识 (${q.syncId})")
+            }
+        }
+        payload.diaryVideos.forEach { requireValidChild("日记视频", it.childId) }
+        val videoSyncIds = HashSet<String>(payload.diaryVideos.size)
+        for (v in payload.diaryVideos) {
+            if (v.syncId.isNotBlank() && !videoSyncIds.add(v.syncId)) {
+                throw IllegalArgumentException("备份包包含重复的视频标识 (${v.syncId})")
+            }
+            if (!PhotoStore.isValidVideoPath(v.videoPath)) {
+                throw IllegalArgumentException("备份包包含非法视频路径 (${v.videoPath})")
+            }
+            if (v.posterPath.isNotBlank() && !PhotoStore.isValidMediaPath(v.posterPath)) {
+                throw IllegalArgumentException("备份包包含非法视频封面路径 (${v.posterPath})")
             }
         }
     }
@@ -239,14 +271,15 @@ object BackupCodec {
         maxTotalBytes: Long? = null,
         maxEntries: Int = DEFAULT_MAX_ENTRIES,
     ): ExportReport {
-        val allRefs = referencedPhotoPaths(payload)
+        val allRefs = referencedMediaPaths(payload)
         val validFiles = mutableListOf<Pair<String, File>>()
         val missing = mutableListOf<String>()
         var totalPhotoBytes = 0L
 
         if (includePhotos) {
             for (path in allRefs) {
-                if (!PhotoStore.isValidRelativePath(path)) {
+                val isVideo = PhotoStore.isValidVideoPath(path)
+                if (!PhotoStore.isValidMediaPath(path)) {
                     missing.add(path)
                     continue
                 }
@@ -256,8 +289,9 @@ object BackupCodec {
                     continue
                 }
                 val size = file.length()
-                if (size > maxPhotoBytes) {
-                    throw IllegalArgumentException("照片文件过大（${size / 1024 / 1024} MB，上限 ${maxPhotoBytes / 1024 / 1024} MB）：$path")
+                val limit = if (isVideo) PhotoStore.MAX_VIDEO_BYTES else maxPhotoBytes
+                if (size > limit) {
+                    throw IllegalArgumentException("媒体文件过大（${size / 1024 / 1024} MB，上限 ${limit / 1024 / 1024} MB）：$path")
                 }
                 totalPhotoBytes += size
                 validFiles.add(path to file)
@@ -278,6 +312,7 @@ object BackupCodec {
             // 先流式写入全部照片并边写边算 SHA-256，确保清单里的校验和与写入 ZIP 的字节严格一致
             for ((path, file) in validFiles) {
                 val md = MessageDigest.getInstance("SHA-256")
+                val entryLimit = if (PhotoStore.isValidVideoPath(path)) PhotoStore.MAX_VIDEO_BYTES else maxPhotoBytes
                 zos.putNextEntry(ZipEntry(path))
                 var fileWritten = 0L
                 file.inputStream().use { ins ->
@@ -286,8 +321,8 @@ object BackupCodec {
                         if (n <= 0) break
                         fileWritten += n
                         actualWritten += n
-                        if (fileWritten > maxPhotoBytes) {
-                            throw IllegalArgumentException("照片文件超出单图大小上限：$path")
+                        if (fileWritten > entryLimit) {
+                            throw IllegalArgumentException("媒体文件超出单文件大小上限：$path")
                         }
                         if (maxTotalBytes != null && actualWritten > maxTotalBytes) {
                             throw IllegalArgumentException("备份写入超出可用空间预算，已中止导出")
@@ -336,6 +371,8 @@ object BackupCodec {
     ): StagedRestore {
         val stagedPhotosDir = File(stagingRoot, "photos").apply { mkdirs() }
         val canonicalPhotosDir = stagedPhotosDir.canonicalFile
+        val stagedVideosDir = File(stagingRoot, "videos").apply { mkdirs() }
+        val canonicalVideosDir = stagedVideosDir.canonicalFile
         val effectiveBudget = maxTotalBytes ?: StorageBudgetPolicy.computeExtractBudgetBytes(availableSpaceProvider())
         val enforceLiveHeadroom = maxTotalBytes == null
         if (effectiveBudget <= 0L) {
@@ -428,6 +465,33 @@ object BackupCodec {
                             extractedHashes[name] = md.digest().joinToString("") { "%02x".format(it) }
                         }
 
+                        name.startsWith("videos/") -> {
+                            if (!PhotoStore.isValidVideoPath(name)) {
+                                throw IllegalArgumentException("备份中包含非法视频路径: $name")
+                            }
+                            val target = File(stagingRoot, name).canonicalFile
+                            if (target.parentFile != canonicalVideosDir) {
+                                throw IllegalArgumentException("视频路径越界: $name")
+                            }
+                            var entryBytes = 0L
+                            val md = MessageDigest.getInstance("SHA-256")
+                            target.outputStream().use { fos ->
+                                while (true) {
+                                    val n = zis.read(buffer)
+                                    if (n <= 0) break
+                                    entryBytes += n
+                                    accountBytes(n)
+                                    if (entryBytes > PhotoStore.MAX_VIDEO_BYTES) {
+                                        throw IllegalArgumentException("备份视频超出大小限制（80 MB）")
+                                    }
+                                    md.update(buffer, 0, n)
+                                    fos.write(buffer, 0, n)
+                                }
+                            }
+                            extractedPaths.add(name)
+                            extractedHashes[name] = md.digest().joinToString("") { "%02x".format(it) }
+                        }
+
                         else -> {
                             throw IllegalArgumentException("备份压缩包包含未识别的条目: $name")
                         }
@@ -451,12 +515,12 @@ object BackupCodec {
             throw IllegalArgumentException("仅文字备份包不应包含照片文件，已拒绝导入")
         }
         val declaredOmitted = normalizedPayload.omittedPhotos.toSet()
-        for (path in referencedPhotoPaths(normalizedPayload)) {
-            if (!PhotoStore.isValidRelativePath(path)) {
-                throw IllegalArgumentException("备份清单包含非法照片路径: $path")
+        for (path in referencedMediaPaths(normalizedPayload)) {
+            if (!PhotoStore.isValidMediaPath(path)) {
+                throw IllegalArgumentException("备份清单包含非法媒体路径: $path")
             }
             if (mediaMode == BackupPayload.MEDIA_MODE_FULL && path !in extractedPaths && path !in declaredOmitted) {
-                throw IllegalArgumentException("备份文件不完整，缺少照片：$path（可能传输中断或压缩包已损坏）")
+                throw IllegalArgumentException("备份文件不完整，缺少媒体文件：$path（可能传输中断或压缩包已损坏）")
             }
         }
         if (enforceLiveHeadroom && !StorageBudgetPolicy.hasMinimumHeadroom(availableSpaceProvider())) {
@@ -496,6 +560,9 @@ class BackupManager(
 ) {
     private val pendingPreviews = java.util.concurrent.ConcurrentHashMap<String, StagedRestore>()
 
+    fun hasPendingRestoreMarkersSync(): Boolean =
+        RestorePhotoSwapJournal.markerFile(photoStore.rootDir).exists() || cursorResetMarkerFile().exists()
+
     fun cleanupStalePreviewDirs(maxAgeMillis: Long = 0L) {
         RestorePhotoSwapJournal.cleanupStalePreviewDirs(photoStore.rootDir, maxAgeMillis = maxAgeMillis)
     }
@@ -520,6 +587,8 @@ class BackupManager(
                 teeth = dao.allTeeth(),
                 checkupQuestions = dao.allCheckupQuestions(),
                 hasCheckupQuestionsSection = true,
+                diaryVideos = dao.allDiaryVideos(),
+                hasDiaryVideosSection = true,
             )
         }
     }
@@ -603,6 +672,8 @@ class BackupManager(
             teeth = teeth,
             checkupQuestions = checkupQuestions,
             hasCheckupQuestionsSection = true,
+            diaryVideos = dao.allDiaryVideos(),
+            hasDiaryVideosSection = true,
         )
     }
 
@@ -613,6 +684,13 @@ class BackupManager(
             f != null && f.exists() && f.isFile
         }.toSet()
 
+    /** 列出本机实际存在的引用视频与封面海报路径 */
+    fun existingReferencedVideos(payload: BackupPayload): Set<String> =
+        BackupCodec.referencedVideoPaths(payload).filter { rel ->
+            val f = photoStore.fileOfOrNull(rel)
+            f != null && f.exists() && f.isFile && f.length() > 0L
+        }.toSet()
+
     /** 列出数据库已引用但本机尚未落盘的照片路径，用于增量按需下载 */
     fun missingReferencedPhotos(payload: BackupPayload): List<String> =
         BackupCodec.referencedPhotoPaths(payload).filter { rel ->
@@ -620,7 +698,16 @@ class BackupManager(
             f == null || !f.exists() || !f.isFile || f.length() <= 0L
         }
 
+    /** 列出数据库已引用但本机尚未落盘的视频与海报路径 */
+    fun missingReferencedVideos(payload: BackupPayload): List<String> =
+        BackupCodec.referencedVideoPaths(payload).filter { rel ->
+            val f = photoStore.fileOfOrNull(rel)
+            f == null || !f.exists() || !f.isFile || f.length() <= 0L
+        }
+
     fun photoFileOrNull(relativePath: String): File? = photoStore.fileOfOrNull(relativePath)
+
+    fun sha256OfMediaCached(relativePath: String, file: File): String = photoStore.sha256OfCached(relativePath, file)
 
     /**
      * 在单一写事务内重新读取本机最新数据并与远端合并：
@@ -642,8 +729,8 @@ class BackupManager(
                 freshLocal.children.firstOrNull { it.id == id }?.syncId
             }
             val mergeRes = com.family.babygrowth.data.sync.FamilySyncMerger.merge(freshLocal, remotePayload, now)
-            val mergedNeeded = BackupCodec.referencedPhotoPaths(mergeRes.merged).toSet()
-            val oldLocalRefs = BackupCodec.referencedPhotoPaths(freshLocal).toSet()
+            val mergedNeeded = BackupCodec.referencedMediaPaths(mergeRes.merged).toSet()
+            val oldLocalRefs = BackupCodec.referencedMediaPaths(freshLocal).toSet()
             removedPhotos = oldLocalRefs - mergedNeeded
 
             // 独立补齐本机缺失的云端附件（先写 .part 再原子重命名，防空间不足留下残缺文件）
@@ -681,6 +768,7 @@ class BackupManager(
                 dao.insertMedical(mergeRes.merged.medical)
                 dao.insertTeeth(mergeRes.merged.teeth)
                 dao.insertCheckupQuestions(mergeRes.merged.checkupQuestions)
+                dao.insertDiaryVideos(mergeRes.merged.diaryVideos)
                 dao.insertPhotos(mergeRes.merged.photos)
                 dao.insertTombstones(mergeRes.merged.tombstones)
                 nextActiveId = mergeRes.merged.children.firstOrNull { it.syncId == currentActiveSyncId }?.id
@@ -707,6 +795,19 @@ class BackupManager(
         result
     }
 
+    private suspend fun pruneUnreferencedLocalVideos() {
+        val keep = db.dao().allDiaryVideos()
+            .flatMap { listOf(it.videoPath, it.posterPath) }
+            .filter { it.isNotBlank() }
+            .toSet()
+        val dir = photoStore.videosDir
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && "videos/${f.name}" !in keep) {
+                runCatching { f.delete() }
+            }
+        }
+    }
+
     private fun cursorResetMarkerFile(): File = File(photoStore.rootDir, "restore_cursor_reset.pending")
 
     suspend fun recoverPendingRestoreIfNeeded(
@@ -718,14 +819,22 @@ class BackupManager(
             RestorePhotoSwapJournal.recoverPendingIfNeeded(photoStore.rootDir, { "" })
         } else {
             val snapshot = buildReadOnlyPayload()
-            RestorePhotoSwapJournal.recoverPendingIfNeeded(
+            var rolledForwardNow = false
+            val res = RestorePhotoSwapJournal.recoverPendingIfNeeded(
                 rootDir = photoStore.rootDir,
                 currentDbSignatureProvider = { FamilySyncMerger.semanticSignature(snapshot) },
                 legacyDbSignatureProvider = {
                     if (!snapshot.hasV39OnlyData()) FamilySyncMerger.legacyV38SemanticSignature(snapshot) else null
                 },
-                onRolledForward = onRolledForward,
+                onRolledForward = {
+                    rolledForwardNow = true
+                    onRolledForward?.invoke()
+                },
             )
+            if (rolledForwardNow) {
+                pruneUnreferencedLocalVideos()
+            }
+            res
         }
         if (cursorMarker.exists() && onRolledForward != null) {
             onRolledForward.invoke()
@@ -855,6 +964,7 @@ class BackupManager(
                     medicalCount = p.medical.size,
                     toothCount = p.teeth.size,
                     questionCount = if (p.hasCheckupQuestionsSection) p.checkupQuestions.size else preservedQuestionCount,
+                    videoCount = p.diaryVideos.size,
                     extractedPhotoCount = staged.extractedPhotoCount,
                     verifiedPhotoCount = staged.verifiedPhotoCount,
                     corruptedPhotoCount = staged.corruptedPhotos.size,
@@ -1034,36 +1144,28 @@ class BackupManager(
                 var expectedSig = ""
                 try {
                     runCatching { cursorMarker.writeText("pending") }
-                    if (!isTextOnly) {
-                        expectedSig = FamilySyncMerger.semanticSignature(p)
-                        RestorePhotoSwapJournal.writeMarker(
-                            rootDir = photoStore.rootDir,
-                            marker = PendingRestoreMarker(
-                                stagedDirName = stagingName,
-                                oldDirName = oldPhotosName,
-                                expectedSignature = expectedSig,
-                                dbCommitted = false,
-                            ),
-                        )
-                    }
 
                     db.withTransaction {
                         val dao = db.dao()
                         val txFinalQuestions: List<CheckupQuestionEntity>
+                        val txFinalVideos: List<DiaryVideo>
                         val txFinalTombstones: List<SyncTombstone>
+                        val preservedTombstones = mutableListOf<SyncTombstone>()
+                        val allLocalTombstones = dao.allTombstones()
+                        val restoredChildIdBySyncId = rawPayload.children
+                            .filter { it.syncId.isNotBlank() }
+                            .associate { it.syncId to it.id }
+                        val localChildSyncById = dao.childrenNow()
+                            .filter { it.syncId.isNotBlank() }
+                            .associate { it.id to it.syncId }
+
                         if (rawPayload.hasCheckupQuestionsSection) {
                             txFinalQuestions = rawPayload.checkupQuestions
-                            txFinalTombstones = rawPayload.tombstones
                         } else {
-                            val localQuestionTombstones = dao.allTombstones()
+                            val localQuestionTombstones = allLocalTombstones
                                 .filter { it.entityType == SyncTombstone.CHECKUP_QUESTION }
+                            preservedTombstones.addAll(localQuestionTombstones)
                             val tombKeys = localQuestionTombstones.map { it.syncKey }.toSet()
-                            val restoredChildIdBySyncId = rawPayload.children
-                                .filter { it.syncId.isNotBlank() }
-                                .associate { it.syncId to it.id }
-                            val localChildSyncById = dao.childrenNow()
-                                .filter { it.syncId.isNotBlank() }
-                                .associate { it.id to it.syncId }
                             txFinalQuestions = if (restoredChildIdBySyncId.isEmpty()) {
                                 emptyList()
                             } else {
@@ -1074,22 +1176,64 @@ class BackupManager(
                                     q.copy(id = 0L, childId = restoredChildId)
                                 }
                             }
-                            txFinalTombstones = if (localQuestionTombstones.isEmpty()) {
-                                rawPayload.tombstones
+                        }
+
+                        if (rawPayload.hasDiaryVideosSection) {
+                            txFinalVideos = rawPayload.diaryVideos
+                        } else {
+                            val localVideoTombstones = allLocalTombstones
+                                .filter { it.entityType == SyncTombstone.DIARY_VIDEO }
+                            preservedTombstones.addAll(localVideoTombstones)
+                            val videoTombKeys = localVideoTombstones.map { it.syncKey }.toSet()
+                            val restoredDiarySyncIds = rawPayload.diary.map { it.syncId }.filter { it.isNotBlank() }.toSet()
+                            txFinalVideos = if (restoredChildIdBySyncId.isEmpty() || restoredDiarySyncIds.isEmpty()) {
+                                emptyList()
                             } else {
-                                val merged = linkedMapOf<Pair<String, String>, SyncTombstone>()
-                                for (t in rawPayload.tombstones) {
-                                    val k = t.entityType to t.syncKey
-                                    val prev = merged[k]
-                                    if (prev == null || t.deletedAt > prev.deletedAt) merged[k] = t
+                                dao.allDiaryVideos().mapNotNull { v ->
+                                    if (v.syncId in videoTombKeys) return@mapNotNull null
+                                    if (v.diarySyncId !in restoredDiarySyncIds) return@mapNotNull null
+                                    val childSyncId = localChildSyncById[v.childId] ?: return@mapNotNull null
+                                    val restoredChildId = restoredChildIdBySyncId[childSyncId] ?: return@mapNotNull null
+                                    v.copy(id = 0L, childId = restoredChildId)
                                 }
-                                for (t in localQuestionTombstones) {
-                                    val k = t.entityType to t.syncKey
-                                    val prev = merged[k]
-                                    if (prev == null || t.deletedAt > prev.deletedAt) merged[k] = t
-                                }
-                                merged.values.toList()
                             }
+                        }
+
+                        txFinalTombstones = if (preservedTombstones.isEmpty()) {
+                            rawPayload.tombstones
+                        } else {
+                            val merged = linkedMapOf<Pair<String, String>, SyncTombstone>()
+                            for (t in rawPayload.tombstones) {
+                                val k = t.entityType to t.syncKey
+                                val prev = merged[k]
+                                if (prev == null || t.deletedAt > prev.deletedAt) merged[k] = t
+                            }
+                            for (t in preservedTombstones) {
+                                val k = t.entityType to t.syncKey
+                                val prev = merged[k]
+                                if (prev == null || t.deletedAt > prev.deletedAt) merged[k] = t
+                            }
+                            merged.values.toList()
+                        }
+
+                        // 在事务内按「实际即将提交的最终载荷（含跨旧版保留的待问问题/视频/墓碑）」写入预提交标记，
+                        // 确保崩溃发生在 Room 提交与 dbCommitted=true 标记之间时，签名 100% 匹配并正确前滚照片与视频目录
+                        if (!isTextOnly) {
+                            val exactCommittedPayload = p.copy(
+                                checkupQuestions = txFinalQuestions,
+                                diaryVideos = txFinalVideos,
+                                tombstones = txFinalTombstones,
+                            )
+                            expectedSig = FamilySyncMerger.semanticSignature(exactCommittedPayload)
+                            RestorePhotoSwapJournal.writeMarker(
+                                rootDir = photoStore.rootDir,
+                                marker = PendingRestoreMarker(
+                                    stagedDirName = stagingName,
+                                    oldDirName = oldPhotosName,
+                                    expectedSignature = expectedSig,
+                                    dbCommitted = false,
+                                ),
+                            )
                         }
 
                         db.clearAllTables()
@@ -1102,6 +1246,7 @@ class BackupManager(
                         dao.insertMedical(p.medical)
                         dao.insertTeeth(p.teeth)
                         dao.insertCheckupQuestions(txFinalQuestions)
+                        dao.insertDiaryVideos(txFinalVideos)
                         dao.insertPhotos(p.photos)
                         dao.insertTombstones(txFinalTombstones)
                     }
@@ -1134,6 +1279,7 @@ class BackupManager(
                             stagedRoot = stagingRoot,
                             oldPhotosBackup = oldPhotosBackup,
                         )
+                        pruneUnreferencedLocalVideos()
                         keepStagingForCrashRecovery = false
                     }
 

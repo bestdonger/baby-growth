@@ -4,11 +4,14 @@ import android.Manifest
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.util.Size
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -51,6 +54,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -59,6 +63,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -84,6 +90,8 @@ data class DevicePhotoItem(
     val id: Long,
     val uri: Uri,
     val dateAddedSec: Long,
+    val isVideo: Boolean = false,
+    val durationMs: Long = 0L,
 )
 
 private data class ActiveDragState(
@@ -145,45 +153,76 @@ object SlideSelectHelper {
 }
 
 object PhotoLibraryPermissionHelper {
-    fun requiredPermissions(): Array<String> = when {
-        Build.VERSION.SDK_INT >= 34 -> arrayOf(
-            Manifest.permission.READ_MEDIA_IMAGES,
-            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
-        )
-        Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+    fun requiredPermissions(includeVideo: Boolean = false): Array<String> = when {
+        Build.VERSION.SDK_INT >= 34 -> if (includeVideo) {
+            arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+            )
+        } else {
+            arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+            )
+        }
+        Build.VERSION.SDK_INT >= 33 -> if (includeVideo) {
+            arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+        } else {
+            arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+        }
         else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
 
-    fun hasAnyReadAccess(context: Context): Boolean = when {
+    fun hasAnyReadAccess(context: Context, includeVideo: Boolean = false): Boolean = when {
         Build.VERSION.SDK_INT >= 34 -> {
             ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
+                (includeVideo && ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED) ||
                 ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
         }
         Build.VERSION.SDK_INT >= 33 -> {
-            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
+                (includeVideo && ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED)
         }
         else -> {
             ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
         }
     }
 
-    fun isPartialAccessOnly(context: Context): Boolean =
-        Build.VERSION.SDK_INT >= 34 &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+    fun isPartialAccessOnly(context: Context, includeVideo: Boolean = false): Boolean {
+        if (Build.VERSION.SDK_INT < 34) return false
+        val hasUserSelected = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasUserSelected) return false
+        val hasFullImages = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_MEDIA_IMAGES,
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasFullVideos = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_MEDIA_VIDEO,
+        ) == PackageManager.PERMISSION_GRANTED
+        return !hasFullImages || (includeVideo && !hasFullVideos)
+    }
 }
 
-private suspend fun loadDevicePhotos(context: Context, limit: Int = 600): List<DevicePhotoItem> = withContext(Dispatchers.IO) {
+private suspend fun loadDevicePhotos(
+    context: Context,
+    includeVideos: Boolean = false,
+    limit: Int = 600,
+): List<DevicePhotoItem> = withContext(Dispatchers.IO) {
     val result = ArrayList<DevicePhotoItem>(128)
-    val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-    val projection = arrayOf(
+    val imageCollection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+    val imageProjection = arrayOf(
         MediaStore.Images.Media._ID,
         MediaStore.Images.Media.DATE_ADDED,
     )
     runCatching {
         context.contentResolver.query(
-            collection,
-            projection,
+            imageCollection,
+            imageProjection,
             null,
             null,
             "${MediaStore.Images.Media.DATE_ADDED} DESC, ${MediaStore.Images.Media._ID} DESC",
@@ -193,12 +232,52 @@ private suspend fun loadDevicePhotos(context: Context, limit: Int = 600): List<D
             while (cursor.moveToNext() && result.size < limit) {
                 val id = cursor.getLong(idCol)
                 val dateAdded = cursor.getLong(dateCol)
-                val uri = ContentUris.withAppendedId(collection, id)
-                result.add(DevicePhotoItem(id = id, uri = uri, dateAddedSec = dateAdded))
+                val uri = ContentUris.withAppendedId(imageCollection, id)
+                result.add(DevicePhotoItem(id = id, uri = uri, dateAddedSec = dateAdded, isVideo = false))
             }
         }
     }
-    result
+    if (includeVideos) {
+        val videoCollection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        val videoProjection = arrayOf(
+            MediaStore.Video.Media._ID,
+            MediaStore.Video.Media.DATE_ADDED,
+            MediaStore.Video.Media.DURATION,
+        )
+        var videoCount = 0
+        runCatching {
+            context.contentResolver.query(
+                videoCollection,
+                videoProjection,
+                null,
+                null,
+                "${MediaStore.Video.Media.DATE_ADDED} DESC, ${MediaStore.Video.Media._ID} DESC",
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+                val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
+                val durCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
+                while (cursor.moveToNext() && videoCount < 200) {
+                    val rawId = cursor.getLong(idCol)
+                    val dateAdded = cursor.getLong(dateCol)
+                    val durMs = cursor.getLong(durCol).coerceAtLeast(0L)
+                    val uri = ContentUris.withAppendedId(videoCollection, rawId)
+                    // 使用负值空间隔离视频 ID，避免与图片 MediaStore _ID 冲突
+                    result.add(
+                        DevicePhotoItem(
+                            id = -(rawId + 1L),
+                            uri = uri,
+                            dateAddedSec = dateAdded,
+                            isVideo = true,
+                            durationMs = durMs,
+                        )
+                    )
+                    videoCount++
+                }
+            }
+        }
+        result.sortByDescending { it.dateAddedSec }
+    }
+    if (result.size > limit) result.take(limit) else result
 }
 
 private fun findGridItemIndexAt(
@@ -231,6 +310,7 @@ private fun findGridItemIndexAt(
 @Composable
 fun SlideSelectPhotoSheet(
     maxSelection: Int,
+    allowVideos: Boolean = false,
     onConfirm: (List<Uri>) -> Unit,
     onOpenSystemPicker: () -> Unit,
     onDismiss: () -> Unit,
@@ -246,7 +326,7 @@ fun SlideSelectPhotoSheet(
     var autoScrollVelocityPx by remember { mutableFloatStateOf(0f) }
     var activeDrag by remember { mutableStateOf<ActiveDragState?>(null) }
     var reloadNonce by remember { mutableIntStateOf(0) }
-    var isPartialAccess by remember { mutableStateOf(PhotoLibraryPermissionHelper.isPartialAccessOnly(context)) }
+    var isPartialAccess by remember(allowVideos) { mutableStateOf(PhotoLibraryPermissionHelper.isPartialAccessOnly(context, allowVideos)) }
 
     val latestPhotos by rememberUpdatedState(photos.orEmpty())
     val latestSelectedIds by rememberUpdatedState(selectedIds)
@@ -260,15 +340,15 @@ fun SlideSelectPhotoSheet(
     val manageAccessLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) {
-        isPartialAccess = PhotoLibraryPermissionHelper.isPartialAccessOnly(context)
+        isPartialAccess = PhotoLibraryPermissionHelper.isPartialAccessOnly(context, allowVideos)
         reloadNonce++
     }
 
     // 返回前台或变更 Android 14+ 部分相册授权时自动刷新列表并移除已不可见的选中项
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, allowVideos) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                isPartialAccess = PhotoLibraryPermissionHelper.isPartialAccessOnly(context)
+                isPartialAccess = PhotoLibraryPermissionHelper.isPartialAccessOnly(context, allowVideos)
                 reloadNonce++
             }
         }
@@ -276,9 +356,9 @@ fun SlideSelectPhotoSheet(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(reloadNonce) {
-        val loaded = if (PhotoLibraryPermissionHelper.hasAnyReadAccess(context)) {
-            loadDevicePhotos(context)
+    LaunchedEffect(reloadNonce, allowVideos) {
+        val loaded = if (PhotoLibraryPermissionHelper.hasAnyReadAccess(context, includeVideo = allowVideos)) {
+            loadDevicePhotos(context, includeVideos = allowVideos)
         } else {
             emptyList()
         }
@@ -347,7 +427,7 @@ fun SlideSelectPhotoSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "选择照片 (${selectedIds.size}/$maxSelection)",
+                    text = if (allowVideos) "选择照片与视频 (${selectedIds.size}/$maxSelection)" else "选择照片 (${selectedIds.size}/$maxSelection)",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -357,7 +437,7 @@ fun SlideSelectPhotoSheet(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (isPartialAccess) {
                         TextButton(
-                            onClick = { manageAccessLauncher.launch(PhotoLibraryPermissionHelper.requiredPermissions()) },
+                            onClick = { manageAccessLauncher.launch(PhotoLibraryPermissionHelper.requiredPermissions(includeVideo = allowVideos)) },
                         ) {
                             Text("管理授权", fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
@@ -368,7 +448,7 @@ fun SlideSelectPhotoSheet(
                 }
             }
             Text(
-                text = "横向划过照片可连续多选，上下滑动浏览相册",
+                text = if (allowVideos) "横向划过可连续多选照片与视频，上下滑动浏览" else "横向划过照片可连续多选，上下滑动浏览相册",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -395,7 +475,7 @@ fun SlideSelectPhotoSheet(
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
-                            text = "未读取到可选照片",
+                            text = if (allowVideos) "未读取到可选照片或视频" else "未读取到可选照片",
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -532,17 +612,43 @@ fun SlideSelectPhotoSheet(
                                     selectedIds = SlideSelectHelper.toggleSingle(selectedIds, item.id, maxSelection)
                                 },
                         ) {
-                            AsyncImage(
-                                model = remember(item.uri) {
-                                    ImageRequest.Builder(context)
-                                        .data(item.uri)
-                                        .size(240)
-                                        .build()
-                                },
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                            if (item.isVideo) {
+                                VideoUriThumbnail(
+                                    uri = item.uri,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                AsyncImage(
+                                    model = remember(item.uri) {
+                                        ImageRequest.Builder(context)
+                                            .data(item.uri)
+                                            .size(240)
+                                            .build()
+                                    },
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                            if (item.isVideo) {
+                                val sec = (item.durationMs / 1000L).coerceAtLeast(1L)
+                                val durText = "▶ %d:%02d".format(sec / 60L, sec % 60L)
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(4.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Color.Black.copy(alpha = 0.65f))
+                                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        text = durText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
                             if (isSelected) {
                                 Box(
                                     modifier = Modifier
@@ -604,11 +710,69 @@ fun SlideSelectPhotoSheet(
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text(
-                        text = if (selectedIds.isEmpty()) "请选择照片" else "添加已选（${selectedIds.size} 张）",
+                        text = when {
+                            selectedIds.isEmpty() && allowVideos -> "请选择照片或视频"
+                            selectedIds.isEmpty() -> "请选择照片"
+                            allowVideos -> "添加已选（${selectedIds.size} 项）"
+                            else -> "添加已选（${selectedIds.size} 张）"
+                        },
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun VideoUriThumbnail(
+    uri: Uri,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val thumb by produceState<ImageBitmap?>(initialValue = null, uri) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val bmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    context.contentResolver.loadThumbnail(uri, Size(240, 240), null)
+                } else {
+                    @Suppress("DEPRECATION")
+                    MediaStore.Video.Thumbnails.getThumbnail(
+                        context.contentResolver,
+                        ContentUris.parseId(uri),
+                        MediaStore.Video.Thumbnails.MINI_KIND,
+                        null,
+                    )
+                }
+                bmp?.asImageBitmap()
+            }.getOrNull() ?: runCatching {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(context, uri)
+                    retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.asImageBitmap()
+                } finally {
+                    runCatching { retriever.release() }
+                }
+            }.getOrNull()
+        }
+    }
+    if (thumb != null) {
+        Image(
+            bitmap = thumb!!,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = modifier,
+        )
+    } else {
+        Box(
+            modifier = modifier.background(Color(0xFF1F242D)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "▶",
+                style = MaterialTheme.typography.titleMedium,
+                color = Color.White.copy(alpha = 0.7f),
+            )
         }
     }
 }

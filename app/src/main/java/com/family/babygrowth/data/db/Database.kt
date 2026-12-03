@@ -96,6 +96,35 @@ val MIGRATION_5_6 = object : Migration(5, 6) {
     }
 }
 
+val MIGRATION_6_7 = object : Migration(6, 7) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("DROP INDEX IF EXISTS `index_diary_childId`")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_diary_childId_time_id` ON `diary` (`childId`, `time`, `id`)")
+        db.execSQL("DROP INDEX IF EXISTS `index_growth_childId`")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_growth_childId_day_id` ON `growth` (`childId`, `day`, `id`)")
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS `diary_video` (
+                `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                `childId` INTEGER NOT NULL,
+                `diarySyncId` TEXT NOT NULL,
+                `syncId` TEXT NOT NULL,
+                `videoPath` TEXT NOT NULL,
+                `posterPath` TEXT NOT NULL,
+                `durationMs` INTEGER NOT NULL,
+                `sizeBytes` INTEGER NOT NULL,
+                `sha256` TEXT NOT NULL,
+                `mimeType` TEXT NOT NULL,
+                `sort` INTEGER NOT NULL,
+                `updatedAt` INTEGER NOT NULL,
+                FOREIGN KEY(`childId`) REFERENCES `child`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+            )"""
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_diary_video_childId` ON `diary_video` (`childId`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_diary_video_diarySyncId_sort_id` ON `diary_video` (`diarySyncId`, `sort`, `id`)")
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_diary_video_syncId` ON `diary_video` (`syncId`)")
+    }
+}
+
 class BabyTypeConverters {
     @TypeConverter
     fun fromSolidDetails(value: SolidDetails?): String? = SolidFoodCodec.encodeToJson(value)
@@ -114,9 +143,9 @@ class BabyTypeConverters {
     entities = [
         Child::class, GrowthRecord::class, VaccinationRecord::class, ChildVaccineOption::class,
         DiaryEntry::class, CareLog::class, MedicalRecord::class, ToothRecord::class,
-        CheckupQuestionEntity::class, Photo::class, SyncTombstone::class,
+        CheckupQuestionEntity::class, DiaryVideo::class, Photo::class, SyncTombstone::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = true,
 )
 @TypeConverters(BabyTypeConverters::class)
@@ -127,7 +156,7 @@ abstract class AppDatabase : RoomDatabase() {
     fun allTableChanges(): Flow<Unit> = callbackFlow {
         val tables = arrayOf(
             "child", "growth", "vaccination", "vaccine_option",
-            "diary", "care_log", "medical", "tooth_record", "checkup_question", "photo", "sync_tombstone",
+            "diary", "care_log", "medical", "tooth_record", "checkup_question", "diary_video", "photo", "sync_tombstone",
         )
         val observer = object : InvalidationTracker.Observer(tables) {
             override fun onInvalidated(tables: Set<String>) {
@@ -164,6 +193,12 @@ interface BabyDao {
     // ---- 生长 ----
     @Query("SELECT * FROM growth WHERE childId = :childId ORDER BY day DESC, id DESC")
     fun growth(childId: Long): Flow<List<GrowthRecord>>
+
+    @Query("SELECT * FROM growth WHERE childId = :childId AND weightKg IS NOT NULL ORDER BY day DESC, id DESC LIMIT 1")
+    fun latestWeightOfChild(childId: Long): Flow<GrowthRecord?>
+
+    @Query("SELECT * FROM growth WHERE childId = :childId AND heightCm IS NOT NULL ORDER BY day DESC, id DESC LIMIT 1")
+    fun latestHeightOfChild(childId: Long): Flow<GrowthRecord?>
 
     @Query("SELECT * FROM growth WHERE id = :id")
     suspend fun growthById(id: Long): GrowthRecord?
@@ -214,6 +249,9 @@ interface BabyDao {
     // ---- 日记 ----
     @Query("SELECT * FROM diary WHERE childId = :childId ORDER BY time DESC, id DESC")
     fun diary(childId: Long): Flow<List<DiaryEntry>>
+
+    @Query("SELECT * FROM diary WHERE childId = :childId ORDER BY time DESC, id DESC LIMIT 1")
+    fun latestDiaryOfChild(childId: Long): Flow<DiaryEntry?>
 
     @Query("SELECT * FROM diary WHERE id = :id")
     suspend fun diaryById(id: Long): DiaryEntry?
@@ -362,8 +400,45 @@ interface BabyDao {
     @Query("SELECT * FROM photo WHERE ownerType = :type ORDER BY ownerId, sort, id")
     fun photosOfType(type: String): Flow<List<Photo>>
 
+    @Query("SELECT * FROM photo WHERE ownerType = 'DIARY' AND ownerId IN (SELECT id FROM diary WHERE childId = :childId) ORDER BY ownerId, sort, id")
+    fun photosOfChildDiaries(childId: Long): Flow<List<Photo>>
+
+    @Query("SELECT * FROM photo WHERE ownerType = 'MEDICAL' AND ownerId IN (SELECT id FROM medical WHERE childId = :childId) ORDER BY ownerId, sort, id")
+    fun photosOfChildMedical(childId: Long): Flow<List<Photo>>
+
+    @Query("SELECT * FROM photo WHERE ownerType = 'VACCINE' AND ownerId IN (SELECT id FROM vaccination WHERE childId = :childId) ORDER BY ownerId, sort, id")
+    fun photosOfChildVaccines(childId: Long): Flow<List<Photo>>
+
+    @Query("SELECT * FROM photo WHERE ownerType = :type AND ownerId = :ownerId ORDER BY sort, id")
+    fun photosOfOwnerFlow(type: String, ownerId: Long): Flow<List<Photo>>
+
     @Query("SELECT * FROM photo WHERE ownerType = :type AND ownerId = :ownerId ORDER BY sort, id")
     suspend fun photosOf(type: String, ownerId: Long): List<Photo>
+
+    // ---- 日记短视频 ----
+    @Query("SELECT * FROM diary_video WHERE childId = :childId ORDER BY sort ASC, id ASC")
+    fun diaryVideosOfChild(childId: Long): Flow<List<DiaryVideo>>
+
+    @Query("SELECT * FROM diary_video WHERE diarySyncId = :diarySyncId ORDER BY sort ASC, id ASC")
+    fun diaryVideosByDiarySyncIdFlow(diarySyncId: String): Flow<List<DiaryVideo>>
+
+    @Query("SELECT * FROM diary_video WHERE diarySyncId = :diarySyncId ORDER BY sort ASC, id ASC")
+    suspend fun diaryVideosByDiarySyncIdNow(diarySyncId: String): List<DiaryVideo>
+
+    @Query("SELECT * FROM diary_video WHERE syncId = :syncId LIMIT 1")
+    suspend fun diaryVideoBySyncId(syncId: String): DiaryVideo?
+
+    @Query("SELECT COUNT(*) FROM diary_video WHERE videoPath = :path OR posterPath = :path")
+    suspend fun videoReferenceCount(path: String): Int
+
+    @Upsert
+    suspend fun upsertDiaryVideo(v: DiaryVideo): Long
+
+    @Query("DELETE FROM diary_video WHERE syncId = :syncId")
+    suspend fun deleteDiaryVideoBySyncId(syncId: String)
+
+    @Query("DELETE FROM diary_video WHERE diarySyncId = :diarySyncId")
+    suspend fun deleteDiaryVideosByDiarySyncId(diarySyncId: String)
 
     @Query("SELECT COUNT(*) FROM photo WHERE path = :path")
     suspend fun photoReferenceCount(path: String): Int
@@ -429,6 +504,7 @@ interface BabyDao {
     @Query("SELECT * FROM medical") suspend fun allMedical(): List<MedicalRecord>
     @Query("SELECT * FROM tooth_record") suspend fun allTeeth(): List<ToothRecord>
     @Query("SELECT * FROM checkup_question ORDER BY createdAt ASC, id ASC") suspend fun allCheckupQuestions(): List<CheckupQuestionEntity>
+    @Query("SELECT * FROM diary_video ORDER BY sort ASC, id ASC") suspend fun allDiaryVideos(): List<DiaryVideo>
     @Query("SELECT * FROM photo") suspend fun allPhotos(): List<Photo>
 
     @Insert suspend fun insertChildren(l: List<Child>)
@@ -440,4 +516,5 @@ interface BabyDao {
     @Insert suspend fun insertMedical(l: List<MedicalRecord>)
     @Insert suspend fun insertTeeth(l: List<ToothRecord>)
     @Insert suspend fun insertCheckupQuestions(l: List<CheckupQuestionEntity>)
+    @Insert suspend fun insertDiaryVideos(l: List<DiaryVideo>)
 }

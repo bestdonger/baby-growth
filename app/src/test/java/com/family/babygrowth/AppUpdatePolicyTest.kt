@@ -49,7 +49,10 @@ class AppUpdatePolicyTest {
         val now = 1_000_000_000L
         assertTrue(AppUpdatePolicy.shouldAutoCheck(now, lastCheckMs = 0L))
         assertFalse(AppUpdatePolicy.shouldAutoCheck(now, lastCheckMs = now - 30 * 60_000L))
-        assertTrue(AppUpdatePolicy.shouldAutoCheck(now, lastCheckMs = now - 6 * 3600_000L))
+        assertFalse(AppUpdatePolicy.shouldAutoCheck(now, lastCheckMs = now - 6 * 3600_000L))
+        assertFalse(AppUpdatePolicy.shouldAutoCheck(now, lastCheckMs = now - 23 * 3600_000L))
+        assertTrue(AppUpdatePolicy.shouldAutoCheck(now, lastCheckMs = now - 24 * 3600_000L))
+        assertEquals(24L * 3600_000L, AppUpdatePolicy.DEFAULT_AUTO_CHECK_INTERVAL_MS)
 
         assertEquals(
             "https://cdn.example.com/baby-growth/releases/latest.json",
