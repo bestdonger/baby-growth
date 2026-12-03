@@ -1,0 +1,172 @@
+name: Build & Publish Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v4.3). Leave blank to derive v<appVersionName> from app/build.gradle.kts"
+        required: false
+        default: ""
+      release_notes:
+        description: "Optional release notes summary"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Verify, Sign & Publish APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          fi
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run full unit tests & Android Lint
+        run: ./gradlew testDebugUnitTest lintDebug --no-daemon
+
+      - name: Decode signing keystore into runner temp directory
+        id: keystore
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$SIGNING_KEYSTORE_BASE64" ]; then
+            echo "::error::Missing repository secret SIGNING_KEYSTORE_BASE64. Please configure signing secrets before releasing."
+            exit 1
+          fi
+          KEYSTORE_PATH="$RUNNER_TEMP/family-signing.keystore"
+          printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          echo "path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Build signed APK
+        env:
+          SIGNING_STORE_FILE: ${{ steps.keystore.outputs.path }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          SIGNING_EXPECTED_SHA256: ${{ secrets.SIGNING_EXPECTED_SHA256 }}
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Verify APK signature & prepare release artifacts
+        id: artifact
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EXPECTED_SHA256: ${{ secrets.SIGNING_EXPECTED_SHA256 }}
+        run: |
+          set -euo pipefail
+          VER_NAME=$(grep -E 'val appVersionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          VER_CODE=$(grep -E 'val appVersionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*=\s*([0-9]+).*/\1/')
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG_NAME="${INPUT_TAG:-v${VER_NAME}}"
+          fi
+
+          SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$SRC_APK" ]; then
+            echo "::error::Compiled APK not found at $SRC_APK"
+            exit 1
+          fi
+
+          OUT_DIR="$RUNNER_TEMP/release-artifacts"
+          mkdir -p "$OUT_DIR"
+          APK_NAME="baby-growth-v${VER_NAME}-c${VER_CODE}.apk"
+          OUT_APK="$OUT_DIR/$APK_NAME"
+          cp "$SRC_APK" "$OUT_APK"
+
+          # Verify APK signature with apksigner
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found in ANDROID_HOME/build-tools"
+            exit 1
+          fi
+          VERIFY_OUT=$("$APKSIGNER" verify --print-certs "$OUT_APK")
+          echo "$VERIFY_OUT"
+          SIGNER_SHA=$(echo "$VERIFY_OUT" | grep -i 'SHA-256 digest:' | head -n1 | awk '{print tolower($NF)}')
+          if [ -n "$EXPECTED_SHA256" ]; then
+            NORM_EXP=$(echo "$EXPECTED_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')
+            if [ "$SIGNER_SHA" != "$NORM_EXP" ]; then
+              echo "::error::APK signer SHA-256 mismatch! expected=$NORM_EXP actual=$SIGNER_SHA"
+              exit 1
+            fi
+          fi
+
+          APK_SHA256=$(sha256sum "$OUT_APK" | awk '{print $1}')
+          (cd "$OUT_DIR" && sha256sum "$APK_NAME" > "${APK_NAME}.sha256")
+          APK_SIZE_MB=$(awk "BEGIN {printf \"%.2f\", $(stat -c%s "$OUT_APK") / 1048576}")
+
+          echo "version_name=$VER_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VER_CODE" >> "$GITHUB_OUTPUT"
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
+          echo "sha_path=${OUT_APK}.sha256" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
+          echo "apk_size_mb=$APK_SIZE_MB" >> "$GITHUB_OUTPUT"
+          echo "signer_sha256=$SIGNER_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.artifact.outputs.tag_name }}
+          name: "宝宝成长记 v${{ steps.artifact.outputs.version_name }} (code ${{ steps.artifact.outputs.version_code }})"
+          generate_release_notes: true
+          body: |
+            ${{ inputs.release_notes }}
+
+            ### 安装包校验信息
+            - **文件名**：`${{ steps.artifact.outputs.apk_name }}`
+            - **体积**：`${{ steps.artifact.outputs.apk_size_mb }} MB`
+            - **APK SHA-256**：`${{ steps.artifact.outputs.apk_sha256 }}`
+            - **签名证书 SHA-256**：`${{ steps.artifact.outputs.signer_sha256 }}`
+
+            > 同签名证书可直接覆盖安装，本地数据与照片无损保留。
+          files: |
+            ${{ steps.artifact.outputs.apk_path }}
+            ${{ steps.artifact.outputs.sha_path }}
+
+      - name: Optional sync release to private Qiniu Kodo (for in-app OTA)
+        if: ${{ secrets.QINIU_BUCKET != '' && secrets.QINIU_AK != '' && secrets.QINIU_SK != '' }}
+        env:
+          SIGNING_STORE_FILE: ${{ steps.keystore.outputs.path }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          SIGNING_EXPECTED_SHA256: ${{ secrets.SIGNING_EXPECTED_SHA256 }}
+          QINIU_REGION: ${{ secrets.QINIU_REGION }}
+          QINIU_BUCKET: ${{ secrets.QINIU_BUCKET }}
+          QINIU_PREFIX: ${{ secrets.QINIU_PREFIX }}
+          QINIU_AK: ${{ secrets.QINIU_AK }}
+          QINIU_SK: ${{ secrets.QINIU_SK }}
+          QINIU_RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: ./gradlew publishDebugApkToQiniu --no-daemon
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/family-signing.keystore"
