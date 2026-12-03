@@ -8,6 +8,7 @@ import com.family.babygrowth.data.backup.BackupPayload
 import com.family.babygrowth.data.db.CareLog
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.db.DiaryEntry
+import com.family.babygrowth.data.db.MedicalRecord
 import com.family.babygrowth.data.db.Photo
 import com.family.babygrowth.data.db.SyncTombstone
 import com.family.babygrowth.data.sync.FamilySyncMerger
@@ -255,5 +256,64 @@ class FamilySyncMergerTest {
             assertEquals(SolidReaction.RASH, res.solidDetails?.reaction)
             assertEquals(300L, res.solidDetails?.revisedAt)
         }
+    }
+
+    @Test
+    fun mergeCheckupQuestions_handlesConcurrentAddToggleAndTerminalDeleteAndGrowthLink() {
+        val baby = Child(id = 1, name = "团团", gender = "F", birthDay = 20400, syncId = "c1", updatedAt = 100L)
+        val local = emptyPayload(
+            children = listOf(baby),
+        ).copy(
+            medical = listOf(
+                MedicalRecord(
+                    id = 1, childId = 1, day = 20500, kind = MedicalRecord.CHECKUP, title = "6月儿保",
+                    syncId = "m1", updatedAt = 300L, linkedGrowthSyncId = "g-link-1",
+                ),
+            ),
+            checkupQuestions = listOf(
+                com.family.babygrowth.data.db.CheckupQuestionEntity(
+                    id = 1, childId = 1, syncId = "q1", text = "要补钙吗", checked = false, createdAt = 100L, updatedAt = 100L,
+                ),
+                com.family.babygrowth.data.db.CheckupQuestionEntity(
+                    id = 2, childId = 1, syncId = "q2", text = "夜醒频繁", checked = false, createdAt = 200L, updatedAt = 200L,
+                ),
+            ),
+            hasCheckupQuestionsSection = true,
+        )
+        val remote = emptyPayload(
+            children = listOf(baby),
+            tombstones = listOf(SyncTombstone(SyncTombstone.CHECKUP_QUESTION, "q2", 250L)),
+        ).copy(
+            checkupQuestions = listOf(
+                com.family.babygrowth.data.db.CheckupQuestionEntity(
+                    id = 10, childId = 1, syncId = "q1", text = "要补钙吗", checked = true, createdAt = 150L, updatedAt = 300L,
+                ),
+                com.family.babygrowth.data.db.CheckupQuestionEntity(
+                    id = 11, childId = 1, syncId = "q3", text = "辅食什么时候加肉", checked = false, createdAt = 220L, updatedAt = 220L,
+                ),
+            ),
+            hasCheckupQuestionsSection = true,
+        )
+
+        val res = FamilySyncMerger.merge(local, remote, nowMillis = 500L)
+        val mergedQs = res.merged.checkupQuestions
+        assertEquals(listOf("q1", "q3"), mergedQs.map { it.syncId })
+        val q1 = mergedQs.first { it.syncId == "q1" }
+        assertEquals(true, q1.checked)
+        assertEquals(100L, q1.createdAt) // 保留较早 createdAt，排序稳定
+        assertEquals("g-link-1", res.merged.medical.single().linkedGrowthSyncId)
+
+        // 混版云同步：若旧版 v4.8 修改了同一条儿保（updatedAt 更高）且不含 linkedGrowthSyncId (null)，不得覆盖已知关联
+        val remoteOlderClientEdit = remote.copy(
+            medical = listOf(
+                MedicalRecord(
+                    id = 9, childId = 1, day = 20500, kind = MedicalRecord.CHECKUP, title = "6月儿保（旧端补充备注）",
+                    syncId = "m1", updatedAt = 450L, linkedGrowthSyncId = null,
+                ),
+            ),
+        )
+        val mixedRes = FamilySyncMerger.merge(local, remoteOlderClientEdit, nowMillis = 500L)
+        assertEquals("6月儿保（旧端补充备注）", mixedRes.merged.medical.single().title)
+        assertEquals("g-link-1", mixedRes.merged.medical.single().linkedGrowthSyncId)
     }
 }

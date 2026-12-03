@@ -104,10 +104,10 @@ fun StatusBadge(
 fun BabyAvatar(
     child: Child,
     photoStore: PhotoStore?,
+    modifier: Modifier = Modifier,
     sizeDp: Int = 56,
     showCameraBadge: Boolean = false,
     onClick: (() -> Unit)? = null,
-    modifier: Modifier = Modifier,
 ) {
     val avatarFile = remember(child.avatarPath) {
         child.avatarPath?.let { photoStore?.fileOfOrNull(it) }?.takeIf { it.exists() }
@@ -317,8 +317,8 @@ fun DateTimePickerField(
     minute: Int,
     onDateChange: (LocalDate) -> Unit,
     onTimeChange: (hour: Int, minute: Int) -> Unit,
-    errorText: String? = null,
     modifier: Modifier = Modifier,
+    errorText: String? = null,
 ) {
     var showDatePicker by remember { mutableStateOf(false) }
     var showTimePicker by remember { mutableStateOf(false) }

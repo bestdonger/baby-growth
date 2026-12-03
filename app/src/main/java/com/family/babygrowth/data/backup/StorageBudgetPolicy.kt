@@ -45,6 +45,11 @@ object StorageBudgetPolicy {
         while (cur != null && !cur.exists()) {
             cur = cur.parentFile
         }
-        return (cur ?: path).usableSpace.coerceAtLeast(0L)
+        val target = cur ?: path
+        return runCatching {
+            java.nio.file.Files.getFileStore(target.toPath()).usableSpace
+        }.getOrElse {
+            runCatching { android.os.StatFs(target.path).availableBytes }.getOrDefault(0L)
+        }.coerceAtLeast(0L)
     }
 }

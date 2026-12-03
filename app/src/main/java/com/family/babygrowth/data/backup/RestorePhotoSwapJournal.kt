@@ -14,6 +14,7 @@ data class PendingRestoreMarker(
     val oldDirName: String,
     val expectedSignature: String,
     val markerVersion: Int = 2,
+    val dbCommitted: Boolean = false,
 )
 
 /**
@@ -33,7 +34,9 @@ data class PendingRestoreMarker(
 object RestorePhotoSwapJournal {
     const val MARKER_FILE_NAME = "restore_commit_pending.marker"
     const val MARKER_V2_HEADER = "MARKER_V2"
+    const val MARKER_V3_COMMITTED_HEADER = "MARKER_V3_COMMITTED"
     const val STAGED_PREFIX = "restore_staging_"
+    const val PREVIEW_PREFIX = "restore_preview_"
     const val OLD_PHOTOS_PREFIX = "photos_old_"
 
     fun markerFile(rootDir: File): File = File(rootDir, MARKER_FILE_NAME)
@@ -86,16 +89,16 @@ object RestorePhotoSwapJournal {
         val tmp = File(rootDir, "$MARKER_FILE_NAME.tmp")
         val target = markerFile(rootDir)
         val normalizedSig = normalizeSignature(marker.expectedSignature)
-        val content = if (marker.markerVersion >= 2) {
-            "$MARKER_V2_HEADER\n${marker.stagedDirName}\n${marker.oldDirName}\n$normalizedSig\n"
-        } else {
-            "${marker.stagedDirName}\n${marker.oldDirName}\n$normalizedSig\n"
+        val content = when {
+            marker.dbCommitted -> "$MARKER_V3_COMMITTED_HEADER\n${marker.stagedDirName}\n${marker.oldDirName}\n$normalizedSig\n"
+            marker.markerVersion >= 2 -> "$MARKER_V2_HEADER\n${marker.stagedDirName}\n${marker.oldDirName}\n$normalizedSig\n"
+            else -> "${marker.stagedDirName}\n${marker.oldDirName}\n$normalizedSig\n"
         }
         FileOutputStream(tmp).use { fos ->
             fos.write(content.toByteArray(Charsets.UTF_8))
             fos.fd.sync()
         }
-        if (target.exists()) target.delete()
+        // POSIX/Android 上 renameTo 可原子覆盖已有 target，禁止先 delete(target) 造成崩溃窗口丢失标记
         if (!tmp.renameTo(target)) {
             tmp.copyTo(target, overwrite = true)
             tmp.delete()
@@ -107,17 +110,25 @@ object RestorePhotoSwapJournal {
         if (!file.exists() || !file.isFile) return null
         val lines = runCatching { file.readLines(Charsets.UTF_8) }.getOrNull() ?: return null
         if (lines.size < 3) return null
-        val isV2 = lines[0].trim() == MARKER_V2_HEADER
-        if (isV2 && lines.size < 4) return null
-        val stagedName = (if (isV2) lines[1] else lines[0]).trim()
-        val oldName = (if (isV2) lines[2] else lines[1]).trim()
-        val sig = normalizeSignature(lines.drop(if (isV2) 3 else 2).joinToString("\n"))
+        val header = lines[0].trim()
+        val isV3Committed = header == MARKER_V3_COMMITTED_HEADER
+        val isV2 = header == MARKER_V2_HEADER
+        val hasHeader = isV3Committed || isV2
+        if (hasHeader && lines.size < 4) return null
+        val stagedName = (if (hasHeader) lines[1] else lines[0]).trim()
+        val oldName = (if (hasHeader) lines[2] else lines[1]).trim()
+        val sig = normalizeSignature(lines.drop(if (hasHeader) 3 else 2).joinToString("\n"))
         if (stagedName.isBlank() || oldName.isBlank() || sig.isBlank()) return null
         return PendingRestoreMarker(
             stagedDirName = stagedName,
             oldDirName = oldName,
             expectedSignature = sig,
-            markerVersion = if (isV2) 2 else 1,
+            markerVersion = when {
+                isV3Committed -> 3
+                isV2 -> 2
+                else -> 1
+            },
+            dbCommitted = isV3Committed,
         )
     }
 
@@ -166,6 +177,7 @@ object RestorePhotoSwapJournal {
         rootDir: File,
         legacyDbSignatureProvider: (() -> String?)?,
         currentDbSignatureProvider: () -> String,
+        onRolledForward: (() -> Unit)? = null,
     ): Boolean {
         val marker = readMarker(rootDir)
         if (marker != null) {
@@ -173,12 +185,13 @@ object RestorePhotoSwapJournal {
             val oldBackup = File(rootDir, marker.oldDirName)
             val currentSig = normalizeSignature(currentDbSignatureProvider())
             val expectedSig = normalizeSignature(marker.expectedSignature)
-            val matches = currentSig == expectedSig || (
+            val matches = marker.dbCommitted || currentSig == expectedSig || (
                 marker.markerVersion == 1 &&
                     legacyDbSignatureProvider?.invoke()?.let(::normalizeSignature) == expectedSig
             )
             if (matches) {
                 commitPhotoDirectorySwap(rootDir, stagedRoot, oldBackup)
+                onRolledForward?.invoke()
             } else {
                 // DB 事务未提交（已回滚）：若 live 目录被挪走（极端防御），先还原；否则仅清理 staging 与 marker
                 val livePhotosDir = File(rootDir, "photos")
@@ -201,6 +214,18 @@ object RestorePhotoSwapJournal {
             val name = f.name
             if (f.isDirectory && (name.startsWith(STAGED_PREFIX) || name.startsWith(OLD_PHOTOS_PREFIX))) {
                 runCatching { f.deleteRecursively() }
+            }
+        }
+    }
+
+    /** 仅在应用冷启动（尚无预览弹窗）或预览超期时清理残留预览目录，避免等待确认期间被同步误删 */
+    fun cleanupStalePreviewDirs(rootDir: File, maxAgeMillis: Long = 0L, nowMillis: Long = System.currentTimeMillis()) {
+        val children = rootDir.listFiles() ?: return
+        for (f in children) {
+            if (f.isDirectory && f.name.startsWith(PREVIEW_PREFIX)) {
+                if (maxAgeMillis <= 0L || (nowMillis - f.lastModified()) >= maxAgeMillis) {
+                    runCatching { f.deleteRecursively() }
+                }
             }
         }
     }

@@ -1,5 +1,7 @@
 package com.family.babygrowth.data.sync
 
+import androidx.core.content.edit
+
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -318,7 +320,7 @@ class WebDavConfigStore(context: Context) {
 
     val deviceId: String
         get() = sp.getString(KEY_DEVICE_ID, null) ?: UUID.randomUUID().toString().also {
-            sp.edit().putString(KEY_DEVICE_ID, it).apply()
+            sp.edit { putString(KEY_DEVICE_ID, it) }
         }
 
     fun load(): WebDavConfig = _configFlow.value
@@ -341,10 +343,10 @@ class WebDavConfigStore(context: Context) {
         verifiedFingerprint: String,
     ): Boolean = synchronized(cacheLock) {
         if (!isCurrentToken(expectedToken)) return false
-        sp.edit()
-            .putLong(KEY_VERIFIED_SYNC_AT, verifiedAt)
-            .putString(KEY_VERIFIED_FINGERPRINT, verifiedFingerprint)
-            .apply()
+        sp.edit {
+            putLong(KEY_VERIFIED_SYNC_AT, verifiedAt)
+            putString(KEY_VERIFIED_FINGERPRINT, verifiedFingerprint)
+        }
         true
     }
 
@@ -368,7 +370,7 @@ class WebDavConfigStore(context: Context) {
             val merged = (sp.getStringSet(KEY_UPLOADED_PHOTOS, emptySet()) ?: emptySet())
                 .toMutableSet()
                 .apply { addAll(paths.filter { it.isNotBlank() }) }
-            sp.edit().putStringSet(KEY_UPLOADED_PHOTOS, merged).apply()
+            sp.edit { putStringSet(KEY_UPLOADED_PHOTOS, merged) }
         }
     }
 
@@ -379,7 +381,7 @@ class WebDavConfigStore(context: Context) {
             val remaining = (sp.getStringSet(KEY_UPLOADED_PHOTOS, emptySet()) ?: emptySet())
                 .toMutableSet()
                 .apply { removeAll(paths.toSet()) }
-            sp.edit().putStringSet(KEY_UPLOADED_PHOTOS, remaining).apply()
+            sp.edit { putStringSet(KEY_UPLOADED_PHOTOS, remaining) }
         }
     }
 
@@ -388,7 +390,7 @@ class WebDavConfigStore(context: Context) {
     fun setPhotosSeededFromRemote(expectedToken: SyncTargetToken, seeded: Boolean) {
         synchronized(cacheLock) {
             if (!isCurrentToken(expectedToken)) return
-            sp.edit().putBoolean(KEY_PHOTOS_SEEDED, seeded).apply()
+            sp.edit { putBoolean(KEY_PHOTOS_SEEDED, seeded) }
         }
     }
 
@@ -400,7 +402,7 @@ class WebDavConfigStore(context: Context) {
     fun clearForceReuploadPhotos(expectedToken: SyncTargetToken) {
         synchronized(cacheLock) {
             if (!isCurrentToken(expectedToken)) return
-            sp.edit().putBoolean(KEY_FORCE_REUPLOAD_PHOTOS, false).apply()
+            sp.edit { putBoolean(KEY_FORCE_REUPLOAD_PHOTOS, false) }
         }
     }
 
@@ -413,7 +415,7 @@ class WebDavConfigStore(context: Context) {
     fun saveKnownHeadEtags(expectedToken: SyncTargetToken, etags: Map<String, String>) {
         synchronized(cacheLock) {
             if (!isCurrentToken(expectedToken)) return
-            sp.edit().putString(KEY_KNOWN_HEAD_ETAGS, json.encodeToString(etags)).apply()
+            sp.edit { putString(KEY_KNOWN_HEAD_ETAGS, json.encodeToString(etags)) }
         }
     }
 
@@ -424,10 +426,10 @@ class WebDavConfigStore(context: Context) {
     fun saveOwnStateChain(expectedToken: SyncTargetToken, currentStateFile: String, previousStateFile: String?) {
         synchronized(cacheLock) {
             if (!isCurrentToken(expectedToken)) return
-            sp.edit()
-                .putString(KEY_LAST_OWN_STATE, currentStateFile)
-                .putString(KEY_LAST_OWN_PREV_STATE, previousStateFile.orEmpty())
-                .apply()
+            sp.edit {
+                putString(KEY_LAST_OWN_STATE, currentStateFile)
+                putString(KEY_LAST_OWN_PREV_STATE, previousStateFile.orEmpty())
+            }
         }
     }
 
@@ -436,7 +438,7 @@ class WebDavConfigStore(context: Context) {
     fun setLastLegacyCheckDay(expectedToken: SyncTargetToken, epochDay: Long) {
         synchronized(cacheLock) {
             if (!isCurrentToken(expectedToken)) return
-            sp.edit().putLong(KEY_LAST_LEGACY_CHECK_DAY, epochDay).apply()
+            sp.edit { putLong(KEY_LAST_LEGACY_CHECK_DAY, epochDay) }
         }
     }
 
@@ -445,7 +447,7 @@ class WebDavConfigStore(context: Context) {
     fun setLastPhotoGcDay(expectedToken: SyncTargetToken, epochDay: Long) {
         synchronized(cacheLock) {
             if (!isCurrentToken(expectedToken)) return
-            sp.edit().putLong(KEY_LAST_PHOTO_GC_DAY, epochDay).apply()
+            sp.edit { putLong(KEY_LAST_PHOTO_GC_DAY, epochDay) }
         }
     }
 
@@ -492,24 +494,24 @@ class WebDavConfigStore(context: Context) {
             if (targetChanged) {
                 targetGeneration++
             }
-            val editor = sp.edit()
-                .putString(KEY_PROVIDER, finalConfig.provider.name)
-                .putString(KEY_URL, finalConfig.serverUrl)
-                .putString(KEY_USER, finalConfig.username)
-                .putString(KEY_PASS, encryptedPass)
-                .putString(KEY_S3_REGION, finalConfig.s3Region)
-                .putString(KEY_S3_BUCKET, finalConfig.s3Bucket)
-                .putString(KEY_S3_PREFIX, finalConfig.s3Prefix)
-                .putBoolean(KEY_ALLOW_HTTP, finalConfig.allowLanHttp)
-                .putBoolean(KEY_AUTO_SYNC, finalConfig.autoSyncEnabled)
-                .putInt(KEY_SYNC_INTERVAL, finalConfig.syncIntervalMinutes)
-                .putBoolean(KEY_ONLY_WIFI, finalConfig.syncOnlyWifi)
-                .putLong(KEY_LAST_SYNC, finalConfig.lastSyncAt)
-                .putLong(KEY_TARGET_GENERATION, targetGeneration)
-            if (targetChanged) {
-                clearSyncCacheEntries(editor)
+            sp.edit {
+                putString(KEY_PROVIDER, finalConfig.provider.name)
+                putString(KEY_URL, finalConfig.serverUrl)
+                putString(KEY_USER, finalConfig.username)
+                putString(KEY_PASS, encryptedPass)
+                putString(KEY_S3_REGION, finalConfig.s3Region)
+                putString(KEY_S3_BUCKET, finalConfig.s3Bucket)
+                putString(KEY_S3_PREFIX, finalConfig.s3Prefix)
+                putBoolean(KEY_ALLOW_HTTP, finalConfig.allowLanHttp)
+                putBoolean(KEY_AUTO_SYNC, finalConfig.autoSyncEnabled)
+                putInt(KEY_SYNC_INTERVAL, finalConfig.syncIntervalMinutes)
+                putBoolean(KEY_ONLY_WIFI, finalConfig.syncOnlyWifi)
+                putLong(KEY_LAST_SYNC, finalConfig.lastSyncAt)
+                putLong(KEY_TARGET_GENERATION, targetGeneration)
+                if (targetChanged) {
+                    clearSyncCacheEntries(this)
+                }
             }
-            editor.apply()
             _configFlow.value = finalConfig
             finalConfig to SyncTargetToken(finalConfig.targetIdentity(), targetGeneration)
         }
@@ -530,12 +532,12 @@ class WebDavConfigStore(context: Context) {
                 .toList()
                 .takeLast(80)
                 .toSet()
-            sp.edit()
-                .putString(KEY_LAST_SYNCED_ZIP, remoteZipFile)
-                .putString(KEY_LAST_SYNCED_SIG, localFingerprint)
-                .putStringSet(KEY_PROCESSED_ZIPS, mergedZips)
-                .putLong(KEY_LAST_SYNC, ts)
-                .apply()
+            sp.edit {
+                putString(KEY_LAST_SYNCED_ZIP, remoteZipFile)
+                putString(KEY_LAST_SYNCED_SIG, localFingerprint)
+                putStringSet(KEY_PROCESSED_ZIPS, mergedZips)
+                putLong(KEY_LAST_SYNC, ts)
+            }
             _configFlow.value = _configFlow.value.copy(lastSyncAt = ts)
         }
     }
@@ -543,12 +545,13 @@ class WebDavConfigStore(context: Context) {
     fun clearProcessedCache(forceReuploadPhotos: Boolean = false) {
         val (cfg, token) = synchronized(cacheLock) {
             targetGeneration++
-            val editor = sp.edit().putLong(KEY_TARGET_GENERATION, targetGeneration)
-            clearSyncCacheEntries(editor)
-            if (forceReuploadPhotos) {
-                editor.putBoolean(KEY_FORCE_REUPLOAD_PHOTOS, true)
+            sp.edit(commit = true) {
+                putLong(KEY_TARGET_GENERATION, targetGeneration)
+                clearSyncCacheEntries(this)
+                if (forceReuploadPhotos) {
+                    putBoolean(KEY_FORCE_REUPLOAD_PHOTOS, true)
+                }
             }
-            editor.apply()
             _configFlow.value to SyncTargetToken(_configFlow.value.targetIdentity(), targetGeneration)
         }
         onConfigUpdated?.invoke(cfg, token)
@@ -558,19 +561,19 @@ class WebDavConfigStore(context: Context) {
     fun invalidateCursorsAfterTextOnlyRestore() {
         val (cfg, token) = synchronized(cacheLock) {
             targetGeneration++
-            sp.edit()
-                .putLong(KEY_TARGET_GENERATION, targetGeneration)
-                .remove(KEY_LAST_SYNCED_ZIP)
-                .remove(KEY_LAST_SYNCED_SIG)
-                .remove(KEY_PROCESSED_ZIPS)
-                .remove(KEY_KNOWN_HEAD_ETAGS)
-                .remove(KEY_LAST_OWN_STATE)
-                .remove(KEY_LAST_OWN_PREV_STATE)
-                .remove(KEY_LAST_LEGACY_CHECK_DAY)
-                .remove(KEY_VERIFIED_SYNC_AT)
-                .remove(KEY_VERIFIED_FINGERPRINT)
-                .remove(KEY_FORCE_REUPLOAD_PHOTOS)
-                .apply()
+            sp.edit(commit = true) {
+                putLong(KEY_TARGET_GENERATION, targetGeneration)
+                remove(KEY_LAST_SYNCED_ZIP)
+                remove(KEY_LAST_SYNCED_SIG)
+                remove(KEY_PROCESSED_ZIPS)
+                remove(KEY_KNOWN_HEAD_ETAGS)
+                remove(KEY_LAST_OWN_STATE)
+                remove(KEY_LAST_OWN_PREV_STATE)
+                remove(KEY_LAST_LEGACY_CHECK_DAY)
+                remove(KEY_VERIFIED_SYNC_AT)
+                remove(KEY_VERIFIED_FINGERPRINT)
+                remove(KEY_FORCE_REUPLOAD_PHOTOS)
+            }
             _configFlow.value to SyncTargetToken(_configFlow.value.targetIdentity(), targetGeneration)
         }
         onConfigUpdated?.invoke(cfg, token)
@@ -596,7 +599,7 @@ class WebDavConfigStore(context: Context) {
     fun updateLastSyncAt(expectedToken: SyncTargetToken, ts: Long) {
         synchronized(cacheLock) {
             if (!isCurrentToken(expectedToken)) return
-            sp.edit().putLong(KEY_LAST_SYNC, ts).apply()
+            sp.edit { putLong(KEY_LAST_SYNC, ts) }
             _configFlow.value = _configFlow.value.copy(lastSyncAt = ts)
         }
     }
@@ -757,19 +760,32 @@ class WebDavSyncManager(
         }
     }
 
+    fun invalidateCursorsAfterCrashRecovery() {
+        invalidateCursorsForRestore(BackupPayload.MEDIA_MODE_FULL)
+    }
+
     /**
      * 应用级本地恢复入口：全程持有 syncMutex 并在 NonCancellable 中完成按模式游标失效，
      * 避免恢复提交后与排队中的自动同步竞态或因界面退出遗漏游标重置。
      */
+    suspend fun confirmPreparedLocalRestore(previewToken: String): Result<com.family.babygrowth.data.backup.RestoreReport> =
+        runSerializedWithSync {
+            withContext(kotlinx.coroutines.NonCancellable) {
+                backupManager.commitPreparedRestore(
+                    previewToken = previewToken,
+                    onDbCommitted = { mediaMode -> invalidateCursorsForRestore(mediaMode) },
+                )
+            }
+        }
+
     suspend fun restoreLocalBackupFromUri(uri: android.net.Uri): Result<com.family.babygrowth.data.backup.RestoreReport> =
         runSerializedWithSync {
-            val res = backupManager.importFromUri(uri)
             withContext(kotlinx.coroutines.NonCancellable) {
-                res.onSuccess { report ->
-                    invalidateCursorsForRestore(report.mediaMode)
-                }
+                backupManager.importFromUri(
+                    uri = uri,
+                    onDbCommitted = { mediaMode -> invalidateCursorsForRestore(mediaMode) },
+                )
             }
-            res
         }
 
     suspend fun restoreLocalBackupFromStream(input: java.io.InputStream): Result<com.family.babygrowth.data.backup.RestoreReport> =
@@ -1597,7 +1613,9 @@ class WebDavSyncManager(
                 if (isBackgroundAuto && !activeCfg.autoSyncEnabled) {
                     return@withLock SyncResult.Skipped("自动同步已关闭")
                 }
-                backupManager.recoverPendingRestoreIfNeeded()
+                backupManager.recoverPendingRestoreIfNeeded(
+                    onRolledForward = { invalidateCursorsAfterCrashRecovery() },
+                )
                 if (isBackgroundAuto && activeCfg.syncOnlyWifi && !isWifiConnected()) {
                     return@withLock SyncResult.Skipped("仅在 Wi-Fi 下自动同步")
                 }

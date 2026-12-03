@@ -41,6 +41,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -78,6 +80,7 @@ data class DailyTrend(
     val milkMl: Int,
     val milkCount: Int,
     val sleepMinutes: Long,
+    val breastCount: Int = 0,
 )
 
 data class DaySleepPatternRow(
@@ -210,7 +213,63 @@ object CareAnalytics {
     ): List<DailyTrend> = (6 downTo 0).map { offset ->
         val d = endDate.minusDays(offset.toLong())
         val r = buildDayRhythm(logs, d, nowMillis, zone)
-        DailyTrend(date = d, milkMl = r.milkMl, milkCount = r.milkCount, sleepMinutes = r.sleepMinutes)
+        DailyTrend(
+            date = d,
+            milkMl = r.milkMl,
+            milkCount = r.milkCount,
+            sleepMinutes = r.sleepMinutes,
+            breastCount = r.breastCount,
+        )
+    }
+
+    /**
+     * 校准近 7 天日均文案：
+     * - 仅统计「已结束且有有效记录」的自然日，排除空白日与尚未结束的今日，避免日均被拉低；
+     * - 纯母乳亲喂（无瓶喂 ml 但有亲喂次数）自动切换为「日均亲喂 X 次」，避免显示尴尬的 0 ml。
+     */
+    fun summarizeSevenDayAverage(
+        trend: List<DailyTrend>,
+        today: LocalDate,
+        isMilk: Boolean,
+    ): String {
+        val pastDays = trend.filter { it.date.isBefore(today) }
+        return if (isMilk) {
+            val bottleDays = pastDays.filter { it.milkMl > 0 }
+            val breastOnlyDays = pastDays.filter { it.milkMl == 0 && it.breastCount > 0 }
+            when {
+                bottleDays.isNotEmpty() -> {
+                    val avgMl = kotlin.math.round(bottleDays.map { it.milkMl }.average()).toInt()
+                    if (breastOnlyDays.isNotEmpty()) {
+                        "过去 ${bottleDays.size} 个计 ml 日日均 ${avgMl} ml（另有 ${breastOnlyDays.size} 天纯亲喂，不含今日）"
+                    } else {
+                        "过去 ${bottleDays.size} 个记录日日均 ${avgMl} ml（不含今日）"
+                    }
+                }
+                breastOnlyDays.isNotEmpty() -> {
+                    val avgBreast = breastOnlyDays.map { it.breastCount }.average()
+                    val fmt = if (avgBreast % 1.0 == 0.0) {
+                        "${avgBreast.toInt()}"
+                    } else {
+                        String.format(java.util.Locale.US, "%.1f", avgBreast)
+                    }
+                    "过去 ${breastOnlyDays.size} 个记录日日均亲喂 $fmt 次（纯亲喂未计 ml）"
+                }
+                trend.any { it.date == today && (it.milkMl > 0 || it.breastCount > 0) } ->
+                    "仅今日有记录（满 1 个完整自然日后计算日均）"
+                else -> "近 7 天暂无喂奶记录"
+            }
+        } else {
+            val sleepDays = pastDays.filter { it.sleepMinutes > 0L }
+            when {
+                sleepDays.isNotEmpty() -> {
+                    val avgMins = kotlin.math.round(sleepDays.map { it.sleepMinutes }.average()).toLong()
+                    "过去 ${sleepDays.size} 个记录日日均睡眠 ${Formatters.durationMinutes(avgMins)}（不含今日）"
+                }
+                trend.any { it.date == today && it.sleepMinutes > 0L } ->
+                    "仅今日有睡眠记录（满 1 个完整自然日后计算日均）"
+                else -> "近 7 天暂无睡眠记录"
+            }
+        }
     }
 
     /** 构造显式时区下的本地时钟时刻；DST 跳空时推进至首个有效时刻，回拨重叠时取较早 offset */
@@ -507,18 +566,32 @@ fun CareRhythmAndTrendCard(
                         CareAnalytics.buildSevenDayTrend(weekLogs, today, effectiveNowMillis, zone)
                     }
                     val isMilk = trendMetric == 0
-                    val avgLabel = if (isMilk) {
-                        val avg = trend.map { it.milkMl }.average().toInt()
-                        "日均奶量 ${avg} ml"
-                    } else {
-                        val avgMins = trend.map { it.sleepMinutes }.average().toLong()
-                        "日均睡眠 ${Formatters.durationMinutes(avgMins)}"
+                    val avgLabel = remember(trend, today, isMilk) {
+                        CareAnalytics.summarizeSevenDayAverage(trend, today, isMilk)
+                    }
+                    val chartA11y = remember(trend, isMilk) {
+                        trend.joinToString("；") { day ->
+                            val dLabel = "${day.date.monthValue}月${day.date.dayOfMonth}日"
+                            if (isMilk) {
+                                when {
+                                    day.milkMl > 0 -> "$dLabel 奶量 ${day.milkMl} 毫升"
+                                    day.breastCount > 0 -> "$dLabel 亲喂 ${day.breastCount} 次"
+                                    else -> "$dLabel 无记录"
+                                }
+                            } else {
+                                if (day.sleepMinutes > 0L) "$dLabel 睡眠 ${Formatters.durationMinutes(day.sleepMinutes)}"
+                                else "$dLabel 无记录"
+                            }
+                        }
                     }
                     Text(avgLabel, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                     SevenDayBarChart(
                         trend = trend,
                         isMilk = isMilk,
-                        modifier = Modifier.fillMaxWidth().height(148.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(148.dp)
+                            .semantics { contentDescription = chartA11y },
                     )
                 }
             }
@@ -648,12 +721,21 @@ private fun SevenDayBarChart(
 
         trend.forEachIndexed { idx, item ->
             val v = values[idx]
+            val isBreastOnlyDay = isMilk && v <= 0f && item.breastCount > 0
             val cx = slotW * idx + slotW / 2f
-            val h = if (v <= 0f) 3.dp.toPx() else (v / maxV * chartH).coerceAtLeast(6.dp.toPx())
+            val h = when {
+                v > 0f -> (v / maxV * chartH).coerceAtLeast(6.dp.toPx())
+                isBreastOnlyDay -> 8.dp.toPx()
+                else -> 3.dp.toPx()
+            }
             val top = padTop + chartH - h
 
             drawRoundRect(
-                color = if (v > 0f) barColor else barColor.copy(alpha = 0.2f),
+                color = when {
+                    v > 0f -> barColor
+                    isBreastOnlyDay -> barColor.copy(alpha = 0.5f)
+                    else -> barColor.copy(alpha = 0.2f)
+                },
                 topLeft = Offset(cx - barW / 2f, top),
                 size = Size(barW, h),
                 cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
@@ -661,6 +743,8 @@ private fun SevenDayBarChart(
             if (v > 0f) {
                 val topLabel = if (isMilk) "${item.milkMl}" else "${"%.1f".format(v)}h"
                 drawContext.canvas.nativeCanvas.drawText(topLabel, cx, top - 5.dp.toPx(), paint)
+            } else if (isBreastOnlyDay) {
+                drawContext.canvas.nativeCanvas.drawText("亲${item.breastCount}次", cx, top - 5.dp.toPx(), paint)
             }
             val dateLabel = "${item.date.monthValue}/${item.date.dayOfMonth}"
             drawContext.canvas.nativeCanvas.drawText(dateLabel, cx, padTop + chartH + 15.dp.toPx(), paint)

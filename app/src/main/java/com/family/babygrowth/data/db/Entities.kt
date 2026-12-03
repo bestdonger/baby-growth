@@ -138,6 +138,7 @@ data class MedicalRecord(
     val syncId: String = "",
     val updatedAt: Long = 0L,
     val illnessDetails: IllnessDetails? = null,
+    val linkedGrowthSyncId: String? = null,
 ) {
     companion object {
         const val CHECKUP = "CHECKUP"
@@ -179,6 +180,26 @@ data class Photo(
     }
 }
 
+/** 儿保待问医生问题（跨手机云同步，按 syncId 合并，createdAt 保持勾选前后顺序稳定） */
+@Serializable
+@Entity(
+    tableName = "checkup_question",
+    foreignKeys = [ForeignKey(Child::class, ["id"], ["childId"], onDelete = ForeignKey.CASCADE)],
+    indices = [
+        Index("childId"),
+        Index(value = ["syncId"], unique = true),
+    ],
+)
+data class CheckupQuestionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val childId: Long,
+    val syncId: String,
+    val text: String,
+    val checked: Boolean = false,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+)
+
 /** 软删除墓碑表：保证某位家人删除的记录同步到其他家人手机时不会“复活” */
 @Serializable
 @Entity(tableName = "sync_tombstone", primaryKeys = ["entityType", "syncKey"])
@@ -196,5 +217,6 @@ data class SyncTombstone(
         const val CARE = "CARE"
         const val MEDICAL = "MEDICAL"
         const val TOOTH = "TOOTH"
+        const val CHECKUP_QUESTION = "CHECKUP_QUESTION"
     }
 }

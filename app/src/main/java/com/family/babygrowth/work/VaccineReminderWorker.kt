@@ -118,6 +118,14 @@ object VaccineReminderPlanner {
     }
 }
 
+enum class VaccineChannelState {
+    READY,
+    PERMISSION_DENIED,
+    APP_NOTIFICATIONS_DISABLED,
+    CHANNEL_BLOCKED,
+    CHANNEL_SILENT,
+}
+
 object VaccineNotifications {
     const val CHANNEL_ID = "vaccine_reminders"
     private const val WORK_NAME = "daily_vaccine_reminder"
@@ -152,18 +160,39 @@ object VaccineNotifications {
         )
     }
 
-    fun canPost(context: Context): Boolean {
+    fun inspectChannelState(context: Context): VaccineChannelState {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) return false
-        return NotificationManagerCompat.from(context).areNotificationsEnabled()
+        ) return VaccineChannelState.PERMISSION_DENIED
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+            return VaccineChannelState.APP_NOTIFICATIONS_DISABLED
+        }
+        ensureChannel(context)
+        val mgr = context.getSystemService(NotificationManager::class.java)
+        val ch = mgr?.getNotificationChannel(CHANNEL_ID)
+        if (ch != null) {
+            if (ch.importance == NotificationManager.IMPORTANCE_NONE) {
+                return VaccineChannelState.CHANNEL_BLOCKED
+            }
+            if (ch.importance <= NotificationManager.IMPORTANCE_LOW || (ch.sound == null && !ch.shouldVibrate())) {
+                return VaccineChannelState.CHANNEL_SILENT
+            }
+        }
+        return VaccineChannelState.READY
+    }
+
+    fun canPost(context: Context): Boolean = when (inspectChannelState(context)) {
+        VaccineChannelState.READY, VaccineChannelState.CHANNEL_SILENT -> true
+        VaccineChannelState.PERMISSION_DENIED,
+        VaccineChannelState.APP_NOTIFICATIONS_DISABLED,
+        VaccineChannelState.CHANNEL_BLOCKED -> false
     }
 
     const val EXTRA_NAV_TARGET = "extra_nav_target"
     const val EXTRA_CHILD_ID = "extra_child_id"
     const val NAV_TARGET_HEALTH_VACCINE = "health_vaccine"
 
-    /** 返回是否实际发出了通知（无权限或系统关闭通知时返回 false） */
+    /** 返回是否实际发出了通知（无权限、应用通知关闭或疫苗子渠道被屏蔽时均返回 false，避免误记已发送） */
     fun notifyUser(
         context: Context,
         id: Int,
@@ -171,10 +200,7 @@ object VaccineNotifications {
         content: String,
         childId: Long = -1L,
     ): Boolean {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) return false
-        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
+        if (!canPost(context)) return false
 
         ensureChannel(context)
         val intent = Intent(context, MainActivity::class.java).apply {

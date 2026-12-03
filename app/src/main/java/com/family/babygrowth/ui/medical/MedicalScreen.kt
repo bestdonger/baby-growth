@@ -24,7 +24,11 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.text.input.KeyboardType
+import com.family.babygrowth.data.CheckupGrowthLinkMode
+import com.family.babygrowth.data.db.GrowthRecord
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
@@ -39,6 +43,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -123,6 +128,7 @@ fun MedicalScreen(
 
     var previewPhoto by remember { mutableStateOf<String?>(null) }
     var deletingRecord by remember(child.id) { mutableStateOf<Pair<MedicalRecord, List<Photo>>?>(null) }
+    var previewDoctorSummary by remember(child.id) { mutableStateOf<String?>(null) }
 
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
@@ -171,20 +177,14 @@ fun MedicalScreen(
         selectedBorderColor = MaterialTheme.colorScheme.primary,
     )
 
-    fun copyDoctorSummary() {
-        val summary = IllnessHelper.buildDoctorVisitSummary(
+    fun openDoctorSummaryPreview() {
+        previewDoctorSummary = IllnessHelper.buildDoctorVisitSummary(
             child = child,
             latestWeightKg = latestWeightKg,
             records = allMedicalRecords,
             nowMillis = System.currentTimeMillis(),
             rangeHours = rangeHours,
         )
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        cm?.setPrimaryClip(ClipData.newPlainText("儿科就诊摘要", summary))
-        scope.launch {
-            snackbarHostState.currentSnackbarData?.dismiss()
-            snackbarHostState.showSnackbar("已复制近 ${rangeHours} 小时就诊摘要，可直接粘贴发给医生")
-        }
     }
 
     Scaffold(
@@ -301,7 +301,7 @@ fun MedicalScreen(
                             illnessSaveError = null
                             showIllnessEditor = true
                         },
-                        onCopySummary = ::copyDoctorSummary,
+                        onCopySummary = ::openDoctorSummaryPreview,
                     )
                 }
             }
@@ -413,6 +413,32 @@ fun MedicalScreen(
                             if (rec.hospital.isNotBlank()) {
                                 Text("医院：${rec.hospital}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
+                            val linkedGrowth = if (rec.kind == MedicalRecord.CHECKUP && !rec.linkedGrowthSyncId.isNullOrBlank()) {
+                                growthRecords.firstOrNull { it.syncId == rec.linkedGrowthSyncId }
+                            } else {
+                                null
+                            }
+                            if (linkedGrowth != null) {
+                                val parts = buildList {
+                                    linkedGrowth.weightKg?.let { add("体重 ${"%.2f".format(java.util.Locale.US, it).trimEnd('0').trimEnd('.')}kg") }
+                                    linkedGrowth.heightCm?.let { add("身长 ${"%.1f".format(java.util.Locale.US, it).trimEnd('0').trimEnd('.')}cm") }
+                                    linkedGrowth.headCm?.let { add("头围 ${"%.1f".format(java.util.Locale.US, it).trimEnd('0').trimEnd('.')}cm") }
+                                }
+                                if (parts.isNotEmpty()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            text = "已同步生长曲线：${parts.joinToString(" · ")}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        )
+                                    }
+                                }
+                            }
                             if (rec.note.isNotBlank()) {
                                 Text(rec.note, style = MaterialTheme.typography.bodyMedium)
                             }
@@ -514,13 +540,30 @@ fun MedicalScreen(
         MedicalEditorSheet(
             childId = child.id,
             initial = editing,
+            existingGrowthRecords = growthRecords,
             photoStore = container.photoStore,
             onCleanupDraftPhotos = container.repo::scheduleCleanupUnreferencedPhotos,
             onDismiss = { showEditor = false },
-            onSave = { rec, paths ->
-                container.repo.saveMedical(rec, paths)
+            onSave = { rec, paths, w, h, hc, mode ->
+                container.repo.saveCheckupWithGrowth(rec, paths, w, h, hc, mode)
             },
             onSavedSuccess = { showEditor = false },
+        )
+    }
+
+    previewDoctorSummary?.let { frozenText ->
+        SummaryPreviewSheet(
+            title = "近 ${rangeHours} 小时就诊摘要预览",
+            subtitle = "核对内容后可一键复制或转发给家人/医生",
+            summaryText = frozenText,
+            clipLabel = "${child.name}儿科就诊摘要",
+            onDismiss = { previewDoctorSummary = null },
+            onCopied = {
+                scope.launch {
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                    snackbarHostState.showSnackbar("已复制近 ${rangeHours} 小时就诊摘要")
+                }
+            },
         )
     }
 
@@ -534,10 +577,11 @@ fun MedicalScreen(
 private fun MedicalEditorSheet(
     childId: Long,
     initial: Pair<MedicalRecord, List<Photo>>?,
+    existingGrowthRecords: List<GrowthRecord>,
     photoStore: PhotoStore,
     onCleanupDraftPhotos: (Collection<String>) -> Unit,
     onDismiss: () -> Unit,
-    onSave: suspend (MedicalRecord, List<String>) -> Boolean,
+    onSave: suspend (MedicalRecord, List<String>, Double?, Double?, Double?, CheckupGrowthLinkMode) -> Boolean,
     onSavedSuccess: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -551,6 +595,26 @@ private fun MedicalEditorSheet(
     var hospital by remember(initial) { mutableStateOf(initial?.first?.hospital ?: "") }
     var title by remember(initial) { mutableStateOf(initial?.first?.title ?: "") }
     var note by remember(initial) { mutableStateOf(initial?.first?.note ?: "") }
+    val initialLinkedGrowth = remember(initial, existingGrowthRecords) {
+        val sid = initial?.first?.linkedGrowthSyncId
+        if (sid.isNullOrBlank()) null else existingGrowthRecords.firstOrNull { it.syncId == sid }
+    }
+    val initWeightText = remember(initial) { initialLinkedGrowth?.weightKg?.toString() ?: "" }
+    val initHeightText = remember(initial) { initialLinkedGrowth?.heightCm?.toString() ?: "" }
+    val initHeadText = remember(initial) { initialLinkedGrowth?.headCm?.toString() ?: "" }
+    var weightText by remember(initial) { mutableStateOf(initWeightText) }
+    var heightText by remember(initial) { mutableStateOf(initHeightText) }
+    var headText by remember(initial) { mutableStateOf(initHeadText) }
+    var selectedMergeTargetSyncId by remember(initial, date) {
+        mutableStateOf(
+            if (initialLinkedGrowth != null && initialLinkedGrowth.day == date.toEpochDay()) {
+                initialLinkedGrowth.syncId
+            } else {
+                existingGrowthRecords.firstOrNull { it.day == date.toEpochDay() && it.syncId.isNotBlank() }?.syncId
+            }
+        )
+    }
+    var createSeparateGrowth by remember(initial, date) { mutableStateOf(false) }
     var photoPaths by remember(initial) { mutableStateOf(initial?.second?.map { it.path } ?: emptyList()) }
     val draftAdded = remember(initial) { mutableSetOf<String>() }
     val editorScope = rememberCoroutineScope()
@@ -694,6 +758,89 @@ private fun MedicalEditorSheet(
                 minLines = 3,
                 modifier = Modifier.fillMaxWidth(),
             )
+            val parsedWeight = weightText.trim().let { if (it.isEmpty()) null else it.toDoubleOrNull()?.takeIf { v -> v.isFinite() && v > 0.0 } }
+            val parsedHeight = heightText.trim().let { if (it.isEmpty()) null else it.toDoubleOrNull()?.takeIf { v -> v.isFinite() && v > 0.0 } }
+            val parsedHead = headText.trim().let { if (it.isEmpty()) null else it.toDoubleOrNull()?.takeIf { v -> v.isFinite() && v > 0.0 } }
+            val weightInvalid = weightText.trim().isNotEmpty() && parsedWeight == null
+            val heightInvalid = heightText.trim().isNotEmpty() && parsedHeight == null
+            val headInvalid = headText.trim().isNotEmpty() && parsedHead == null
+            val anyMetricInvalid = kind == MedicalRecord.CHECKUP && (weightInvalid || heightInvalid || headInvalid)
+            val hasAnyMetric = kind == MedicalRecord.CHECKUP && (parsedWeight != null || parsedHeight != null || parsedHead != null)
+            val sameDayGrowths = remember(existingGrowthRecords, date) {
+                existingGrowthRecords.filter { it.day == date.toEpochDay() && it.syncId.isNotBlank() }
+            }
+
+            if (kind == MedicalRecord.CHECKUP) {
+                Text(
+                    text = "同步记录生长曲线（可选，保存体检时自动写入生长页）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedTextField(
+                        value = weightText,
+                        onValueChange = { weightText = it },
+                        label = { Text("体重 (kg)", maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
+                        isError = weightInvalid,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = heightText,
+                        onValueChange = { heightText = it },
+                        label = { Text("身长 (cm)", maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
+                        isError = heightInvalid,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = headText,
+                        onValueChange = { headText = it },
+                        label = { Text("头围 (cm)", maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
+                        isError = headInvalid,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (anyMetricInvalid) {
+                    Text(
+                        text = "体重、身长、头围请输入大于 0 的数字",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (hasAnyMetric && sameDayGrowths.isNotEmpty()) {
+                    val target = sameDayGrowths.firstOrNull { it.syncId == selectedMergeTargetSyncId } ?: sameDayGrowths.first()
+                    val existingSummary = listOfNotNull(
+                        target.weightKg?.let { "重${it}kg" },
+                        target.heightCm?.let { "长${it}cm" },
+                        target.headCm?.let { "头${it}cm" },
+                    ).joinToString(" ")
+                    Text(
+                        text = "当天已有生长记录（${existingSummary.ifBlank { "已记录" }}）：",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = !createSeparateGrowth,
+                            onClick = {
+                                createSeparateGrowth = false
+                                selectedMergeTargetSyncId = target.syncId
+                            },
+                            label = { Text("合并更新当天记录", maxLines = 1) },
+                        )
+                        FilterChip(
+                            selected = createSeparateGrowth,
+                            onClick = { createSeparateGrowth = true },
+                            label = { Text("另存为新测量", maxLines = 1) },
+                        )
+                    }
+                }
+            }
             Text(
                 if (importingPhotos) "报告 / 病历照片（正在导入…）" else "报告 / 病历照片（${photoPaths.size}张）",
                 style = MaterialTheme.typography.labelMedium,
@@ -736,11 +883,36 @@ private fun MedicalEditorSheet(
                         title = title.trim(),
                         note = note.trim(),
                         syncId = initial?.first?.syncId ?: "",
+                        linkedGrowthSyncId = if (kind == MedicalRecord.CHECKUP) initial?.first?.linkedGrowthSyncId else null,
                     )
+                    val hadInitialLink = !initial?.first?.linkedGrowthSyncId.isNullOrBlank()
+                    val growthInputsChanged = weightText.trim() != initWeightText ||
+                        heightText.trim() != initHeightText ||
+                        headText.trim() != initHeadText ||
+                        createSeparateGrowth ||
+                        (initialLinkedGrowth != null && selectedMergeTargetSyncId != initialLinkedGrowth.syncId) ||
+                        (initial != null && date.toEpochDay() != initial.first.day)
+                    val shouldSubmitGrowth = kind == MedicalRecord.CHECKUP &&
+                        hasAnyMetric &&
+                        (initial == null || (!hadInitialLink && initialLinkedGrowth == null) || growthInputsChanged)
+                    val submitWeight = if (shouldSubmitGrowth) parsedWeight else null
+                    val submitHeight = if (shouldSubmitGrowth) parsedHeight else null
+                    val submitHead = if (shouldSubmitGrowth) parsedHead else null
+                    val linkMode = when {
+                        !shouldSubmitGrowth -> CheckupGrowthLinkMode.None
+                        !createSeparateGrowth && sameDayGrowths.isNotEmpty() -> {
+                            val targetSid = sameDayGrowths.firstOrNull { it.syncId == selectedMergeTargetSyncId }?.syncId
+                                ?: sameDayGrowths.first().syncId
+                            CheckupGrowthLinkMode.UpdateExisting(targetGrowthSyncId = targetSid, overwriteNonNull = true)
+                        }
+                        !createSeparateGrowth && initialLinkedGrowth != null && initialLinkedGrowth.day == date.toEpochDay() ->
+                            CheckupGrowthLinkMode.UpdateExisting(targetGrowthSyncId = initialLinkedGrowth.syncId, overwriteNonNull = true)
+                        else -> CheckupGrowthLinkMode.CreateNew
+                    }
                     val pathsSnapshot = photoPaths
                     editorScope.launch {
                         val ok = try {
-                            onSave(record, pathsSnapshot)
+                            onSave(record, pathsSnapshot, submitWeight, submitHeight, submitHead, linkMode)
                         } finally {
                             isSaving = false
                         }
@@ -753,7 +925,7 @@ private fun MedicalEditorSheet(
                         }
                     }
                 },
-                enabled = !isSaving && !importingPhotos && (title.isNotBlank() || note.isNotBlank() || photoPaths.isNotEmpty()),
+                enabled = !isSaving && !importingPhotos && !anyMetricInvalid && (title.isNotBlank() || note.isNotBlank() || photoPaths.isNotEmpty() || hasAnyMetric),
                 modifier = Modifier.fillMaxWidth().height(48.dp),
                 shape = RoundedCornerShape(12.dp),
             ) { Text(if (isSaving) "保存中…" else "保存") }

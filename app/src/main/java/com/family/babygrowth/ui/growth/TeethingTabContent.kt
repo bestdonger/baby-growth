@@ -806,7 +806,7 @@ internal fun ToothEditorSheet(
     val birthDate = remember(child.birthDay) { LocalDate.ofEpochDay(child.birthDay) }
     val draftKey = "${child.id}_${toothDef.key}_${existing?.id ?: 0L}"
     var dateEpochDay by rememberSaveable(draftKey) {
-        mutableStateOf(existing?.eruptedDay ?: today.toEpochDay())
+        androidx.compose.runtime.mutableLongStateOf(existing?.eruptedDay ?: today.toEpochDay())
     }
     val selectedDate = LocalDate.ofEpochDay(dateEpochDay)
     var note by rememberSaveable(draftKey) { mutableStateOf(existing?.note ?: "") }

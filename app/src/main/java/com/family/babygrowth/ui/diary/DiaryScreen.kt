@@ -198,7 +198,7 @@ fun DiaryScreen(
     val milestoneListState = rememberSaveable(child.id, "milestone_list", saver = LazyListState.Saver) { LazyListState() }
     val wallListState = rememberSaveable(child.id, "wall_list", saver = LazyListState.Saver) { LazyListState() }
 
-    var lastChildId by rememberSaveable { mutableStateOf(child.id) }
+    var lastChildId by rememberSaveable { androidx.compose.runtime.mutableLongStateOf(child.id) }
     LaunchedEffect(child.id) {
         if (lastChildId != child.id) {
             lastChildId = child.id

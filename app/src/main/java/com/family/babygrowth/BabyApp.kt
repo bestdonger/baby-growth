@@ -12,6 +12,7 @@ import com.family.babygrowth.data.db.MIGRATION_1_2
 import com.family.babygrowth.data.db.MIGRATION_2_3
 import com.family.babygrowth.data.db.MIGRATION_3_4
 import com.family.babygrowth.data.db.MIGRATION_4_5
+import com.family.babygrowth.data.db.MIGRATION_5_6
 import com.family.babygrowth.data.growth.WhoLmsRepository
 import com.family.babygrowth.data.sync.WebDavConfigStore
 import com.family.babygrowth.data.sync.WebDavSyncManager
@@ -22,7 +23,7 @@ import com.family.babygrowth.work.VaccineNotifications
 
 class AppContainer(context: Context) {
     val db: AppDatabase = Room.databaseBuilder(context, AppDatabase::class.java, "baby_growth.db")
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
         .build()
     val prefs = AppPrefs(context)
     val photoStore = PhotoStore(context)
@@ -42,9 +43,15 @@ class BabyApp : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
-        // 若上次 FULL 恢复过程中发生进程强杀，启动后先在 UI 与同步启动前完成目录恢复/回滚
+        // 若上次 FULL 恢复过程中发生进程强杀，启动后先在 UI 与同步启动前完成目录恢复/回滚；随后一次性迁移旧版待问问题到 Room
         kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching { container.backupManager.recoverPendingRestoreIfNeeded() }
+            runCatching {
+                container.backupManager.recoverPendingRestoreIfNeeded(
+                    onRolledForward = { container.webDavSync.invalidateCursorsAfterCrashRecovery() },
+                )
+            }
+            runCatching { container.backupManager.cleanupStalePreviewDirs() }
+            runCatching { container.repo.migrateLegacyCheckupQuestionsIfNeeded() }
         }
         VaccineNotifications.ensureChannel(this)
         VaccineNotifications.scheduleDaily(this)

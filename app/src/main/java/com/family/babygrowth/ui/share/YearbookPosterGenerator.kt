@@ -11,7 +11,10 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
-import android.media.ExifInterface
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.toColorInt
+import androidx.core.graphics.withClip
+import androidx.exifinterface.media.ExifInterface
 import com.family.babygrowth.data.db.DiaryEntry
 import com.family.babygrowth.data.db.Photo
 import java.io.File
@@ -39,14 +42,14 @@ data class YearbookPaletteColors(
 ) {
     companion object {
         val WARM_CREAM = YearbookPaletteColors(
-            bgStart = Color.parseColor("#FFF8F0"),
-            bgEnd = Color.parseColor("#FCE9DC"),
-            paperBg = Color.parseColor("#FFFDF9"),
-            accent = Color.parseColor("#D96B52"),
-            accentSoft = Color.parseColor("#FBE8E0"),
-            inkPrimary = Color.parseColor("#3B2B26"),
-            inkSecondary = Color.parseColor("#7D6860"),
-            tileEmptyBg = Color.parseColor("#F6EFE9"),
+            bgStart = "#FFF8F0".toColorInt(),
+            bgEnd = "#FCE9DC".toColorInt(),
+            paperBg = "#FFFDF9".toColorInt(),
+            accent = "#D96B52".toColorInt(),
+            accentSoft = "#FBE8E0".toColorInt(),
+            inkPrimary = "#3B2B26".toColorInt(),
+            inkSecondary = "#7D6860".toColorInt(),
+            tileEmptyBg = "#F6EFE9".toColorInt(),
         )
     }
 }
@@ -148,7 +151,7 @@ object YearbookPosterGenerator {
         val logicalHeight = cardTop + headerHeight + gridHeight + 40 + statsHeight + footerHeight + 54
         val pixelHeight = (logicalHeight * scale).roundToInt().coerceAtLeast(1)
 
-        val bmp = Bitmap.createBitmap(targetWidth, pixelHeight, Bitmap.Config.ARGB_8888)
+        val bmp = createBitmap(targetWidth, pixelHeight)
         val canvas = Canvas(bmp)
         canvas.scale(scale, scale)
 
@@ -248,10 +251,9 @@ object YearbookPosterGenerator {
             val photoBmp = slot.photoPath?.let(photoResolver)?.let { decodeSampledCenterBitmap(it, reqTilePx, reqTilePx) }
             if (photoBmp != null) {
                 val clipPath = Path().apply { addRoundRect(rect, 24f, 24f, Path.Direction.CW) }
-                canvas.save()
-                canvas.clipPath(clipPath)
-                drawCenterCrop(canvas, photoBmp, rect)
-                canvas.restore()
+                canvas.withClip(clipPath) {
+                    drawCenterCrop(this, photoBmp, rect)
+                }
                 photoBmp.recycle()
             } else {
                 canvas.drawRoundRect(rect, 24f, 24f, emptyTilePaint)

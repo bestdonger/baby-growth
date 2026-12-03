@@ -76,6 +76,26 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
     }
 }
 
+val MIGRATION_5_6 = object : Migration(5, 6) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE medical ADD COLUMN linkedGrowthSyncId TEXT DEFAULT NULL")
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS `checkup_question` (
+                `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                `childId` INTEGER NOT NULL,
+                `syncId` TEXT NOT NULL,
+                `text` TEXT NOT NULL,
+                `checked` INTEGER NOT NULL,
+                `createdAt` INTEGER NOT NULL,
+                `updatedAt` INTEGER NOT NULL,
+                FOREIGN KEY(`childId`) REFERENCES `child`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+            )"""
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_checkup_question_childId` ON `checkup_question` (`childId`)")
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_checkup_question_syncId` ON `checkup_question` (`syncId`)")
+    }
+}
+
 class BabyTypeConverters {
     @TypeConverter
     fun fromSolidDetails(value: SolidDetails?): String? = SolidFoodCodec.encodeToJson(value)
@@ -94,9 +114,9 @@ class BabyTypeConverters {
     entities = [
         Child::class, GrowthRecord::class, VaccinationRecord::class, ChildVaccineOption::class,
         DiaryEntry::class, CareLog::class, MedicalRecord::class, ToothRecord::class,
-        Photo::class, SyncTombstone::class,
+        CheckupQuestionEntity::class, Photo::class, SyncTombstone::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = true,
 )
 @TypeConverters(BabyTypeConverters::class)
@@ -107,7 +127,7 @@ abstract class AppDatabase : RoomDatabase() {
     fun allTableChanges(): Flow<Unit> = callbackFlow {
         val tables = arrayOf(
             "child", "growth", "vaccination", "vaccine_option",
-            "diary", "care_log", "medical", "tooth_record", "photo", "sync_tombstone",
+            "diary", "care_log", "medical", "tooth_record", "checkup_question", "photo", "sync_tombstone",
         )
         val observer = object : InvalidationTracker.Observer(tables) {
             override fun onInvalidated(tables: Set<String>) {
@@ -147,6 +167,12 @@ interface BabyDao {
 
     @Query("SELECT * FROM growth WHERE id = :id")
     suspend fun growthById(id: Long): GrowthRecord?
+
+    @Query("SELECT * FROM growth WHERE childId = :childId AND day = :day ORDER BY id DESC")
+    suspend fun growthOfChildOnDay(childId: Long, day: Long): List<GrowthRecord>
+
+    @Query("SELECT * FROM growth WHERE childId = :childId AND syncId = :syncId LIMIT 1")
+    suspend fun growthBySyncId(childId: Long, syncId: String): GrowthRecord?
 
     @Upsert
     suspend fun upsertGrowth(r: GrowthRecord): Long
@@ -378,6 +404,22 @@ interface BabyDao {
     @Query("DELETE FROM sync_tombstone WHERE entityType = :type AND syncKey = :key")
     suspend fun clearTombstone(type: String, key: String)
 
+    // ---- 儿保待问医生问题 ----
+    @Query("SELECT * FROM checkup_question WHERE childId = :childId ORDER BY createdAt ASC, id ASC")
+    fun checkupQuestions(childId: Long): Flow<List<CheckupQuestionEntity>>
+
+    @Query("SELECT * FROM checkup_question WHERE childId = :childId ORDER BY createdAt ASC, id ASC")
+    suspend fun checkupQuestionsOfChildNow(childId: Long): List<CheckupQuestionEntity>
+
+    @Query("SELECT * FROM checkup_question WHERE syncId = :syncId LIMIT 1")
+    suspend fun checkupQuestionBySyncId(syncId: String): CheckupQuestionEntity?
+
+    @Upsert
+    suspend fun upsertCheckupQuestion(q: CheckupQuestionEntity): Long
+
+    @Query("DELETE FROM checkup_question WHERE syncId = :syncId")
+    suspend fun deleteCheckupQuestionBySyncId(syncId: String)
+
     // ---- 备份 ----
     @Query("SELECT * FROM growth") suspend fun allGrowth(): List<GrowthRecord>
     @Query("SELECT * FROM vaccination") suspend fun allVaccinations(): List<VaccinationRecord>
@@ -386,6 +428,7 @@ interface BabyDao {
     @Query("SELECT * FROM care_log") suspend fun allCare(): List<CareLog>
     @Query("SELECT * FROM medical") suspend fun allMedical(): List<MedicalRecord>
     @Query("SELECT * FROM tooth_record") suspend fun allTeeth(): List<ToothRecord>
+    @Query("SELECT * FROM checkup_question ORDER BY createdAt ASC, id ASC") suspend fun allCheckupQuestions(): List<CheckupQuestionEntity>
     @Query("SELECT * FROM photo") suspend fun allPhotos(): List<Photo>
 
     @Insert suspend fun insertChildren(l: List<Child>)
@@ -396,4 +439,5 @@ interface BabyDao {
     @Insert suspend fun insertCare(l: List<CareLog>)
     @Insert suspend fun insertMedical(l: List<MedicalRecord>)
     @Insert suspend fun insertTeeth(l: List<ToothRecord>)
+    @Insert suspend fun insertCheckupQuestions(l: List<CheckupQuestionEntity>)
 }

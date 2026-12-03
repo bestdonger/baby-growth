@@ -12,8 +12,8 @@ val localProps = Properties().apply {
     val f = rootProject.file("local.properties")
     if (f.exists()) f.inputStream().use { load(it) }
 }
-val appVersionCode = 31
-val appVersionName = "4.8"
+val appVersionCode = 32
+val appVersionName = "4.9"
 val expectedApplicationId = "com.family.babygrowth"
 val expectedSignerSha256 = (
     project.findProperty("signing.expectedSha256")?.toString()
@@ -94,7 +94,7 @@ android {
     defaultConfig {
         applicationId = expectedApplicationId
         minSdk = 26
-        targetSdk = 36
+        targetSdk = 37
         versionCode = appVersionCode
         versionName = appVersionName
         buildConfigField("String", "UPDATE_PUBLIC_BASE_URL", "\"${updatePublicBaseUrl.replace("\"", "\\\"")}\"")
@@ -129,6 +129,7 @@ room { schemaDirectory("$projectDir/schemas") }
 
 dependencies {
     implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.exifinterface)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)

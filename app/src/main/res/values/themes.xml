@@ -4,6 +4,5 @@
         <item name="android:windowBackground">@color/launch_window_bg</item>
     </style>
     <color name="launch_window_bg">#FFFBF6</color>
-    <color name="cream">#FFFBF6</color>
     <color name="coral">#E8776B</color>
 </resources>

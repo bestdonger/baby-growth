@@ -533,4 +533,90 @@ class BackupCodecTest {
             workDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun validatePayloadIntegrity_andPreviewPrefixIsolation() {
+        val validChild = Child(id = 1, name = "宝", gender = "F", birthDay = 20400, syncId = "c1", updatedAt = 100L)
+        val brokenPayload = BackupPayload(
+            version = BackupPayload.CURRENT_VERSION,
+            exportedAt = 1_700_000_000_000L,
+            children = listOf(validChild),
+            growth = listOf(GrowthRecord(id = 1, childId = 999L, day = 20410, weightKg = 5.0)),
+            vaccinations = emptyList(),
+            vaccineOptions = emptyList(),
+            diary = emptyList(),
+            careLogs = emptyList(),
+            medical = emptyList(),
+            photos = emptyList(),
+        )
+        try {
+            BackupCodec.validatePayloadIntegrity(brokenPayload)
+            fail("Payload with orphan childId foreign key must be rejected during preview validation")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+
+        // PREVIEW_PREFIX 目录不应被常规恢复孤儿清理误删，仅由 cleanupStalePreviewDirs 清理
+        val rootDir = createTempDirectory("preview_isolation").toFile()
+        try {
+            val previewDir = File(rootDir, "${RestorePhotoSwapJournal.PREVIEW_PREFIX}abc").apply { mkdirs() }
+            val stagingDir = File(rootDir, "${RestorePhotoSwapJournal.STAGED_PREFIX}old").apply { mkdirs() }
+            RestorePhotoSwapJournal.recoverPendingIfNeeded(rootDir) { "" }
+            assertTrue("Preview dir must survive normal orphan cleanup while dialog is open", previewDir.exists())
+            assertTrue("Stale staging dir should be cleaned up", !stagingDir.exists())
+
+            RestorePhotoSwapJournal.cleanupStalePreviewDirs(rootDir, maxAgeMillis = 0L)
+            assertTrue("Cold-start cleanupStalePreviewDirs should remove leftover preview dir", !previewDir.exists())
+
+            // MARKER_V3_COMMITTED 在 DB 已提交但照片切换失败、用户后续再次编辑导致 DB 指纹变化后，仍必须前滚保留暂存照片
+            val stagedV3 = File(rootDir, "${RestorePhotoSwapJournal.STAGED_PREFIX}v3").apply { mkdirs() }
+            val stagedV3Photos = File(stagedV3, "photos").apply { mkdirs() }
+            File(stagedV3Photos, "committed_pic.jpg").writeBytes(byteArrayOf(9, 8, 7))
+            RestorePhotoSwapJournal.writeMarker(
+                rootDir,
+                PendingRestoreMarker(
+                    stagedDirName = stagedV3.name,
+                    oldDirName = "${RestorePhotoSwapJournal.OLD_PHOTOS_PREFIX}v3",
+                    expectedSignature = "ORIGINAL_SIG",
+                    markerVersion = 3,
+                    dbCommitted = true,
+                ),
+            )
+            var rolledForward = false
+            assertTrue(
+                RestorePhotoSwapJournal.recoverPendingIfNeeded(
+                    rootDir = rootDir,
+                    legacyDbSignatureProvider = null,
+                    currentDbSignatureProvider = { "EDITED_DIFFERENT_SIG" },
+                    onRolledForward = { rolledForward = true },
+                )
+            )
+            assertTrue(rolledForward)
+            assertTrue(File(rootDir, "photos/committed_pic.jpg").exists())
+        } finally {
+            rootDir.deleteRecursively()
+        }
+
+        // ZIP 版本门禁：含 v4.9 待问问题或儿保生长关联时写入 version=5，防止旧版静默丢失新字段
+        val v49Payload = brokenPayload.copy(
+            growth = emptyList(),
+            checkupQuestions = listOf(
+                com.family.babygrowth.data.db.CheckupQuestionEntity(
+                    id = 1, childId = 1, syncId = "q1", text = "要补维D吗", checked = false, createdAt = 100L, updatedAt = 100L,
+                )
+            ),
+            hasCheckupQuestionsSection = true,
+        )
+        assertTrue(v49Payload.hasV49OnlyData())
+        val zipBytes = ByteArrayOutputStream()
+        BackupCodec.writeZip(v49Payload, { File("/nonexistent") }, zipBytes, includePhotos = false)
+        val extractDir = createTempDirectory("v49_zip_gate").toFile()
+        try {
+            val extracted = BackupCodec.extractZipToStaging(zipBytes.toByteArray().inputStream(), extractDir)
+            assertEquals(5, extracted.payload.version)
+            assertEquals(1, extracted.payload.checkupQuestions.size)
+        } finally {
+            extractDir.deleteRecursively()
+        }
+    }
 }
