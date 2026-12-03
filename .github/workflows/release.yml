@@ -113,9 +113,9 @@ jobs:
           BADGING=$("$AAPT2" dump badging "$SRC_APK")
           PKG_LINE=$(printf '%s\n' "$BADGING" | grep -m1 '^package:')
           echo "$PKG_LINE"
-          ACTUAL_PKG=$(printf '%s\n' "$PKG_LINE" | sed -nE "s/.*name='([^']+)'.*/\1/p")
-          ACTUAL_CODE=$(printf '%s\n' "$PKG_LINE" | sed -nE "s/.*versionCode='([0-9]+)'.*/\1/p")
-          ACTUAL_NAME=$(printf '%s\n' "$PKG_LINE" | sed -nE "s/.*versionName='([^']+)'.*/\1/p")
+          ACTUAL_PKG=$(printf '%s\n' "$PKG_LINE" | sed -nE "s/^package: name='([^']+)'.*/\1/p")
+          ACTUAL_CODE=$(printf '%s\n' "$PKG_LINE" | sed -nE "s/.* versionCode='([0-9]+)'.*/\1/p")
+          ACTUAL_NAME=$(printf '%s\n' "$PKG_LINE" | sed -nE "s/.* versionName='([^']+)'.*/\1/p")
           if [ "$ACTUAL_PKG" != "com.family.babygrowth" ]; then
             echo "::error::APK package mismatch! expected=com.family.babygrowth actual=$ACTUAL_PKG"
             exit 1
