@@ -71,6 +71,7 @@ import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.MeasurePolicy
 import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -88,6 +89,7 @@ import com.family.babygrowth.AppContainer
 import com.family.babygrowth.data.CareKind
 import com.family.babygrowth.data.CareQuickHelper
 import com.family.babygrowth.data.Formatters
+import com.family.babygrowth.data.SolidFoodLedger
 import com.family.babygrowth.data.db.CareLog
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.growth.GrowthMetric
@@ -122,6 +124,7 @@ fun HomeScreen(
     onOpenGrowth: () -> Unit,
     onOpenDiary: (Boolean) -> Unit,
     onOpenCare: (String?) -> Unit,
+    onOpenSolidLedger: () -> Unit,
     onOpenMedical: () -> Unit,
     onOpenShareCard: () -> Unit,
 ) {
@@ -141,6 +144,7 @@ fun HomeScreen(
     val todayCareFlow = remember(child.id, todayStart) { container.repo.careSince(child.id, todayStart) }
     val activeSleepFlow = remember(child.id) { container.repo.activeSleepLogs(child.id) }
     val recentMilkFlow = remember(child.id) { container.repo.recentMilk(child.id, 30) }
+    val allSolidFlow = remember(child.id) { container.repo.allSolidLogs(child.id) }
     val diaryFlow = remember(child.id) { container.repo.diaryWithPhotos(child.id) }
 
     val vacRecords by vacRecordsFlow.collectAsState(initial = emptyList())
@@ -159,11 +163,14 @@ fun HomeScreen(
         }
     }
     val rawRecentMilk by recentMilkFlow.collectAsState(initial = emptyList())
+    val rawAllSolid by allSolidFlow.collectAsState(initial = emptyList())
     val diaryList by diaryFlow.collectAsState(initial = emptyList())
 
     // 切换宝宝时立即按当前 child.id 过滤，防止短暂残留上一位宝宝的计时器或喂奶状态
     val todayCare = remember(rawTodayCare, child.id) { rawTodayCare.filter { it.childId == child.id } }
     val recentMilk = remember(rawRecentMilk, child.id) { rawRecentMilk.filter { it.childId == child.id } }
+    val childSolidLogs = remember(rawAllSolid, child.id) { rawAllSolid.filter { it.childId == child.id && it.kind == CareKind.SOLID } }
+    val solidFoodCount = remember(childSolidLogs) { SolidFoodLedger.build(childSolidLogs).foods.size }
 
     val latestMilk = recentMilk.firstOrNull()
     val topMilkAmounts = remember(recentMilk) { CareQuickHelper.topThreeMilkAmounts(recentMilk) }
@@ -605,7 +612,7 @@ fun HomeScreen(
                             Surface(
                                 onClick = { onOpenVaccine(true) },
                                 shape = RoundedCornerShape(12.dp),
-                                color = sem.coralContainer,
+                                color = sem.brandContainer,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Row(
@@ -616,13 +623,13 @@ fun HomeScreen(
                                     Text(
                                         "前面几月龄的疫苗已经打过了？",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = sem.onCoralContainer,
+                                        color = sem.onBrandContainer,
                                     )
                                     Text(
                                         "一键批量补录 ›",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = sem.coralText,
+                                        color = sem.brandText,
                                     )
                                 }
                             }
@@ -657,12 +664,12 @@ fun HomeScreen(
                                     modifier = Modifier
                                         .size(30.dp)
                                         .clip(CircleShape)
-                                        .background(sem.coralContainer),
+                                        .background(sem.brandContainer),
                                 ) {
                                     Icon(
                                         imageVector = AppIcons.DiaryBook,
                                         contentDescription = null,
-                                        tint = sem.coralText,
+                                        tint = sem.brandText,
                                         modifier = Modifier.size(16.dp),
                                     )
                                 }
@@ -676,13 +683,13 @@ fun HomeScreen(
                             Surface(
                                 onClick = { onOpenDiary(true) },
                                 shape = RoundedCornerShape(999.dp),
-                                color = sem.coralContainer,
+                                color = sem.brandContainer,
                             ) {
                                 Text(
                                     text = "+ 写日记",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = sem.coralText,
+                                    color = sem.brandText,
                                     maxLines = 1,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                 )
@@ -699,7 +706,7 @@ fun HomeScreen(
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     if (!entry.milestone.isNullOrBlank()) {
-                                        StatusBadge("★ ${entry.milestone}", sem.coralText, sem.coralContainer)
+                                        StatusBadge("★ ${entry.milestone}", sem.brandText, sem.brandContainer)
                                     }
                                     Text(
                                         entry.title.ifBlank { entry.content.ifBlank { "共 ${photos.size} 张照片" } },
@@ -731,51 +738,167 @@ fun HomeScreen(
                 }
             }
 
-            // 5. 体检 / 就医清爽单行卡
+            // 5. 健康专项档案：4 月龄前纯奶期展示单行「体检 / 就医」；满 4 月龄或已有辅食记录时平滑升级为双列（窄屏/大字自动纵向堆叠防截断）
             item(key = "medical_entry") {
-                Card(
-                    onClick = onOpenMedical,
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                val showSolidShortcut = daysOld >= 120L || childSolidLogs.isNotEmpty()
+                val config = LocalConfiguration.current
+                val stackTwinCards = config.fontScale >= 1.35f || config.screenWidthDp < 360
+                if (showSolidShortcut) {
+                    val medicalTile: @Composable (Modifier) -> Unit = { tileMod ->
+                        Card(
+                            onClick = onOpenMedical,
+                            shape = RoundedCornerShape(20.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
+                            modifier = tileMod,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(sem.statusDoneBg),
+                                ) {
+                                    Icon(
+                                        imageVector = AppIcons.MedicalCross,
+                                        contentDescription = null,
+                                        tint = sem.statusDone,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "体检 / 就医",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "儿保与医嘱归档",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    val solidTile: @Composable (Modifier) -> Unit = { tileMod ->
+                        Card(
+                            onClick = onOpenSolidLedger,
+                            shape = RoundedCornerShape(20.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
+                            modifier = tileMod,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(sem.accentSolidBg),
+                                ) {
+                                    Icon(
+                                        imageVector = AppIcons.SolidFood,
+                                        contentDescription = null,
+                                        tint = sem.accentSolid,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "辅食台账",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = if (solidFoodCount > 0) "已尝 ${solidFoodCount} 种食材" else "食材尝试与反应",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (stackTwinCards) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                            medicalTile(Modifier.fillMaxWidth())
+                            solidTile(Modifier.fillMaxWidth())
+                        }
+                    } else {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Max),
+                        ) {
+                            medicalTile(Modifier.weight(1f).fillMaxHeight())
+                            solidTile(Modifier.weight(1f).fillMaxHeight())
+                        }
+                    }
+                } else {
+                    Card(
+                        onClick = onOpenMedical,
+                        shape = RoundedCornerShape(20.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
                         ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(RoundedCornerShape(11.dp))
-                                    .background(sem.statusDoneBg),
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.weight(1f),
                             ) {
-                                Icon(
-                                    imageVector = AppIcons.MedicalCross,
-                                    contentDescription = null,
-                                    tint = sem.statusDone,
-                                    modifier = Modifier.size(19.dp),
-                                )
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(RoundedCornerShape(11.dp))
+                                        .background(sem.statusDoneBg),
+                                ) {
+                                    Icon(
+                                        imageVector = AppIcons.MedicalCross,
+                                        contentDescription = null,
+                                        tint = sem.statusDone,
+                                        modifier = Modifier.size(19.dp),
+                                    )
+                                }
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text("体检 / 就医", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "儿保体检报告、医院就诊与医嘱拍照归档",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text("体检 / 就医", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    "儿保体检报告、医院就诊与医嘱拍照归档",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                            Text("›", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        Text("›", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -839,8 +962,8 @@ private fun BabyHeroCard(
     var switcherExpanded by remember { mutableStateOf(false) }
     val gradient = Brush.linearGradient(
         colors = listOf(
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
-            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.75f),
+            MaterialTheme.colorScheme.primaryContainer,
+            MaterialTheme.colorScheme.surfaceVariant,
         )
     )
 
@@ -910,7 +1033,7 @@ private fun BabyHeroCard(
                     Text(
                         text = "${Formatters.ageText(child.birthDay)} · 第 ${daysOld + 1} 天",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.82f),
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
                     )
                 }
 
@@ -921,13 +1044,13 @@ private fun BabyHeroCard(
                     Surface(
                         onClick = onToggleTheme,
                         shape = CircleShape,
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+                        color = MaterialTheme.colorScheme.surface,
                         modifier = Modifier.size(34.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
                             Icon(
                                 imageVector = if (isDarkTheme) AppIcons.Sun else AppIcons.SleepMoon,
-                                contentDescription = if (isDarkTheme) "切换浅色模式" else "切换夜间护眼深色模式",
+                                contentDescription = if (isDarkTheme) "切换浅色模式" else "切换深色模式",
                                 tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(17.dp),
                             )
@@ -937,7 +1060,7 @@ private fun BabyHeroCard(
                     Surface(
                         onClick = onOpenShareCard,
                         shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+                        color = MaterialTheme.colorScheme.surface,
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,

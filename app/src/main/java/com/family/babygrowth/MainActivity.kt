@@ -52,6 +52,7 @@ import com.family.babygrowth.data.ThemeMode
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.sync.SyncResult
 import com.family.babygrowth.ui.care.CareScreen
+import com.family.babygrowth.ui.care.SolidFoodLedgerScreen
 import com.family.babygrowth.ui.child.OnboardingScreen
 import com.family.babygrowth.ui.components.AppIcons
 import com.family.babygrowth.ui.diary.DiaryScreen
@@ -75,6 +76,7 @@ class MainActivity : ComponentActivity() {
         val container = (application as BabyApp).container
         setContent {
             val themeMode by container.prefs.themeMode.collectAsState()
+            val themePalette by container.prefs.themePalette.collectAsState()
             val isDarkTheme = themeMode.resolveDark(isSystemInDarkTheme())
             SideEffect {
                 WindowInsetsControllerCompat(window, window.decorView).apply {
@@ -82,7 +84,7 @@ class MainActivity : ComponentActivity() {
                     isAppearanceLightNavigationBars = !isDarkTheme
                 }
             }
-            BabyGrowthTheme(darkTheme = isDarkTheme) {
+            BabyGrowthTheme(darkTheme = isDarkTheme, palette = themePalette) {
                 Surface(
                     color = MaterialTheme.colorScheme.background,
                     modifier = Modifier.fillMaxSize(),
@@ -305,7 +307,7 @@ private fun BabyGrowthAppRoot(
                             },
                             label = { Text(tab.label) },
                             colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = MaterialTheme.colorScheme.primary,
+                                selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
                                 selectedTextColor = MaterialTheme.colorScheme.primary,
                                 indicatorColor = MaterialTheme.colorScheme.primaryContainer,
                                 unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -342,9 +344,12 @@ private fun BabyGrowthAppRoot(
                         },
                         onOpenCare = { kind ->
                             pendingCareDialog = kind
-                            navController.navigate("care")
+                            navController.navigate("care") { launchSingleTop = true }
                         },
-                        onOpenMedical = { navController.navigate("medical") },
+                        onOpenSolidLedger = {
+                            navController.navigate("solid_ledger") { launchSingleTop = true }
+                        },
+                        onOpenMedical = { navController.navigate("medical") { launchSingleTop = true } },
                         onOpenShareCard = { showShareCardSheet = true },
                     )
                 }
@@ -381,11 +386,15 @@ private fun BabyGrowthAppRoot(
                         container = container,
                         activeChild = child,
                         allChildren = loadedChildren,
+                        isDarkTheme = isDarkTheme,
                         onSelectChild = container.repo::selectChild,
-                        onOpenMedical = { navController.navigate("medical") },
+                        onOpenMedical = { navController.navigate("medical") { launchSingleTop = true } },
                         onOpenCare = {
                             pendingCareDialog = null
-                            navController.navigate("care")
+                            navController.navigate("care") { launchSingleTop = true }
+                        },
+                        onOpenSolidLedger = {
+                            navController.navigate("solid_ledger") { launchSingleTop = true }
                         },
                         onOpenShareCard = { showShareCardSheet = true },
                     )
@@ -395,10 +404,21 @@ private fun BabyGrowthAppRoot(
                         container = container,
                         child = child,
                         initialDialog = pendingCareDialog,
+                        onInitialDialogConsumed = { pendingCareDialog = null },
+                        onOpenSolidLedger = {
+                            navController.navigate("solid_ledger") { launchSingleTop = true }
+                        },
                         onBack = {
                             pendingCareDialog = null
                             navController.popBackStack()
                         },
+                    )
+                }
+                composable("solid_ledger") {
+                    SolidFoodLedgerScreen(
+                        container = container,
+                        child = child,
+                        onBack = { navController.popBackStack() },
                     )
                 }
                 composable("medical") {

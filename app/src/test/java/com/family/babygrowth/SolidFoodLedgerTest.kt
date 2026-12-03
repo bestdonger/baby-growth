@@ -97,6 +97,7 @@ class SolidFoodLedgerTest {
             ),
         )
         val snap = SolidFoodLedger.build(logs)
+        assertEquals(2, snap.adverseMealCount) // 两餐各自记过红疹，按餐次去重而非按食材条数重复累计
         val pumpkin = snap.foods.first { it.displayName == "南瓜" }
         val yolk = snap.foods.first { it.displayName == "蛋黄" }
 
@@ -180,6 +181,36 @@ class SolidFoodLedgerTest {
         assertTrue(reactionFiltered.foods.isEmpty())
         assertEquals(1, reactionFiltered.untaggedLegacyLogs.size)
         assertEquals(1L, reactionFiltered.untaggedLegacyLogs.single().id)
+    }
+
+    @Test
+    fun structuredFoodSearchMatchesOnlyFoodNameNotUnrelatedMealNotes() {
+        val logs = listOf(
+            CareLog(
+                id = 1,
+                childId = 1,
+                kind = CareKind.SOLID,
+                start = 1000L,
+                end = 1000L,
+                note = "原本想加蛋黄但没加",
+                solidDetails = SolidDetails(items = listOf(SolidFoodItem("南瓜", true)), revisedAt = 10L),
+            ),
+            CareLog(
+                id = 2,
+                childId = 1,
+                kind = CareKind.SOLID,
+                start = 2000L,
+                end = 2000L,
+                note = "旧记录：尝试蛋黄 1/4 个",
+                solidDetails = null,
+            ),
+        )
+        val snap = SolidFoodLedger.build(logs)
+        val res = SolidFoodLedger.filterAndSearch(snap, "蛋黄", SolidLedgerFilter.ALL)
+        // 南瓜卡不应因备注里出现「蛋黄」而被误匹配；仅未标注旧备注命中
+        assertTrue(res.foods.isEmpty())
+        assertEquals(1, res.untaggedLegacyLogs.size)
+        assertEquals(2L, res.untaggedLegacyLogs.single().id)
     }
 
     private val CareKind.MILK_UNUSED_FILTER_TEST: String get() = CareKind.FORMULA

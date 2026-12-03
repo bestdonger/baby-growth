@@ -469,6 +469,8 @@ class BabyRepository(
         log: CareLog,
         solidStructureEdited: Boolean = true,
         expectedSolidRevisedAt: Long? = null,
+        baseFieldsEdited: Boolean = true,
+        expectedBaseUpdatedAt: Long? = null,
     ): Long {
         val now = System.currentTimeMillis()
         val isEdit = log.id != 0L
@@ -477,6 +479,17 @@ class BabyRepository(
             val targetSyncId = log.syncId.ifBlank { existing?.syncId ?: "" }
             if (isEdit && (existing == null || (targetSyncId.isNotBlank() && dao.tombstone(SyncTombstone.CARE, targetSyncId) != null))) {
                 return@withTransaction -1L
+            }
+            // 若用户编辑了基础字段（时间/备注），且并发同步已更新数据库基础版本，拒绝静默覆盖
+            if (
+                isEdit &&
+                existing != null &&
+                baseFieldsEdited &&
+                expectedBaseUpdatedAt != null &&
+                existing.updatedAt > expectedBaseUpdatedAt &&
+                (existing.note != log.note || existing.start != log.start || existing.end != log.end)
+            ) {
+                return@withTransaction SAVE_CARE_SOLID_CONFLICT
             }
             val normalizedSolidDetails = if (log.kind == CareKind.SOLID) {
                 val incoming = log.solidDetails
@@ -511,10 +524,15 @@ class BabyRepository(
             } else {
                 null
             }
-            val stamped = log.copy(
+            // 若本次仅修改结构化食材/反应而未动基础字段（时间/备注），完整保留数据库最新基础字段与 updatedAt
+            val baseLog = if (isEdit && existing != null && !baseFieldsEdited) {
+                existing
+            } else {
+                log.copy(updatedAt = now)
+            }
+            val stamped = baseLog.copy(
                 solidDetails = normalizedSolidDetails,
                 syncId = newSyncId(targetSyncId),
-                updatedAt = now,
             )
             val saved = dao.upsertCare(stamped).let { if (it == -1L) stamped.id else it }
             dao.clearTombstone(SyncTombstone.CARE, stamped.syncId)
