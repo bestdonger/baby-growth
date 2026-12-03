@@ -12,8 +12,8 @@ val localProps = Properties().apply {
     val f = rootProject.file("local.properties")
     if (f.exists()) f.inputStream().use { load(it) }
 }
-val appVersionCode = 22
-val appVersionName = "3.10"
+val appVersionCode = 23
+val appVersionName = "4.0"
 val expectedApplicationId = "com.family.babygrowth"
 val expectedSignerSha256 = (
     project.findProperty("signing.expectedSha256")?.toString()

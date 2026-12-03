@@ -8,6 +8,8 @@ import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import com.family.babygrowth.data.backup.BackupCodec
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -165,7 +167,24 @@ class AppPrefs(context: Context) {
         sp.edit().putInt(KEY_IGNORED_UPDATE_CODE, versionCode).apply()
     }
 
+    fun checkupQuestions(childKey: String): List<CheckupQuestion> {
+        val raw = sp.getString("$KEY_CHECKUP_QUESTIONS_PREFIX$childKey", null) ?: return emptyList()
+        return runCatching {
+            checkupJson.decodeFromString<List<CheckupQuestion>>(raw)
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveCheckupQuestions(childKey: String, questions: List<CheckupQuestion>) {
+        val cleaned = questions
+            .map { it.copy(text = it.text.trim()) }
+            .filter { it.text.isNotEmpty() }
+            .take(MAX_CHECKUP_QUESTIONS)
+        sp.edit().putString("$KEY_CHECKUP_QUESTIONS_PREFIX$childKey", checkupJson.encodeToString(cleaned)).apply()
+    }
+
     companion object {
+        const val MAX_CHECKUP_QUESTIONS = 50
+        private val checkupJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
         private const val KEY_ACTIVE_CHILD = "active_child_id"
         private const val KEY_REMINDER_ENABLED = "reminder_enabled"
         private const val KEY_REMINDER_DAYS = "reminder_days_before"
@@ -178,6 +197,7 @@ class AppPrefs(context: Context) {
         private const val KEY_IGNORED_UPDATE_CODE = "ignored_update_version_code"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_THEME_PALETTE = "theme_palette"
+        private const val KEY_CHECKUP_QUESTIONS_PREFIX = "checkup_questions_v1_"
     }
 }
 

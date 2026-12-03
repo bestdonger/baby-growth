@@ -18,9 +18,13 @@ import com.family.babygrowth.data.db.SyncTombstone
 import com.family.babygrowth.data.db.ToothRecord
 import com.family.babygrowth.data.db.VaccinationRecord
 import com.family.babygrowth.data.sync.FamilySyncMerger
+import com.family.babygrowth.data.vaccine.VaccineCatalog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -28,6 +32,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
@@ -35,6 +40,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class BackupPayload(
     val version: Int,
@@ -51,6 +57,8 @@ data class BackupPayload(
     val tombstones: List<SyncTombstone> = emptyList(),
     val mediaMode: String = MEDIA_MODE_FULL,
     val teeth: List<ToothRecord> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val photoChecksums: Map<String, String> = emptyMap(),
 ) {
     fun hasV39OnlyData(): Boolean =
         teeth.isNotEmpty() || medical.any { it.illnessDetails != null }
@@ -84,12 +92,16 @@ data class RestoreReport(
     val extractedPhotoCount: Int,
     val preservedLocalPhotoCount: Int = 0,
     val unresolvedPhotoCount: Int = 0,
+    val verifiedPhotoCount: Int = 0,
+    val corruptedPhotoCount: Int = 0,
 )
 
 data class StagedRestore(
     val payload: BackupPayload,
     val stagedPhotosDir: File,
     val extractedPhotoCount: Int,
+    val verifiedPhotoCount: Int = 0,
+    val corruptedPhotos: List<String> = emptyList(),
 )
 
 object BackupCodec {
@@ -117,6 +129,7 @@ object BackupCodec {
         val normalized = payload.copy(
             version = BackupPayload.CLOUD_SYNC_VERSION,
             mediaMode = BackupPayload.MEDIA_MODE_FULL,
+            photoChecksums = emptyMap(),
         )
         val rawBytes = compactJson.encodeToString(normalized).toByteArray(Charsets.UTF_8)
         if (rawBytes.size > MAX_MANIFEST_BYTES) {
@@ -198,29 +211,14 @@ object BackupCodec {
         }
 
         val mediaMode = if (includePhotos) BackupPayload.MEDIA_MODE_FULL else BackupPayload.MEDIA_MODE_TEXT_ONLY
-        val finalPayload = payload.copy(
-            version = BackupPayload.CURRENT_VERSION,
-            omittedPhotos = if (includePhotos) missing else emptyList(),
-            mediaMode = mediaMode,
-        )
-        val manifestBytes = json.encodeToString(finalPayload).toByteArray(Charsets.UTF_8)
-        if (manifestBytes.size > MAX_MANIFEST_BYTES) {
-            throw IllegalArgumentException("备份清单超出大小上限（${MAX_MANIFEST_BYTES / 1024 / 1024} MB）")
-        }
-        val estimatedTotal = manifestBytes.size.toLong() + totalPhotoBytes
-        if (maxTotalBytes != null && estimatedTotal > maxTotalBytes) {
-            throw IllegalArgumentException("目标存储剩余空间不足（约需 ${estimatedTotal / 1024 / 1024} MB），请清理空间或改用「仅文字轻量备份」")
-        }
-
         val buf = ByteArray(8192)
         var actualWritten = 0L
-        ZipOutputStream(output).use { zos ->
-            zos.putNextEntry(ZipEntry("data.json"))
-            zos.write(manifestBytes)
-            zos.closeEntry()
-            actualWritten += manifestBytes.size
+        val computedChecksums = LinkedHashMap<String, String>(validFiles.size)
 
+        ZipOutputStream(output).use { zos ->
+            // 先流式写入全部照片并边写边算 SHA-256，确保清单里的校验和与写入 ZIP 的字节严格一致
             for ((path, file) in validFiles) {
+                val md = MessageDigest.getInstance("SHA-256")
                 zos.putNextEntry(ZipEntry(path))
                 var fileWritten = 0L
                 file.inputStream().use { ins ->
@@ -235,11 +233,31 @@ object BackupCodec {
                         if (maxTotalBytes != null && actualWritten > maxTotalBytes) {
                             throw IllegalArgumentException("备份写入超出可用空间预算，已中止导出")
                         }
+                        md.update(buf, 0, n)
                         zos.write(buf, 0, n)
                     }
                 }
                 zos.closeEntry()
+                computedChecksums[path] = md.digest().joinToString("") { "%02x".format(it) }
             }
+
+            val finalPayload = payload.copy(
+                version = BackupPayload.CURRENT_VERSION,
+                omittedPhotos = if (includePhotos) missing else emptyList(),
+                mediaMode = mediaMode,
+                photoChecksums = if (includePhotos) computedChecksums else emptyMap(),
+            )
+            val manifestBytes = json.encodeToString(finalPayload).toByteArray(Charsets.UTF_8)
+            if (manifestBytes.size > MAX_MANIFEST_BYTES) {
+                throw IllegalArgumentException("备份清单超出大小上限（${MAX_MANIFEST_BYTES / 1024 / 1024} MB）")
+            }
+            actualWritten += manifestBytes.size
+            if (maxTotalBytes != null && actualWritten > maxTotalBytes) {
+                throw IllegalArgumentException("目标存储剩余空间不足（约需 ${actualWritten / 1024 / 1024} MB），请清理空间或改用「仅文字轻量备份」")
+            }
+            zos.putNextEntry(ZipEntry("data.json"))
+            zos.write(manifestBytes)
+            zos.closeEntry()
         }
         return ExportReport(
             writtenPhotos = validFiles.size,
@@ -271,6 +289,7 @@ object BackupCodec {
         var entryCount = 0
         val seenEntries = HashSet<String>()
         val extractedPaths = mutableSetOf<String>()
+        val extractedHashes = HashMap<String, String>()
         val buffer = ByteArray(8192)
 
         fun accountBytes(delta: Int) {
@@ -332,6 +351,7 @@ object BackupCodec {
                                 throw IllegalArgumentException("附件路径越界: $name")
                             }
                             var entryBytes = 0L
+                            val md = MessageDigest.getInstance("SHA-256")
                             target.outputStream().use { fos ->
                                 while (true) {
                                     val n = zis.read(buffer)
@@ -341,10 +361,12 @@ object BackupCodec {
                                     if (entryBytes > maxPhotoBytes) {
                                         throw IllegalArgumentException("备份附件超出大小限制")
                                     }
+                                    md.update(buffer, 0, n)
                                     fos.write(buffer, 0, n)
                                 }
                             }
                             extractedPaths.add(name)
+                            extractedHashes[name] = md.digest().joinToString("") { "%02x".format(it) }
                         }
 
                         else -> {
@@ -381,10 +403,28 @@ object BackupCodec {
         if (enforceLiveHeadroom && !StorageBudgetPolicy.hasMinimumHeadroom(availableSpaceProvider())) {
             throw IllegalArgumentException("解压完成后本机可用存储空间低于安全余量（160 MB），已取消恢复")
         }
+        var verifiedCount = 0
+        if (mediaMode == BackupPayload.MEDIA_MODE_FULL && normalizedPayload.photoChecksums.isNotEmpty()) {
+            val shaRegex = Regex("^[0-9a-fA-F]{64}$")
+            // 若清单携带校验和，则所有解出的照片均须覆盖且 SHA-256 完全匹配，失败即在 staging 阶段中止以保护本机数据
+            for ((path, actualHex) in extractedHashes) {
+                val expectedHex = normalizedPayload.photoChecksums[path]
+                    ?: throw IllegalArgumentException("备份校验清单不完整，缺少照片校验和：$path，已中止恢复以保护本机数据")
+                if (!shaRegex.matches(expectedHex)) {
+                    throw IllegalArgumentException("备份照片校验和格式无效：$path，已中止恢复")
+                }
+                if (!actualHex.equals(expectedHex, ignoreCase = true)) {
+                    throw IllegalArgumentException("备份照片校验失败：$path（文件可能已损坏或被篡改），已中止恢复以保护本机数据")
+                }
+                verifiedCount++
+            }
+        }
         return StagedRestore(
             payload = normalizedPayload,
             stagedPhotosDir = stagedPhotosDir,
             extractedPhotoCount = extractedPaths.size,
+            verifiedPhotoCount = verifiedCount,
+            corruptedPhotos = emptyList(),
         )
     }
 }
@@ -752,6 +792,8 @@ class BackupManager(
                         "文字备份恢复成功：${p.children.size} 位宝宝、${p.careLogs.size} 条照护、${p.diary.size} 篇日记（$photoHint）"
                     } else {
                         val extras = buildList {
+                            if (staged.verifiedPhotoCount > 0) add("SHA-256 校验通过 ${staged.verifiedPhotoCount} 张")
+                            if (staged.corruptedPhotos.isNotEmpty()) add("警告：${staged.corruptedPhotos.size} 张照片校验不一致")
                             if (preservation.preservedCount > 0) add("保留本机已有 ${preservation.preservedCount} 张缺失附件")
                             if (preservation.unresolvedPaths.isNotEmpty()) add("${preservation.unresolvedPaths.size} 张缺失照片待补齐")
                         }.joinToString("，")
@@ -767,6 +809,8 @@ class BackupManager(
                             extractedPhotoCount = staged.extractedPhotoCount,
                             preservedLocalPhotoCount = preservation.preservedCount,
                             unresolvedPhotoCount = preservation.unresolvedPaths.size,
+                            verifiedPhotoCount = staged.verifiedPhotoCount,
+                            corruptedPhotoCount = staged.corruptedPhotos.size,
                         )
                     )
                 } catch (t: Throwable) {
@@ -790,6 +834,38 @@ class BackupManager(
             val ins = context.contentResolver.openInputStream(uri)
                 ?: throw IllegalStateException("无法读取备份文件")
             ins.use { importFromStream(it).getOrThrow() }
+        }
+    }
+
+    suspend fun exportReadableArchiveToUri(
+        uri: Uri,
+        vaccineCatalog: VaccineCatalog?,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = buildReadOnlyPayload()
+            val os = context.contentResolver.openOutputStream(uri)
+                ?: throw IllegalStateException("无法写入目标文件")
+            val report = try {
+                os.use {
+                    ReadableArchiveExporter.exportToStream(
+                        payload = payload,
+                        vaccineCatalog = vaccineCatalog,
+                        photoReader = { photoStore.fileOfOrNull(it) },
+                        output = it,
+                        cancellationCheck = { coroutineContext.ensureActive() },
+                    )
+                }
+            } catch (t: Throwable) {
+                runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                throw t
+            }
+            val sizeText = if (report.totalBytesWritten >= 1024L * 1024L) {
+                String.format(java.util.Locale.US, "%.1f MB", report.totalBytesWritten / (1024.0 * 1024.0))
+            } else {
+                "${((report.totalBytesWritten + 1023L) / 1024L).coerceAtLeast(1L)} KB"
+            }
+            val missingNote = if (report.missingPhotos > 0) "（本机缺失 ${report.missingPhotos} 张照片）" else ""
+            "已导出永久可读档案（$sizeText）：6 份 CSV 表格（共 ${report.totalRecords} 条记录）、${report.writtenPhotos} 张按月归档照片$missingNote"
         }
     }
 }

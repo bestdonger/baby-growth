@@ -76,8 +76,10 @@ class BackupCodecTest {
             assertTrue(report.missingPhotos.isEmpty())
 
             val staged = BackupCodec.extractZipToStaging(ByteArrayInputStream(out.toByteArray()), stagingDir)
-            assertEquals(payload, staged.payload)
+            assertEquals(payload, staged.payload.copy(photoChecksums = emptyMap()))
             assertEquals(2, staged.extractedPhotoCount)
+            assertEquals(2, staged.verifiedPhotoCount)
+            assertTrue(staged.corruptedPhotos.isEmpty())
             assertArrayEquals(fakeJpg, File(staged.stagedPhotosDir, "p1.jpg").readBytes())
             assertArrayEquals(fakeAvatar, File(staged.stagedPhotosDir, "avatar.jpg").readBytes())
         } finally {
@@ -509,7 +511,9 @@ class BackupCodecTest {
                 )
             }
             assertEquals(fileCount, staged.extractedPhotoCount)
-            assertEquals(payload, staged.payload)
+            assertEquals(fileCount, staged.verifiedPhotoCount)
+            assertTrue(staged.corruptedPhotos.isEmpty())
+            assertEquals(payload, staged.payload.copy(photoChecksums = emptyMap()))
 
             val verifyBuf = ByteArray(64 * 1024)
             expectedHashes.forEach { (fileName, expectedSha) ->
