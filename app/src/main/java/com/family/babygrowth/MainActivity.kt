@@ -37,6 +37,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,10 +70,12 @@ import com.family.babygrowth.ui.components.AppIcons
 import com.family.babygrowth.ui.diary.DiaryScreen
 import com.family.babygrowth.ui.growth.GrowthScreen
 import com.family.babygrowth.ui.home.HomeScreen
+import com.family.babygrowth.ui.medical.CheckupSummaryScreen
 import com.family.babygrowth.ui.medical.MedicalScreen
 import com.family.babygrowth.ui.settings.MeScreen
 import com.family.babygrowth.ui.settings.WebDavConfigSheet
 import com.family.babygrowth.ui.share.ShareCardSheet
+import com.family.babygrowth.ui.share.YearbookPosterSheet
 import com.family.babygrowth.ui.theme.BabyGrowthTheme
 import com.family.babygrowth.ui.update.AppUpdateDialogHost
 import com.family.babygrowth.ui.vaccine.VaccineScreen
@@ -279,6 +282,7 @@ private fun BabyGrowthAppRoot(
     var pendingMedicalIllnessFilter by remember { mutableStateOf(false) }
     var pendingMedicalIllnessEditor by remember { mutableStateOf(false) }
     var showShareCardSheet by remember { mutableStateOf(false) }
+    var showYearbookSheet by remember { mutableStateOf(false) }
     var showHomeCloudSheet by remember { mutableStateOf(false) }
 
     fun navigateToTab(tab: TopTab) {
@@ -427,6 +431,7 @@ private fun BabyGrowthAppRoot(
                         onSelectChild = container.repo::selectChild,
                         openEditorImmediately = pendingDiaryEditor,
                         onEditorConsumed = { pendingDiaryEditor = false },
+                        onOpenYearbook = { showYearbookSheet = true },
                     )
                 }
                 composable(TopTab.ME.route) {
@@ -437,6 +442,7 @@ private fun BabyGrowthAppRoot(
                         isDarkTheme = isDarkTheme,
                         onSelectChild = container.repo::selectChild,
                         onOpenMedical = { navController.navigate("medical") { launchSingleTop = true } },
+                        onOpenCheckupSummary = { navController.navigate("checkup_summary") { launchSingleTop = true } },
                         onOpenCare = {
                             pendingCareDialog = null
                             navController.navigate("care") { launchSingleTop = true }
@@ -445,6 +451,7 @@ private fun BabyGrowthAppRoot(
                             navController.navigate("solid_ledger") { launchSingleTop = true }
                         },
                         onOpenShareCard = { showShareCardSheet = true },
+                        onOpenYearbook = { showYearbookSheet = true },
                     )
                 }
                 composable("care") {
@@ -473,6 +480,7 @@ private fun BabyGrowthAppRoot(
                     MedicalScreen(
                         container = container,
                         child = child,
+                        onOpenCheckupSummary = { navController.navigate("checkup_summary") { launchSingleTop = true } },
                         initialFilterIllness = pendingMedicalIllnessFilter,
                         initialOpenIllnessEditor = pendingMedicalIllnessEditor,
                         onInitialRequestConsumed = {
@@ -486,6 +494,15 @@ private fun BabyGrowthAppRoot(
                         },
                     )
                 }
+                composable("checkup_summary") {
+                    key(child.id) {
+                        CheckupSummaryScreen(
+                            container = container,
+                            child = child,
+                            onBack = { navController.popBackStack() },
+                        )
+                    }
+                }
             }
         }
     }
@@ -496,6 +513,16 @@ private fun BabyGrowthAppRoot(
             child = child,
             onDismiss = { showShareCardSheet = false },
         )
+    }
+
+    if (showYearbookSheet) {
+        key(child.id) {
+            YearbookPosterSheet(
+                container = container,
+                child = child,
+                onDismiss = { showYearbookSheet = false },
+            )
+        }
     }
 
     if (showHomeCloudSheet) {

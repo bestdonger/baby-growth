@@ -119,9 +119,11 @@ fun MeScreen(
     isDarkTheme: Boolean,
     onSelectChild: (Long) -> Unit,
     onOpenMedical: () -> Unit,
+    onOpenCheckupSummary: () -> Unit,
     onOpenCare: () -> Unit,
     onOpenSolidLedger: () -> Unit,
     onOpenShareCard: () -> Unit,
+    onOpenYearbook: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -160,6 +162,19 @@ fun MeScreen(
             scope.launch {
                 busy = true
                 val res = container.backupManager.exportToUri(uri, includePhotos = includePhotos)
+                busy = false
+                snackbar.showSnackbar(res.getOrElse { "导出失败：${it.message}" })
+            }
+        }
+    }
+
+    val readableArchiveLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip"),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                busy = true
+                val res = container.backupManager.exportReadableArchiveToUri(uri, container.vaccineCatalog)
                 busy = false
                 snackbar.showSnackbar(res.getOrElse { "导出失败：${it.message}" })
             }
@@ -265,9 +280,21 @@ fun MeScreen(
             item(key = "tools") {
                 SectionCard(title = "成长与健康") {
                     MenuRow(
+                        title = "成长年鉴高清长图",
+                        subtitle = "按月拼出宝宝 0–12 月照片墙与年度里程碑长图",
+                        onClick = onOpenYearbook,
+                    )
+                    HorizontalDivider()
+                    MenuRow(
                         title = "生成宝宝成长纪念卡",
                         subtitle = "一键生成月龄/体重/照片精美海报，发微信给家人",
                         onClick = onOpenShareCard,
+                    )
+                    HorizontalDivider()
+                    MenuRow(
+                        title = "儿保体检一页总览",
+                        subtitle = "汇总 WHO 生长趋势、疫苗、乳牙、辅食排敏与待问医生清单",
+                        onClick = onOpenCheckupSummary,
                     )
                     HorizontalDivider()
                     MenuRow(
@@ -530,6 +557,11 @@ fun MeScreen(
                 pendingExportIncludePhotos = false
                 val fileName = "baby-growth-text-${LocalDate.now()}.zip"
                 exportLauncher.launch(fileName)
+            },
+            onExportReadableArchive = {
+                showLocalBackupSheet = false
+                val fileName = "baby-growth-archive-${LocalDate.now()}.zip"
+                readableArchiveLauncher.launch(fileName)
             },
             onImport = {
                 showLocalBackupSheet = false
@@ -826,6 +858,7 @@ private fun LocalBackupSheet(
     busy: Boolean,
     onExportFull: () -> Unit,
     onExportTextOnly: () -> Unit,
+    onExportReadableArchive: () -> Unit,
     onImport: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -837,7 +870,7 @@ private fun LocalBackupSheet(
         ) {
             Text("本地文件备份与恢复", style = MaterialTheme.typography.titleLarge)
             Text(
-                "完整备份包含全部记录与照片，流式写入不受 512MB 上限限制；仅文字轻量备份体积通常仅几十 KB，适合发微信留档，恢复时不会删除本机现有照片。",
+                "完整备份包含全部记录、照片与 SHA-256 校验和；永久可读档案导出标准 CSV 表格与按月照片文件夹，10 年后换机或脱离本 App 也能直接用电脑打开。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -847,7 +880,7 @@ private fun LocalBackupSheet(
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth().height(46.dp),
             ) {
-                Text("导出完整备份（含全部照片 .zip）")
+                Text("导出完整备份（含照片与校验和 .zip）")
             }
             OutlinedButton(
                 onClick = onExportTextOnly,
@@ -856,6 +889,14 @@ private fun LocalBackupSheet(
                 modifier = Modifier.fillMaxWidth().height(46.dp),
             ) {
                 Text("导出仅文字轻量备份（不含照片 .zip）")
+            }
+            OutlinedButton(
+                onClick = onExportReadableArchive,
+                enabled = !busy,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(46.dp),
+            ) {
+                Text("导出永久可读档案（CSV + 按月照片 .zip）")
             }
             OutlinedButton(
                 onClick = onImport,

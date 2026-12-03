@@ -45,6 +45,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -91,6 +92,7 @@ fun MedicalScreen(
     container: AppContainer,
     child: Child,
     onBack: () -> Unit,
+    onOpenCheckupSummary: () -> Unit = {},
     initialFilterIllness: Boolean = false,
     initialOpenIllnessEditor: Boolean = false,
     onInitialRequestConsumed: () -> Unit = {},
@@ -186,6 +188,11 @@ fun MedicalScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                actions = {
+                    TextButton(onClick = onOpenCheckupSummary) {
+                        Text("体检总览", fontWeight = FontWeight.SemiBold)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),

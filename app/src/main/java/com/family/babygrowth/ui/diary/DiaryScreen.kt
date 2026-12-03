@@ -147,6 +147,7 @@ fun DiaryScreen(
     onSelectChild: (Long) -> Unit,
     openEditorImmediately: Boolean = false,
     onEditorConsumed: () -> Unit = {},
+    onOpenYearbook: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val entriesFlow = remember(child.id) { container.repo.diaryWithPhotos(child.id) }
@@ -230,6 +231,11 @@ fun DiaryScreen(
                         onSelect = onSelectChild,
                         photoStore = container.photoStore,
                     )
+                },
+                actions = {
+                    TextButton(onClick = onOpenYearbook) {
+                        Text("成长年鉴", fontWeight = FontWeight.SemiBold)
+                    }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
