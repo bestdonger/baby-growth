@@ -80,10 +80,15 @@ import com.family.babygrowth.ui.components.EmptyPlaceholder
 import com.family.babygrowth.ui.components.FullscreenPhotoDialog
 import com.family.babygrowth.ui.components.PhotoStrip
 import com.family.babygrowth.ui.components.StatusBadge
+import com.family.babygrowth.ui.diary.PhotoLibraryPermissionHelper
+import com.family.babygrowth.ui.diary.SlideSelectPhotoSheet
 import com.family.babygrowth.ui.theme.AppTheme
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.LocalDate
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -455,13 +460,12 @@ fun MedicalScreen(
             childId = child.id,
             initial = editing,
             photoStore = container.photoStore,
+            onCleanupDraftPhotos = container.repo::scheduleCleanupUnreferencedPhotos,
             onDismiss = { showEditor = false },
             onSave = { rec, paths ->
-                scope.launch {
-                    container.repo.saveMedical(rec, paths)
-                    showEditor = false
-                }
+                container.repo.saveMedical(rec, paths)
             },
+            onSavedSuccess = { showEditor = false },
         )
     }
 
@@ -476,8 +480,10 @@ private fun MedicalEditorSheet(
     childId: Long,
     initial: Pair<MedicalRecord, List<Photo>>?,
     photoStore: PhotoStore,
+    onCleanupDraftPhotos: (Collection<String>) -> Unit,
     onDismiss: () -> Unit,
-    onSave: (MedicalRecord, List<String>) -> Unit,
+    onSave: suspend (MedicalRecord, List<String>) -> Boolean,
+    onSavedSuccess: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var kind by remember(initial) {
@@ -493,25 +499,95 @@ private fun MedicalEditorSheet(
     var photoPaths by remember(initial) { mutableStateOf(initial?.second?.map { it.path } ?: emptyList()) }
     val draftAdded = remember(initial) { mutableSetOf<String>() }
     val editorScope = rememberCoroutineScope()
-    var importingPhotos by remember { mutableStateOf(false) }
+    var importingPhotos by remember(initial) { mutableStateOf(false) }
+    var isSaving by remember(initial) { mutableStateOf(false) }
+    var savedSuccessfully by remember(initial) { mutableStateOf(false) }
+    var importNotice by remember(initial) { mutableStateOf<String?>(null) }
+    var saveError by remember(initial) { mutableStateOf<String?>(null) }
+
+    fun scheduleDraftCleanup() {
+        val snapshot = draftAdded.toList()
+        draftAdded.clear()
+        if (snapshot.isNotEmpty()) {
+            onCleanupDraftPhotos(snapshot)
+        }
+    }
 
     fun cleanupAndDismiss() {
-        draftAdded.toList().forEach { photoStore.delete(it) }
-        draftAdded.clear()
+        if (isSaving) return
+        scheduleDraftCleanup()
         onDismiss()
+    }
+
+    androidx.compose.runtime.DisposableEffect(initial) {
+        onDispose {
+            if (!savedSuccessfully && !isSaving) {
+                scheduleDraftCleanup()
+            }
+        }
+    }
+
+    val editorContext = LocalContext.current
+    var showSlidePhotoSheet by remember(initial) { mutableStateOf(false) }
+
+    fun importMedicalUris(uris: List<android.net.Uri>) {
+        if (uris.isEmpty()) return
+        val maxBatch = 9
+        val skippedExtra = (uris.size - maxBatch).coerceAtLeast(0)
+        val capped = if (skippedExtra > 0) uris.take(maxBatch) else uris
+        editorScope.launch {
+            importingPhotos = true
+            importNotice = null
+            saveError = null
+            val imported = mutableListOf<String>()
+            var failedCount = 0
+            var committedBatch = false
+            try {
+                for (uri in capped) {
+                    val path = photoStore.importFromUri(uri)
+                    if (path == null) failedCount++ else imported.add(path)
+                }
+                if (isActive) {
+                    draftAdded.addAll(imported)
+                    photoPaths = photoPaths + imported
+                    committedBatch = true
+                    val extraNote = if (skippedExtra > 0) "（单次最多导入 $maxBatch 张，已忽略多余 $skippedExtra 张）" else ""
+                    importNotice = when {
+                        failedCount > 0 && imported.isNotEmpty() ->
+                            "已添加 ${imported.size} 张，${failedCount} 张读取失败$extraNote"
+                        failedCount > 0 ->
+                            "所选 ${failedCount} 张照片无法读取，可改用系统相册重试$extraNote"
+                        skippedExtra > 0 ->
+                            "已添加 ${imported.size} 张$extraNote"
+                        else -> null
+                    }
+                }
+            } finally {
+                if (!committedBatch && imported.isNotEmpty()) {
+                    val leftover = imported.toList()
+                    imported.clear()
+                    withContext(NonCancellable) {
+                        onCleanupDraftPhotos(leftover)
+                    }
+                }
+                importingPhotos = false
+            }
+        }
     }
 
     val picker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 9),
     ) { uris ->
-        if (uris.isNotEmpty()) {
-            editorScope.launch {
-                importingPhotos = true
-                val imported = uris.mapNotNull { photoStore.importFromUri(it) }
-                draftAdded.addAll(imported)
-                photoPaths = photoPaths + imported
-                importingPhotos = false
-            }
+        importMedicalUris(uris)
+    }
+
+    val photoPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        if (PhotoLibraryPermissionHelper.hasAnyReadAccess(editorContext)) {
+            showSlidePhotoSheet = true
+        } else {
+            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
         }
     }
 
@@ -564,32 +640,71 @@ private fun MedicalEditorSheet(
                 },
                 onAddClick = {
                     if (!importingPhotos) {
-                        picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        if (PhotoLibraryPermissionHelper.hasAnyReadAccess(editorContext)) {
+                            showSlidePhotoSheet = true
+                        } else {
+                            photoPermLauncher.launch(PhotoLibraryPermissionHelper.requiredPermissions())
+                        }
                     }
                 },
             )
+            importNotice?.let { notice ->
+                Text(notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            saveError?.let { err ->
+                Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
             Button(
                 onClick = {
-                    draftAdded.clear()
-                    onSave(
-                        MedicalRecord(
-                            id = initial?.first?.id ?: 0,
-                            childId = childId,
-                            day = date.toEpochDay(),
-                            kind = kind,
-                            hospital = hospital.trim(),
-                            title = title.trim(),
-                            note = note.trim(),
-                            syncId = initial?.first?.syncId ?: "",
-                        ),
-                        photoPaths,
+                    if (isSaving || importingPhotos) return@Button
+                    isSaving = true
+                    saveError = null
+                    val record = MedicalRecord(
+                        id = initial?.first?.id ?: 0,
+                        childId = childId,
+                        day = date.toEpochDay(),
+                        kind = kind,
+                        hospital = hospital.trim(),
+                        title = title.trim(),
+                        note = note.trim(),
+                        syncId = initial?.first?.syncId ?: "",
                     )
+                    val pathsSnapshot = photoPaths
+                    editorScope.launch {
+                        val ok = try {
+                            onSave(record, pathsSnapshot)
+                        } finally {
+                            isSaving = false
+                        }
+                        if (ok) {
+                            savedSuccessfully = true
+                            draftAdded.clear()
+                            onSavedSuccess()
+                        } else {
+                            saveError = "该记录已被家人同步删除，无法保存；关闭后将自动清理未保存草稿照片。"
+                        }
+                    }
                 },
-                enabled = !importingPhotos && (title.isNotBlank() || note.isNotBlank() || photoPaths.isNotEmpty()),
+                enabled = !isSaving && !importingPhotos && (title.isNotBlank() || note.isNotBlank() || photoPaths.isNotEmpty()),
                 modifier = Modifier.fillMaxWidth().height(48.dp),
                 shape = RoundedCornerShape(12.dp),
-            ) { Text("保存") }
+            ) { Text(if (isSaving) "保存中…" else "保存") }
             Spacer(Modifier.height(20.dp))
         }
+    }
+
+    if (showSlidePhotoSheet) {
+        SlideSelectPhotoSheet(
+            maxSelection = 9,
+            onConfirm = { uris ->
+                showSlidePhotoSheet = false
+                importMedicalUris(uris)
+            },
+            onOpenSystemPicker = {
+                showSlidePhotoSheet = false
+                picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            },
+            onDismiss = { showSlidePhotoSheet = false },
+        )
     }
 }

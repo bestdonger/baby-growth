@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -91,6 +93,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
@@ -110,7 +114,9 @@ import com.family.babygrowth.ui.components.DatePickerField
 import com.family.babygrowth.ui.components.EmptyPlaceholder
 import com.family.babygrowth.ui.components.PhotoStrip
 import com.family.babygrowth.ui.components.StatusBadge
+import com.family.babygrowth.ui.components.rememberCurrentDate
 import com.family.babygrowth.ui.theme.AppTheme
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -151,15 +157,24 @@ fun DiaryScreen(
     onOpenYearbook: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
-    val entriesFlow = remember(child.id) { container.repo.diaryWithPhotos(child.id) }
-    // 初始值设为 null，等待 Room 首帧返回后再挂载列表，避免空态占位提前截断已恢复的滚动偏移
-    val rawEntries by entriesFlow.collectAsState(initial = null)
-    val isLoaded = rawEntries != null
-    val entries = remember(rawEntries, child.id) {
-        rawEntries?.filter { it.first.childId == child.id }.orEmpty()
+    val today = rememberCurrentDate()
+    val zone = ZoneId.systemDefault()
+    val entriesFlow = remember(child.id) { container.repo.diaryWithPhotos(child.id).map { child.id to it } }
+    // 严格按 child.id 键控加载状态，切换多宝时不会短暂误显旧数据或空态
+    val rawEmission by entriesFlow.collectAsState(initial = null)
+    val isLoaded = rawEmission?.first == child.id
+    val entries = remember(rawEmission, child.id) {
+        if (rawEmission?.first == child.id) {
+            rawEmission!!.second.filter { it.first.childId == child.id }
+        } else {
+            emptyList()
+        }
     }
 
     var selectedTab by rememberSaveable(child.id) { mutableIntStateOf(0) } // 0=全部日记, 1=里程碑, 2=照片墙
+    var searchOpen by rememberSaveable(child.id) { mutableStateOf(false) }
+    var searchQuery by rememberSaveable(child.id) { mutableStateOf("") }
+    var dismissedMemoryEpochDay by rememberSaveable(child.id) { mutableStateOf<Long?>(null) }
     val diaryListState = rememberSaveable(child.id, "diary_list", saver = LazyListState.Saver) { LazyListState() }
     val milestoneListState = rememberSaveable(child.id, "milestone_list", saver = LazyListState.Saver) { LazyListState() }
     val wallListState = rememberSaveable(child.id, "wall_list", saver = LazyListState.Saver) { LazyListState() }
@@ -195,19 +210,28 @@ fun DiaryScreen(
     }
 
     val milestoneEntries = remember(entries) { entries.filter { !it.first.milestone.isNullOrBlank() } }
+    val memories = remember(entries, today, zone) { DiaryMemoryHelper.findMemories(entries, today = today, zone = zone) }
+    val showMemoriesCard = dismissedMemoryEpochDay != today.toEpochDay() && searchQuery.isBlank() && memories.isNotEmpty()
+    val displayedDiaryEntries = remember(entries, searchQuery, zone) {
+        DiarySearchHelper.filter(entries, searchQuery, zone)
+    }
+    val displayedMilestoneEntries = remember(milestoneEntries, searchQuery, zone) {
+        DiarySearchHelper.filter(milestoneEntries, searchQuery, zone)
+    }
     val wallLayout = remember(entries, child.birthDay) {
         DiaryGalleryHelper.buildWallLayout(entries, child.birthDay)
     }
 
-    // 照片墙底部「看原日记」切换回日记 Tab 后等待数据就绪并校验 syncId 定位
-    LaunchedEffect(selectedTab, pendingDiaryJump, isLoaded, entries) {
+    // 照片墙底部「看原日记」切换回日记 Tab 后等待搜索清空且数据就绪并校验 syncId 定位
+    LaunchedEffect(selectedTab, pendingDiaryJump, isLoaded, entries, showMemoriesCard, searchQuery) {
         val target = pendingDiaryJump ?: return@LaunchedEffect
-        if (selectedTab != 0 || !isLoaded) return@LaunchedEffect
+        if (selectedTab != 0 || !isLoaded || searchQuery.isNotBlank()) return@LaunchedEffect
         val idx = DiaryGalleryHelper.resolveEntryIndex(entries, target.entryId, target.entrySyncId)
         pendingDiaryJump = null
         if (idx != null) {
             val matchedEntryId = entries[idx].first.id
-            scrollListToTargetIfNeeded(diaryListState, idx)
+            val headerOffset = if (showMemoriesCard) 1 else 0
+            scrollListToTargetIfNeeded(diaryListState, idx + headerOffset)
             highlightedEntryId = matchedEntryId
         }
     }
@@ -234,6 +258,22 @@ fun DiaryScreen(
                     )
                 },
                 actions = {
+                    IconButton(
+                        onClick = {
+                            if (searchOpen) {
+                                searchQuery = ""
+                                searchOpen = false
+                            } else {
+                                searchOpen = true
+                                if (selectedTab == 2) selectedTab = 0
+                            }
+                        },
+                    ) {
+                        Icon(
+                            imageVector = if (searchOpen) Icons.Default.Close else Icons.Default.Search,
+                            contentDescription = if (searchOpen) "关闭搜索" else "搜索日记",
+                        )
+                    }
                     TextButton(onClick = onOpenYearbook) {
                         Text("成长年鉴", fontWeight = FontWeight.SemiBold)
                     }
@@ -262,6 +302,28 @@ fun DiaryScreen(
                 Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("日记 (${entries.size})") })
                 Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("里程碑 (${milestoneEntries.size})") })
                 Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("照片墙 (${wallLayout.photos.size})") })
+            }
+
+            if (searchOpen && selectedTab != 2) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { if (it.length <= 60) searchQuery = it },
+                    label = { Text("搜索日记") },
+                    placeholder = { Text("输入标题、正文、里程碑或日期（空格分词）") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    trailingIcon = if (searchQuery.isNotEmpty()) {
+                        {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Default.Close, contentDescription = "清空搜索")
+                            }
+                        }
+                    } else null,
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                )
             }
 
             if (!isLoaded) {
@@ -389,7 +451,7 @@ fun DiaryScreen(
                 }
             } else {
                 val isMilestoneTab = selectedTab == 1
-                val filtered = if (isMilestoneTab) milestoneEntries else entries
+                val filtered = if (isMilestoneTab) displayedMilestoneEntries else displayedDiaryEntries
                 val activeListState = if (isMilestoneTab) milestoneListState else diaryListState
                 LazyColumn(
                     state = activeListState,
@@ -397,11 +459,32 @@ fun DiaryScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
+                    if (!isMilestoneTab && showMemoriesCard) {
+                        item(key = "on_this_day_memories") {
+                            DiaryMemoriesCard(
+                                memories = memories,
+                                photoStore = container.photoStore,
+                                onOpenMemory = { mem ->
+                                    editing = mem.entry to mem.photos
+                                    showEditor = true
+                                },
+                                onDismiss = { dismissedMemoryEpochDay = today.toEpochDay() },
+                            )
+                        }
+                    }
+
                     if (filtered.isEmpty()) {
                         item(key = "empty") {
                             EmptyPlaceholder(
-                                title = if (isMilestoneTab) "还没有里程碑记录" else "还没有成长日记",
-                                subtitle = "点右下角 + 号，记录宝宝的照片、第一次翻身或自定义里程碑吧。",
+                                title = when {
+                                    searchQuery.isNotBlank() -> "未找到包含「${searchQuery.trim()}」的记录"
+                                    isMilestoneTab -> "还没有里程碑记录"
+                                    else -> "还没有成长日记"
+                                },
+                                subtitle = when {
+                                    searchQuery.isNotBlank() -> "换个关键词试试，或点右上角清空搜索。"
+                                    else -> "点右下角 + 号，记录宝宝的照片、第一次翻身或自定义里程碑吧。"
+                                },
                             )
                         }
                     } else {
@@ -513,11 +596,12 @@ fun DiaryScreen(
                     ViewerSource.DIARY_CARD -> {
                         val photo = session.photos.getOrNull(dismissedIndex)
                         if (photo != null) {
-                            val idx = DiaryGalleryHelper.resolveEntryIndex(entries, photo.entryId, photo.entrySyncId)
+                            val idx = DiaryGalleryHelper.resolveEntryIndex(displayedDiaryEntries, photo.entryId, photo.entrySyncId)
                             if (idx != null) {
-                                val matchedEntryId = entries[idx].first.id
+                                val matchedEntryId = displayedDiaryEntries[idx].first.id
+                                val headerOffset = if (showMemoriesCard) 1 else 0
                                 scope.launch {
-                                    scrollListToTargetIfNeeded(diaryListState, idx)
+                                    scrollListToTargetIfNeeded(diaryListState, idx + headerOffset)
                                     highlightedEntryId = matchedEntryId
                                 }
                             }
@@ -527,9 +611,9 @@ fun DiaryScreen(
                     ViewerSource.MILESTONE_CARD -> {
                         val photo = session.photos.getOrNull(dismissedIndex)
                         if (photo != null) {
-                            val idx = DiaryGalleryHelper.resolveEntryIndex(milestoneEntries, photo.entryId, photo.entrySyncId)
+                            val idx = DiaryGalleryHelper.resolveEntryIndex(displayedMilestoneEntries, photo.entryId, photo.entrySyncId)
                             if (idx != null) {
-                                val matchedEntryId = milestoneEntries[idx].first.id
+                                val matchedEntryId = displayedMilestoneEntries[idx].first.id
                                 scope.launch {
                                     scrollListToTargetIfNeeded(milestoneListState, idx)
                                     highlightedEntryId = matchedEntryId
@@ -542,6 +626,8 @@ fun DiaryScreen(
             onJumpToEntry = if (session.source == ViewerSource.WALL) {
                 { entryId, entrySyncId ->
                     viewerSession = null
+                    searchQuery = ""
+                    searchOpen = false
                     pendingDiaryJump = DiaryJumpTarget(entryId = entryId, entrySyncId = entrySyncId)
                     selectedTab = 0
                 }
@@ -1419,5 +1505,106 @@ private fun DiaryEditorSheet(
             },
             onDismiss = { showSlidePhotoSheet = false },
         )
+    }
+}
+
+@Composable
+private fun DiaryMemoriesCard(
+    memories: List<DiaryMemoryItem>,
+    photoStore: PhotoStore,
+    onOpenMemory: (DiaryMemoryItem) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sem = AppTheme.colors
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    androidx.compose.ui.graphics.Brush.linearGradient(
+                        listOf(sem.heroGradientStart.copy(alpha = 0.55f), sem.heroGradientEnd.copy(alpha = 0.35f))
+                    )
+                )
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "那年今日 · 成长回顾",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.semantics { heading() },
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "暂时收起成长回顾",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            memories.take(3).forEach { mem ->
+                Surface(
+                    onClick = { onOpenMemory(mem) },
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val thumbPath = mem.photos.firstOrNull()?.path
+                        if (thumbPath != null) {
+                            AsyncImage(
+                                model = photoStore.fileOfOrNull(thumbPath),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(52.dp)
+                                    .clip(RoundedCornerShape(10.dp)),
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "${mem.label} · ${Formatters.date(mem.date)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            val preview = listOfNotNull(
+                                mem.entry.milestone?.takeIf { it.isNotBlank() }?.let { "★ $it" },
+                                mem.entry.title.takeIf { it.isNotBlank() },
+                                mem.entry.content.takeIf { it.isNotBlank() },
+                            ).joinToString(" · ").ifBlank { "查看当时留下的成长瞬间" }
+                            Text(
+                                text = preview,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
