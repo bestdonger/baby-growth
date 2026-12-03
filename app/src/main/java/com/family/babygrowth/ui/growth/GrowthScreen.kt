@@ -47,6 +47,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -276,11 +277,14 @@ fun GrowthScreen(
             }
 
             if (activeTab == GrowthTab.TEETH) {
-                item(key = "teething_arch") {
-                    TeethingArchCard(
-                        teeth = teeth,
-                        onToothClick = { def, rec -> editingToothPair = def to rec },
-                    )
+                item(key = "teething_arch_${child.id}") {
+                    key(child.id) {
+                        TeethingArchCard(
+                            childId = child.id,
+                            teeth = teeth,
+                            onToothClick = { def, rec -> editingToothPair = def to rec },
+                        )
+                    }
                 }
                 item(key = "teething_header") {
                     EruptedTeethListHeader(count = teeth.size)
