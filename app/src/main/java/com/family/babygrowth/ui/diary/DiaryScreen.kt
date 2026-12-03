@@ -1543,16 +1543,18 @@ private fun DiaryEditorSheet(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    "里程碑标签（可选，可点预设或手动输入）",
+                    text = "里程碑标签",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(
                     onClick = { if (!isSaving) showMilestonePicker = true },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                 ) {
-                    Text("按月龄看参考", style = MaterialTheme.typography.labelMedium)
+                    Text("按月龄选", style = MaterialTheme.typography.labelMedium, maxLines = 1)
                 }
             }
             if (showMilestonePicker) {
@@ -1581,8 +1583,14 @@ private fun DiaryEditorSheet(
             OutlinedTextField(
                 value = milestone,
                 onValueChange = { milestone = it; saveError = null },
-                label = { Text("自定义里程碑（可选）") },
-                placeholder = { Text("如：第一次啃脚丫、第一次坐高铁") },
+                label = { Text("自定义里程碑（可选）", maxLines = 1) },
+                placeholder = {
+                    Text(
+                        text = "如：第一次翻身、第一次啃脚丫",
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                },
                 singleLine = true,
                 enabled = !isSaving,
                 modifier = Modifier.fillMaxWidth(),

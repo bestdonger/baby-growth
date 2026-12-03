@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -510,9 +511,15 @@ fun ShareCardSheet(
                             statusMsg = res.getOrElse { "保存失败：${it.message}" }
                         }
                     },
-                    modifier = Modifier.weight(1f).height(46.dp),
+                    modifier = Modifier.weight(1f).sizeIn(minHeight = 48.dp),
                     shape = RoundedCornerShape(12.dp),
-                ) { Text("保存到相册") }
+                ) {
+                    Text(
+                        text = "保存到相册",
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                }
 
                 Button(
                     onClick = {
@@ -521,9 +528,15 @@ fun ShareCardSheet(
                             withContext(Dispatchers.IO) { ShareCardGenerator.shareBitmap(context, bmp) }
                         }
                     },
-                    modifier = Modifier.weight(1f).height(46.dp),
+                    modifier = Modifier.weight(1f).sizeIn(minHeight = 48.dp),
                     shape = RoundedCornerShape(12.dp),
-                ) { Text("分享给微信/家人") }
+                ) {
+                    Text(
+                        text = "分享给家人",
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                }
             }
             Spacer(Modifier.height(20.dp))
         }

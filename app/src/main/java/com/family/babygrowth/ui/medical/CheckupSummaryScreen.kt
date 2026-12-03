@@ -467,7 +467,13 @@ fun CheckupSummaryScreen(
                             onValueChange = { if (it.length <= 80) draftQuestion = it },
                             modifier = Modifier.weight(1f),
                             singleLine = true,
-                            placeholder = { Text("输入想问医生的问题…") },
+                            placeholder = {
+                                Text(
+                                    text = "添加待问医生的问题",
+                                    maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                )
+                            },
                         )
                         Spacer(Modifier.width(8.dp))
                         Surface(

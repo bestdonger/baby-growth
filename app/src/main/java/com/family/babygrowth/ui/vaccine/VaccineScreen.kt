@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -223,31 +224,49 @@ fun VaccineScreen(
                 item(key = "vaccine_config_strip") {
                     val reminderEnabled by container.prefs.reminderEnabled.collectAsState()
                     val reminderDays by container.prefs.reminderDaysBefore.collectAsState()
-                    FlowRow(
+                    LazyRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        androidx.compose.material3.AssistChip(
-                            onClick = { showOptionsSheet = true },
-                            label = { Text("自费方案（当前宝宝 · ${enabledOptions.size}项）", style = MaterialTheme.typography.labelMedium) },
-                        )
-                        if (onOpenReminderSettings != null) {
+                        item(key = "cfg_paid") {
                             androidx.compose.material3.AssistChip(
-                                onClick = onOpenReminderSettings,
+                                onClick = { showOptionsSheet = true },
                                 label = {
                                     Text(
-                                        if (reminderEnabled) "到期提醒（本机 · 提前${reminderDays}天）" else "到期提醒（本机 · 已关闭）",
+                                        text = "自费 ${enabledOptions.size} 项",
                                         style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
                                     )
                                 },
                             )
                         }
+                        if (onOpenReminderSettings != null) {
+                            item(key = "cfg_reminder") {
+                                androidx.compose.material3.AssistChip(
+                                    onClick = onOpenReminderSettings,
+                                    label = {
+                                        Text(
+                                            text = if (reminderEnabled) "提醒 · 提前${reminderDays}天" else "提醒已关",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                        )
+                                    },
+                                )
+                            }
+                        }
                         if (backfillCandidates.isNotEmpty()) {
-                            androidx.compose.material3.AssistChip(
-                                onClick = { showBatchSheet = true },
-                                label = { Text("批量补录（${backfillCandidates.size}针）", style = MaterialTheme.typography.labelMedium) },
-                            )
+                            item(key = "cfg_backfill") {
+                                androidx.compose.material3.AssistChip(
+                                    onClick = { showBatchSheet = true },
+                                    label = {
+                                        Text(
+                                            text = "补录 ${backfillCandidates.size} 针",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                        )
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -659,18 +678,14 @@ private fun DoseCard(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = plan.vaccine.name,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "第${plan.dose.n}/${plan.totalDoses}剂",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                Text(
+                    text = plan.vaccine.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                )
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     StatusBadge(text = statusText, fg = statusFg, bg = statusBg)
                     if (canQuickCheck) {
@@ -701,11 +716,17 @@ private fun DoseCard(
                     bg = if (plan.vaccine.free) sem.accentFreeBg else sem.accentPaidBg,
                 )
                 val dateLabel = if (plan.status == DoseStatus.DONE && plan.record?.doneDay != null) {
-                    "实种：${Formatters.date(plan.record.doneDay)}"
+                    "第${plan.dose.n}/${plan.totalDoses}剂 · 实种 ${Formatters.date(plan.record.doneDay)}"
                 } else {
-                    "计划：${Formatters.date(plan.plannedDate)}${if (plan.isManuallyScheduled) " (已调期)" else ""}"
+                    "第${plan.dose.n}/${plan.totalDoses}剂 · 计划 ${Formatters.date(plan.plannedDate)}${if (plan.isManuallyScheduled) " (已调期)" else ""}"
                 }
-                Text(dateLabel, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    text = dateLabel,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                )
             }
 
             if (plan.vaccine.prevents.isNotBlank()) {
@@ -818,7 +839,7 @@ private fun BatchBackfillSheet(
                 modifier = Modifier.fillMaxWidth().height(48.dp),
                 shape = RoundedCornerShape(12.dp),
             ) {
-                Text("确认批量标记 ${selectedKeys.size} 剂为已接种")
+                Text("确认补录 ${selectedKeys.size} 剂", maxLines = 1)
             }
             Spacer(Modifier.height(20.dp))
         }
@@ -1073,7 +1094,14 @@ private fun DoseActionSheet(
                 OutlinedTextField(
                     value = note,
                     onValueChange = { note = it },
-                    label = { Text("调期备注（可选，如感冒顺延）") },
+                    label = { Text("改期原因（可选）", maxLines = 1) },
+                    placeholder = {
+                        Text(
+                            text = "如：感冒推迟一周",
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Button(

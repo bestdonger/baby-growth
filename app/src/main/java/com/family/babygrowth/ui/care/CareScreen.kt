@@ -337,7 +337,13 @@ fun CareScreen(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
-                title = { Text("${child.name}的日常记录") },
+                title = {
+                    Text(
+                        text = "日常记录",
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
@@ -451,7 +457,7 @@ fun CareScreen(
                         )
                         QuickCareButton(
                             title = "换尿布",
-                            subtitle = "嘘嘘 / 便便",
+                            subtitle = "嘘嘘、便便",
                             color = sem.accentDiaper,
                             containerBg = sem.accentDiaperBg,
                             modifier = Modifier.weight(1f),
@@ -907,9 +913,22 @@ private fun QuickCareButton(
         modifier = modifier,
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
-            Text(title, style = MaterialTheme.typography.titleSmall, color = color, fontWeight = FontWeight.SemiBold)
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = color,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            )
             Spacer(Modifier.height(2.dp))
-            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -1275,7 +1294,14 @@ internal fun CareAddSheet(
                     OutlinedTextField(
                         value = note,
                         onValueChange = { note = it },
-                        label = { Text("备注（如没喝完剩 30ml，可选）") },
+                        label = { Text("备注（可选）", maxLines = 1) },
+                        placeholder = {
+                            Text(
+                                text = "如：没喝完剩 30ml",
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
+                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1357,7 +1383,16 @@ internal fun CareAddSheet(
                                 durationMin = it
                                 sheetNowMillis = System.currentTimeMillis()
                             },
-                            label = { Text(if (isEditing) "睡眠时长（分钟）" else "或直接补录睡眠时长（分钟）") },
+                            label = { Text("睡眠时长（分钟）", maxLines = 1) },
+                            placeholder = if (!isEditing) {
+                                {
+                                    Text(
+                                        text = "如：90（直接补录）",
+                                        maxLines = 1,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                    )
+                                }
+                            } else null,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
@@ -1430,7 +1465,14 @@ internal fun CareAddSheet(
                     OutlinedTextField(
                         value = note,
                         onValueChange = { note = it },
-                        label = { Text("备注（颜色、性状等，可选）") },
+                        label = { Text("备注（可选）", maxLines = 1) },
+                        placeholder = {
+                            Text(
+                                text = "如：颜色、性状",
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
+                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1636,7 +1678,14 @@ internal fun CareAddSheet(
                         OutlinedTextField(
                             value = customFoodInput,
                             onValueChange = { customFoodInput = it },
-                            label = { Text("自定义食材（如：猕猴桃）") },
+                            label = { Text("自定义食材", maxLines = 1) },
+                            placeholder = {
+                                Text(
+                                    text = "如：猕猴桃",
+                                    maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                )
+                            },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
                         )
@@ -1677,7 +1726,14 @@ internal fun CareAddSheet(
                     OutlinedTextField(
                         value = note,
                         onValueChange = { note = it },
-                        label = { Text("补充备注（食量、做法或观察时间，可选）") },
+                        label = { Text("备注（可选）", maxLines = 1) },
+                        placeholder = {
+                            Text(
+                                text = "如：食量、做法、观察时间",
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     )
 
