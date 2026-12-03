@@ -4,11 +4,13 @@
 
 **轻量、离线优先、零广告、零追踪的家庭自用 Android 育儿成长记录应用**
 
-![Android](https://img.shields.io/badge/Android-8.0%2B%20(API%2026)-3DDC84?logo=android&logoColor=white)
-![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?logo=kotlin&logoColor=white)
-![Material 3](https://img.shields.io/badge/UI-Material%203-6750A4)
-![Local First](https://img.shields.io/badge/Privacy-Local--First%20%26%20Zero%20Ads-2E7D32)
-![License](https://img.shields.io/badge/License-MIT-blue)
+<p align="center">
+  <img src="https://img.shields.io/badge/Android-8.0%2B%20(API%2026)-3DDC84?logo=android&logoColor=white" alt="Android" height="20" />
+  <img src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?logo=kotlin&logoColor=white" alt="Kotlin" height="20" />
+  <img src="https://img.shields.io/badge/UI-Material%203-6750A4" alt="Material 3" height="20" />
+  <img src="https://img.shields.io/badge/Privacy-Local--First%20%26%20Zero%20Ads-2E7D32" alt="Local First" height="20" />
+  <img src="https://img.shields.io/badge/License-MIT-blue" alt="License" height="20" />
+</p>
 
 [下载最新安装包 (Releases)](../../releases) · [核心功能](#核心功能) · [隐私与架构](#隐私与数据架构) · [本地构建](#本地构建与测试)
 
@@ -18,13 +20,9 @@
 
 ## 界面预览
 
-> 将脱敏后的示例截图放入 `docs/screenshots/`（如 `home.png`、`teething.png`、`growth.png`、`care.png`）后，取消下方注释即可自动并排展示。
-
-<!--
-| 首页 · 今日照护 | 20 颗乳牙可视化图谱 | WHO 生长曲线 | 睡眠规律 & 辅食台账 |
+| 首页 · 今日照护 | 20 颗乳牙可视化图谱 | WHO 生长曲线 | 睡眠规律 & 区间明细 |
 | :---: | :---: | :---: | :---: |
-| <img src="docs/screenshots/home.png" width="200" /> | <img src="docs/screenshots/teething.png" width="200" /> | <img src="docs/screenshots/growth.png" width="200" /> | <img src="docs/screenshots/care.png" width="200" /> |
--->
+| <img src="docs/screenshots/home.png" alt="首页今日照护" width="195" /> | <img src="docs/screenshots/teething.png" alt="20颗乳牙可视化图谱" width="195" /> | <img src="docs/screenshots/growth.png" alt="WHO生长曲线" width="195" /> | <img src="docs/screenshots/care.png" alt="睡眠规律与区间明细" width="195" /> |
 
 ---
 
