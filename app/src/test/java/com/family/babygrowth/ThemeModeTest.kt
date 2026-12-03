@@ -19,10 +19,20 @@ class ThemeModeTest {
         assertEquals(ThemeMode.SYSTEM, ThemeMode.fromStoredName(""))
         assertEquals(ThemeMode.SYSTEM, ThemeMode.fromStoredName("UNKNOWN_MODE"))
 
-        assertEquals(ThemePalette.CORAL, ThemePalette.fromStoredId(null))
-        assertEquals(ThemePalette.CORAL, ThemePalette.fromStoredId(""))
-        assertEquals(ThemePalette.CORAL, ThemePalette.fromStoredId("   "))
-        assertEquals(ThemePalette.CORAL, ThemePalette.fromStoredId("NON_EXISTENT_PALETTE"))
+        assertEquals(ThemePalette.PEACH, ThemePalette.fromStoredId(null))
+        assertEquals(ThemePalette.PEACH, ThemePalette.fromStoredId(""))
+        assertEquals(ThemePalette.PEACH, ThemePalette.fromStoredId("   "))
+        assertEquals(ThemePalette.PEACH, ThemePalette.fromStoredId("NON_EXISTENT_PALETTE"))
+    }
+
+    @Test
+    fun legacyV37PaletteIdsMigrateCleanlyToV38Palettes() {
+        assertEquals(ThemePalette.PEACH, ThemePalette.fromStoredId("coral"))
+        assertEquals(ThemePalette.PEACH, ThemePalette.fromStoredId("CORAL"))
+        assertEquals(ThemePalette.ROSE_PINE, ThemePalette.fromStoredId("oat_latte"))
+        assertEquals(ThemePalette.NORD, ThemePalette.fromStoredId("sea_mist"))
+        assertEquals(ThemePalette.CATPPUCCIN, ThemePalette.fromStoredId("dusk_plum"))
+        assertEquals(ThemePalette.MATCHA, ThemePalette.fromStoredId("sage"))
     }
 
     @Test
@@ -51,12 +61,37 @@ class ThemeModeTest {
     }
 
     @Test
-    fun sagePaletteUsesDistinctNonGreenBabyChartLineAndCoralDarkAvoidsMilkCollision() {
+    fun semanticAccentsAvoidCollisionWithPrimaryAndWhoBands() {
         for (dark in listOf(false, true)) {
-            val sage = ThemePalettes.resolve(ThemePalette.SAGE, darkTheme = dark)
-            assertNotEquals("SAGE chartBabyLine must not reuse green primary", sage.colorScheme.primary, sage.semantic.chartBabyLine)
-            val coral = ThemePalettes.resolve(ThemePalette.CORAL, darkTheme = dark)
-            assertNotEquals("CORAL primary must remain distinct from accentMilk", coral.colorScheme.primary, coral.semantic.accentMilk)
+            val matcha = ThemePalettes.resolve(ThemePalette.MATCHA, darkTheme = dark)
+            assertNotEquals("MATCHA chartBabyLine must not reuse green primary", matcha.colorScheme.primary, matcha.semantic.chartBabyLine)
+
+            val peach = ThemePalettes.resolve(ThemePalette.PEACH, darkTheme = dark)
+            assertNotEquals("PEACH primary must remain distinct from accentMilk", peach.colorScheme.primary, peach.semantic.accentMilk)
+
+            val nord = ThemePalettes.resolve(ThemePalette.NORD, darkTheme = dark)
+            assertNotEquals("NORD primary must remain distinct from accentSleep", nord.colorScheme.primary, nord.semantic.accentSleep)
+        }
+    }
+
+    @Test
+    fun allFivePalettesHaveVisuallyDistinctCanvasesAndHeroGradients() {
+        for (dark in listOf(false, true)) {
+            val resolved = ThemePalette.entries.map { it to ThemePalettes.resolve(it, darkTheme = dark) }
+            val backgrounds = resolved.map { it.second.colorScheme.background }.toSet()
+            val primaries = resolved.map { it.second.colorScheme.primary }.toSet()
+            val heroStarts = resolved.map { it.second.semantic.heroGradientStart }.toSet()
+
+            assertEquals("Each palette must have a distinct background (dark=$dark)", ThemePalette.entries.size, backgrounds.size)
+            assertEquals("Each palette must have a distinct primary (dark=$dark)", ThemePalette.entries.size, primaries.size)
+            assertEquals("Each palette must have a distinct hero start (dark=$dark)", ThemePalette.entries.size, heroStarts.size)
+
+            if (!dark) {
+                for ((palette, theme) in resolved) {
+                    assertNotEquals("${palette.id} light background must not be pure white", Color.White, theme.colorScheme.background)
+                    assertNotEquals("${palette.id} light background must separate from surface", theme.colorScheme.background, theme.colorScheme.surface)
+                }
+            }
         }
     }
 
@@ -71,6 +106,7 @@ class ThemeModeTest {
 
                 val textPairs = listOf(
                     Triple("$tag onPrimary/primary", cs.onPrimary, cs.primary),
+                    Triple("$tag primary/background", cs.primary, cs.background),
                     Triple("$tag primary/surface", cs.primary, cs.surface),
                     Triple("$tag primary/surfaceVariant", cs.primary, cs.surfaceVariant),
                     Triple("$tag onPrimaryContainer/primaryContainer", cs.onPrimaryContainer, cs.primaryContainer),
@@ -112,23 +148,32 @@ class ThemeModeTest {
                     assertTrue("$name contrast $ratio < 4.5", ratio >= 4.5)
                 }
 
-                // 首页 Hero 渐变（primaryContainer -> surfaceVariant）全 257 采样点文字对比度 >= 4.5
+                // 首页 Hero 专属双色渐变（heroGradientStart -> heroGradientEnd）全 257 采样点文字 + 合成胶囊日期对比度 >= 4.5
                 for (step in 0..256) {
                     val t = step / 256f
                     val bg = Color(
-                        red = cs.primaryContainer.red * (1f - t) + cs.surfaceVariant.red * t,
-                        green = cs.primaryContainer.green * (1f - t) + cs.surfaceVariant.green * t,
-                        blue = cs.primaryContainer.blue * (1f - t) + cs.surfaceVariant.blue * t,
+                        red = sem.heroGradientStart.red * (1f - t) + sem.heroGradientEnd.red * t,
+                        green = sem.heroGradientStart.green * (1f - t) + sem.heroGradientEnd.green * t,
+                        blue = sem.heroGradientStart.blue * (1f - t) + sem.heroGradientEnd.blue * t,
                         alpha = 1f,
                     )
-                    val ratio = contrastRatio(cs.onPrimaryContainer, bg)
+                    val ratio = contrastRatio(sem.heroOnBg, bg)
                     assertTrue("$tag hero gradient step=$step contrast $ratio < 4.5", ratio >= 4.5)
+
+                    val pillBg = compositeOver(cs.surface.copy(alpha = 0.88f), bg)
+                    val pillTextRatio = contrastRatio(cs.onSurface, pillBg)
+                    val pillDateRatio = contrastRatio(cs.onSurfaceVariant, pillBg)
+                    assertTrue("$tag hero pill text step=$step contrast $pillTextRatio < 4.5", pillTextRatio >= 4.5)
+                    assertTrue("$tag hero pill date step=$step contrast $pillDateRatio < 4.5", pillDateRatio >= 4.5)
                 }
 
-                val nightTintBg = compositeOver(sem.accentSleep.copy(alpha = 0.14f), cs.surfaceVariant)
+                // 真实渲染合成后的夜间睡眠轨道：surfaceVariant(0.65) over surface，再叠 accentSleep(0.14)
+                val renderedTrack = compositeOver(cs.surfaceVariant.copy(alpha = 0.65f), cs.surface)
+                val nightTintBg = compositeOver(sem.accentSleep.copy(alpha = 0.14f), renderedTrack)
                 val graphicPairs = listOf(
                     Triple("$tag outline/surface", cs.outline, cs.surface),
                     Triple("$tag outline/background", cs.outline, cs.background),
+                    Triple("$tag navSelectedUnderline/surfaceContainerLow", cs.primary, cs.surfaceContainerLow),
                     Triple("$tag chartGrid/surface", sem.chartGrid, cs.surface),
                     Triple("$tag chartGrid/whoBandInner", sem.chartGrid, sem.whoBandInner),
                     Triple("$tag chartBabyLine/surface", sem.chartBabyLine, cs.surface),

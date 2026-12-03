@@ -32,6 +32,10 @@ data class AppSemanticColors(
     val brandText: Color,
     val brandContainer: Color,
     val onBrandContainer: Color,
+    // 首页 Hero 封面专属双色渐变与文字色（让不同主题在第一屏拥有鲜明画风辨识度）
+    val heroGradientStart: Color,
+    val heroGradientEnd: Color,
+    val heroOnBg: Color,
     // 全局稳定医疗/接种状态色（均满足 WCAG 4.5:1 文本对比度）
     val statusDone: Color,
     val statusDoneBg: Color,
@@ -72,8 +76,8 @@ data class AppSemanticColors(
     val chartPointHalo: Color,
 )
 
-private val DefaultLightTheme = ThemePalettes.resolve(ThemePalette.CORAL, darkTheme = false)
-private val DefaultDarkTheme = ThemePalettes.resolve(ThemePalette.CORAL, darkTheme = true)
+private val DefaultLightTheme = ThemePalettes.resolve(ThemePalette.PEACH, darkTheme = false)
+private val DefaultDarkTheme = ThemePalettes.resolve(ThemePalette.PEACH, darkTheme = true)
 
 val LightSemanticColors: AppSemanticColors = DefaultLightTheme.semantic
 val DarkSemanticColors: AppSemanticColors = DefaultDarkTheme.semantic
@@ -104,7 +108,7 @@ private val AppTypography = Typography(
 @Composable
 fun BabyGrowthTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    palette: ThemePalette = ThemePalette.CORAL,
+    palette: ThemePalette = ThemePalette.PEACH,
     content: @Composable () -> Unit,
 ) {
     val resolved = ThemePalettes.resolve(palette = palette, darkTheme = darkTheme)

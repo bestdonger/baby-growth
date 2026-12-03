@@ -7,6 +7,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -629,7 +630,7 @@ private fun DiaryPhotoViewerDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color.Black.copy(alpha = 0.45f))
+                        .background(Color.Black.copy(alpha = 0.55f))
                         .statusBarsPadding()
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                 ) {
@@ -658,7 +659,7 @@ private fun DiaryPhotoViewerDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color.Black.copy(alpha = 0.52f))
+                        .background(Color.Black.copy(alpha = 0.68f))
                         .navigationBarsPadding()
                         .padding(horizontal = 20.dp, vertical = 14.dp),
                 ) {
@@ -868,15 +869,12 @@ private fun DiaryCard(
         onClick = onClick,
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(
-                if (highlightBorderColor != Color.Transparent) {
-                    Modifier.border(2.dp, highlightBorderColor, RoundedCornerShape(16.dp))
-                } else {
-                    Modifier
-                }
-            ),
+        border = if (highlightBorderColor != Color.Transparent) {
+            BorderStroke(2.dp, highlightBorderColor)
+        } else {
+            BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+        },
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
@@ -1027,7 +1025,7 @@ private fun DiaryPhotoGrid(
                                         contentAlignment = Alignment.Center,
                                         modifier = Modifier
                                             .fillMaxSize()
-                                            .background(Color.Black.copy(alpha = 0.48f)),
+                                            .background(Color.Black.copy(alpha = 0.55f)),
                                     ) {
                                         Text(
                                             text = "+$extraCount",

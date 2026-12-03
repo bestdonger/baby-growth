@@ -129,7 +129,7 @@ object ShareCardGenerator {
             drawCircleBitmap(canvas, avatarBmp, avatarCenterX, avatarCenterY, avatarRadius)
             avatarBmp.recycle()
         } else {
-            val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#E8776B") }
+            val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#A63722") }
             canvas.drawCircle(avatarCenterX, avatarCenterY, avatarRadius, circlePaint)
             val initPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
@@ -164,14 +164,14 @@ object ShareCardGenerator {
             val placeholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFF2EC") }
             canvas.drawRoundRect(photoRect, 34f, 34f, placeholderPaint)
             val bigDayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#E8776B")
+                color = Color.parseColor("#A63722")
                 textSize = 112f
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 textAlign = Paint.Align.CENTER
             }
             canvas.drawText("Day ${data.daysOld + 1}", photoRect.centerX(), photoRect.centerY() + 14f, bigDayPaint)
             val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#9C7B72")
+                color = Color.parseColor("#76554D")
                 textSize = 36f
                 textAlign = Paint.Align.CENTER
             }
@@ -221,7 +221,7 @@ object ShareCardGenerator {
 
         // 7. 落款
         val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#A89690")
+            color = Color.parseColor("#76554D")
             textSize = 28f
             textAlign = Paint.Align.CENTER
         }

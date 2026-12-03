@@ -3,6 +3,7 @@ package com.family.babygrowth.ui.home
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -306,6 +307,8 @@ fun HomeScreen(
     val wetCount = todayDiapers.count { it.diaper == "WET" || it.diaper == "BOTH" }
     val dirtyCount = todayDiapers.count { it.diaper == "DIRTY" || it.diaper == "BOTH" }
 
+    val cardBorder = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -350,6 +353,7 @@ fun HomeScreen(
                 Card(
                     shape = RoundedCornerShape(20.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = cardBorder,
                     elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -550,6 +554,7 @@ fun HomeScreen(
                     onClick = { onOpenVaccine(false) },
                     shape = RoundedCornerShape(20.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = cardBorder,
                     elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -645,6 +650,7 @@ fun HomeScreen(
                     onClick = { onOpenDiary(false) },
                     shape = RoundedCornerShape(20.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = cardBorder,
                     elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -749,6 +755,7 @@ fun HomeScreen(
                             onClick = onOpenMedical,
                             shape = RoundedCornerShape(20.dp),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            border = cardBorder,
                             elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
                             modifier = tileMod,
                         ) {
@@ -797,6 +804,7 @@ fun HomeScreen(
                             onClick = onOpenSolidLedger,
                             shape = RoundedCornerShape(20.dp),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            border = cardBorder,
                             elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
                             modifier = tileMod,
                         ) {
@@ -859,6 +867,7 @@ fun HomeScreen(
                         onClick = onOpenMedical,
                         shape = RoundedCornerShape(20.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = cardBorder,
                         elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -960,16 +969,75 @@ private fun BabyHeroCard(
     onOpenShareCard: () -> Unit,
 ) {
     var switcherExpanded by remember { mutableStateOf(false) }
+    val sem = AppTheme.colors
+    val cfg = LocalConfiguration.current
+    val compactHero = cfg.fontScale >= 1.25f || cfg.screenWidthDp < 360
     val gradient = Brush.linearGradient(
         colors = listOf(
-            MaterialTheme.colorScheme.primaryContainer,
-            MaterialTheme.colorScheme.surfaceVariant,
+            sem.heroGradientStart,
+            sem.heroGradientEnd,
         )
     )
+
+    val heroActions: @Composable () -> Unit = {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onToggleTheme),
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier.size(34.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                        Icon(
+                            imageVector = if (isDarkTheme) AppIcons.Sun else AppIcons.SleepMoon,
+                            contentDescription = if (isDarkTheme) "切换浅色模式" else "切换深色模式",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                onClick = onOpenShareCard,
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.surface,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                ) {
+                    Icon(
+                        imageVector = AppIcons.ShareCard,
+                        contentDescription = "纪念卡",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        "纪念卡",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+    }
 
     Card(
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = Color.Transparent),
+        border = BorderStroke(0.9.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
@@ -977,7 +1045,7 @@ private fun BabyHeroCard(
                 .fillMaxWidth()
                 .background(gradient)
                 .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1002,13 +1070,16 @@ private fun BabyHeroCard(
                             Text(
                                 text = child.name,
                                 style = MaterialTheme.typography.headlineSmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                color = sem.heroOnBg,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
                             )
                             if (allChildren.size > 1) {
                                 Icon(
                                     Icons.Default.KeyboardArrowDown,
                                     contentDescription = "切换宝宝",
-                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    tint = sem.heroOnBg,
                                     modifier = Modifier.size(20.dp),
                                 )
                             }
@@ -1033,54 +1104,21 @@ private fun BabyHeroCard(
                     Text(
                         text = "${Formatters.ageText(child.birthDay)} · 第 ${daysOld + 1} 天",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        color = sem.heroOnBg,
                     )
                 }
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Surface(
-                        onClick = onToggleTheme,
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.surface,
-                        modifier = Modifier.size(34.dp),
-                    ) {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                            Icon(
-                                imageVector = if (isDarkTheme) AppIcons.Sun else AppIcons.SleepMoon,
-                                contentDescription = if (isDarkTheme) "切换浅色模式" else "切换深色模式",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(17.dp),
-                            )
-                        }
-                    }
+                if (!compactHero) {
+                    heroActions()
+                }
+            }
 
-                    Surface(
-                        onClick = onOpenShareCard,
-                        shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        ) {
-                            Icon(
-                                imageVector = AppIcons.ShareCard,
-                                contentDescription = "纪念卡",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Text(
-                                "纪念卡",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
+            if (compactHero) {
+                Row(
+                    horizontalArrangement = Arrangement.End,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    heroActions()
                 }
             }
 
@@ -1090,8 +1128,20 @@ private fun BabyHeroCard(
                     .fillMaxWidth()
                     .clickable { onOpenGrowth() },
             ) {
-                HeroStatPill(label = "最新体重", value = weightText, dateTag = weightDateLabel, modifier = Modifier.weight(1f))
-                HeroStatPill(label = "最新身长", value = heightText, dateTag = heightDateLabel, modifier = Modifier.weight(1f))
+                HeroStatPill(
+                    label = "最新体重",
+                    value = weightText,
+                    dateTag = weightDateLabel,
+                    stackDateLine = compactHero,
+                    modifier = Modifier.weight(1f),
+                )
+                HeroStatPill(
+                    label = "最新身长",
+                    value = heightText,
+                    dateTag = heightDateLabel,
+                    stackDateLine = compactHero,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
     }
@@ -1102,6 +1152,7 @@ private fun HeroStatPill(
     label: String,
     value: String,
     dateTag: String,
+    stackDateLine: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -1110,19 +1161,30 @@ private fun HeroStatPill(
         modifier = modifier,
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Row(
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
+            if (stackDateLine) {
                 Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                 Text(
                     dateTag,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            } else {
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                    Text(
+                        dateTag,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             Text(value, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
         }

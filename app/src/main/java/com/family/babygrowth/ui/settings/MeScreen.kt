@@ -3,6 +3,7 @@ package com.family.babygrowth.ui.settings
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -71,6 +72,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -545,78 +547,132 @@ private fun ThemePaletteSwatchCard(
     selected: Boolean,
     onClick: () -> Unit,
 ) {
-    val preview = remember(palette, isDarkTheme) {
-        ThemePalettes.resolve(palette = palette, darkTheme = isDarkTheme).colorScheme
+    val resolved = remember(palette, isDarkTheme) {
+        ThemePalettes.resolve(palette = palette, darkTheme = isDarkTheme)
     }
+    val preview = resolved.colorScheme
+    val previewSem = resolved.semantic
     val borderColor = if (selected) preview.primary else MaterialTheme.colorScheme.outlineVariant
     val borderWidth = if (selected) 2.dp else 1.dp
     val cardBg = if (selected) preview.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow
-    val textColor = if (selected) preview.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+    val titleColor = if (selected) preview.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+    val subColor = if (selected) preview.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
 
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         color = cardBg,
         modifier = Modifier
-            .widthIn(min = 86.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .border(borderWidth, borderColor, RoundedCornerShape(14.dp))
+            .widthIn(min = 104.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .border(borderWidth, borderColor, RoundedCornerShape(16.dp))
             .selectable(
                 selected = selected,
                 role = Role.RadioButton,
                 onClick = onClick,
             )
             .semantics(mergeDescendants = true) {
-                contentDescription = "${palette.label}，${palette.description}"
+                contentDescription = "${palette.label}，${palette.subtitle}，${palette.description}"
             },
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 9.dp),
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy((-6).dp),
-                verticalAlignment = Alignment.CenterVertically,
+            // 迷你页面缩略预览：还原画布底色 + Hero 双色头图 + 内容卡 + 四大照护色点
+            Column(
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .width(86.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(preview.background)
+                    .border(0.8.dp, preview.outlineVariant, RoundedCornerShape(10.dp))
+                    .padding(6.dp),
             ) {
                 Box(
                     modifier = Modifier
-                        .size(20.dp)
-                        .clip(CircleShape)
-                        .background(preview.background)
-                        .border(1.dp, preview.outline, CircleShape),
-                )
-                Box(
-                    modifier = Modifier
-                        .size(20.dp)
-                        .clip(CircleShape)
-                        .background(preview.surfaceContainerHigh)
-                        .border(1.dp, preview.outline, CircleShape),
-                )
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .background(preview.primary),
+                        .fillMaxWidth()
+                        .height(20.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(previewSem.heroGradientStart, previewSem.heroGradientEnd)
+                            )
+                        )
+                        .padding(horizontal = 5.dp),
                 ) {
-                    if (selected) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = null,
-                            tint = preview.onPrimary,
-                            modifier = Modifier.size(13.dp),
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .width(24.dp)
+                            .height(4.dp)
+                            .clip(CircleShape)
+                            .background(previewSem.heroOnBg.copy(alpha = 0.7f)),
+                    )
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .size(14.dp)
+                            .clip(CircleShape)
+                            .background(preview.primary),
+                    ) {
+                        if (selected) {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = null,
+                                tint = preview.onPrimary,
+                                modifier = Modifier.size(10.dp),
+                            )
+                        }
+                    }
+                }
+                Row(
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(18.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(preview.surface)
+                        .border(1.dp, preview.outline, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 4.dp),
+                ) {
+                    listOf(
+                        previewSem.accentMilk,
+                        previewSem.accentSleep,
+                        previewSem.accentDiaper,
+                        previewSem.accentSolid,
+                    ).forEach { dot ->
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(dot),
                         )
                     }
                 }
             }
-            Text(
-                text = palette.label,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                color = textColor,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(1.dp),
+            ) {
+                Text(
+                    text = palette.label,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = titleColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = palette.subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = subColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
@@ -1127,6 +1183,7 @@ private fun SectionCard(title: String, content: @Composable () -> Unit) {
     Card(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
