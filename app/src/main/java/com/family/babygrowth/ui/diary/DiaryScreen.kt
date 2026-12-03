@@ -1,5 +1,6 @@
 package com.family.babygrowth.ui.diary
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -39,6 +40,8 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -87,15 +90,24 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.isSpecified
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -174,7 +186,11 @@ fun DiaryScreen(
     var selectedTab by rememberSaveable(child.id) { mutableIntStateOf(0) } // 0=全部日记, 1=里程碑, 2=照片墙
     var searchOpen by rememberSaveable(child.id) { mutableStateOf(false) }
     var searchQuery by rememberSaveable(child.id) { mutableStateOf("") }
+    var pendingSearchFocus by remember { mutableStateOf(false) }
     var dismissedMemoryEpochDay by rememberSaveable(child.id) { mutableStateOf<Long?>(null) }
+    val searchFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
     val diaryListState = rememberSaveable(child.id, "diary_list", saver = LazyListState.Saver) { LazyListState() }
     val milestoneListState = rememberSaveable(child.id, "milestone_list", saver = LazyListState.Saver) { LazyListState() }
     val wallListState = rememberSaveable(child.id, "wall_list", saver = LazyListState.Saver) { LazyListState() }
@@ -245,6 +261,28 @@ fun DiaryScreen(
         }
     }
 
+    // 系统返回键在搜索态下优先退出搜索并收起键盘（不抢占弹窗/编辑器/大图浏览器的返回）
+    BackHandler(enabled = searchOpen && viewerSession == null && !showEditor && deletingEntry == null) {
+        searchQuery = ""
+        searchOpen = false
+        pendingSearchFocus = false
+        keyboardController?.hide()
+        focusManager.clearFocus()
+    }
+
+    // 仅在用户主动手指拖动结果列表时收起软键盘，避免残余惯性滑动或程序滚动干扰自动聚焦
+    val hideKeyboardOnUserDrag = remember(keyboardController, focusManager) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y != 0f) {
+                    keyboardController?.hide()
+                    focusManager.clearFocus()
+                }
+                return Offset.Zero
+            }
+        }
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -263,8 +301,12 @@ fun DiaryScreen(
                             if (searchOpen) {
                                 searchQuery = ""
                                 searchOpen = false
+                                pendingSearchFocus = false
+                                keyboardController?.hide()
+                                focusManager.clearFocus()
                             } else {
                                 searchOpen = true
+                                pendingSearchFocus = true
                                 if (selectedTab == 2) selectedTab = 0
                             }
                         },
@@ -301,15 +343,36 @@ fun DiaryScreen(
             ) {
                 Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("日记 (${entries.size})") })
                 Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("里程碑 (${milestoneEntries.size})") })
-                Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("照片墙 (${wallLayout.photos.size})") })
+                Tab(
+                    selected = selectedTab == 2,
+                    onClick = {
+                        if (searchOpen) {
+                            searchQuery = ""
+                            searchOpen = false
+                            pendingSearchFocus = false
+                            keyboardController?.hide()
+                            focusManager.clearFocus()
+                        }
+                        selectedTab = 2
+                    },
+                    text = { Text("照片墙 (${wallLayout.photos.size})") },
+                )
             }
 
             if (searchOpen && selectedTab != 2) {
+                // 仅在用户主动点击打开搜索时自动聚焦拉起键盘；切回 Tab 或旋转恢复不重复弹键盘
+                LaunchedEffect(pendingSearchFocus) {
+                    if (pendingSearchFocus) {
+                        pendingSearchFocus = false
+                        searchFocusRequester.requestFocus()
+                        keyboardController?.show()
+                    }
+                }
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { if (it.length <= 60) searchQuery = it },
-                    label = { Text("搜索日记") },
-                    placeholder = { Text("输入标题、正文、里程碑或日期（空格分词）") },
+                    label = { Text("搜索日记", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    placeholder = { Text("搜标题、正文、里程碑或日期", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                     trailingIcon = if (searchQuery.isNotEmpty()) {
                         {
@@ -319,10 +382,19 @@ fun DiaryScreen(
                         }
                     } else null,
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(
+                        onSearch = {
+                            keyboardController?.hide()
+                            focusManager.clearFocus()
+                        },
+                    ),
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .focusRequester(searchFocusRequester)
+                        .semantics { contentDescription = "搜索日记，支持空格分隔多个关键词" },
                 )
             }
 
@@ -457,7 +529,9 @@ fun DiaryScreen(
                     state = activeListState,
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 88.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .then(if (searchOpen) Modifier.nestedScroll(hideKeyboardOnUserDrag) else Modifier),
                 ) {
                     if (!isMilestoneTab && showMemoriesCard) {
                         item(key = "on_this_day_memories") {
