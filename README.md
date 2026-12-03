@@ -74,36 +74,8 @@ flowchart LR
 ./gradlew assembleDebug --no-daemon
 ```
 
-> 安全红线：任何个人配置、签名证书或云存储密钥请仅保留在本地 `.gitignore` 排除的 `local.properties` 或环境变量中，严禁提交到 Git（详见 [AGENTS.md](AGENTS.md)）。
-
----
-
-<details>
-<summary><strong>维护者指南：GitHub Actions 自动发版配置（点击展开）</strong></summary>
-
-本仓库已内置两套工作流：
-- `.github/workflows/ci.yml`：Push / PR 自动运行单元测试与 Android Lint；
-- `.github/workflows/release.yml`：推送 `v*` 标签（如 `git tag v4.3 && git push origin v4.3`）或在 Actions 页手动触发时，自动完成 **单元测试 → Lint → 签名打包 → `apksigner` 验签 → 生成 SHA-256 → 发布 GitHub Release**。
-
-### 一次性配置 Secrets
-
-1. 在本地将签名证书编码为 Base64（仅在本地复制，严禁写入代码库）：
-   ```bash
-   base64 -i ~/.babygrowth-signing/family-signing.keystore | tr -d '\n' | pbcopy
-   ```
-2. 在 GitHub 仓库进入 **Settings → Secrets and variables → Actions → New repository secret**，添加以下 4 项（永久加密保存，其他人无法查看，配置一次即可长期复用）：
-   - `SIGNING_KEYSTORE_BASE64`：证书 Base64 字符串
-   - `SIGNING_STORE_PASSWORD`：Keystore 密码
-   - `SIGNING_KEY_ALIAS`：Key Alias
-   - `SIGNING_KEY_PASSWORD`：Key 密码
-   - `SIGNING_EXPECTED_SHA256`（可选）：预期签名证书公钥 SHA-256 指纹，用于防错签校验
-3. 后续发版只需更新 `app/build.gradle.kts` 版本号，提交并推送标签：
-   ```bash
-   git tag v4.4
-   git push origin master --tags
-   ```
-
-</details>
+> 安全红线：任何个人配置、签名证书或云存储密钥请仅保留在本地 `.gitignore` 排除的 `local.properties` 或环境变量中，严禁提交到 Git（详见 [AGENTS.md](AGENTS.md)）。  
+> 仓库维护者自动发版与 GitHub Actions 签名配置请参考 [docs/RELEASING.md](docs/RELEASING.md)。
 
 ---
 
