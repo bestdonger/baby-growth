@@ -1,17 +1,22 @@
 package com.family.babygrowth.ui.diary
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
@@ -57,6 +62,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.family.babygrowth.data.DevelopmentalMilestoneCatalog
@@ -67,6 +73,26 @@ import com.family.babygrowth.ui.theme.AppSemanticColors
 import com.family.babygrowth.ui.theme.AppTheme
 import kotlinx.coroutines.launch
 import java.time.LocalDate
+
+private val TimelineExpandEnter = expandVertically(
+    expandFrom = Alignment.Top,
+    clip = true,
+    animationSpec = spring(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = Spring.StiffnessMediumLow,
+        visibilityThreshold = IntSize(1, 1),
+    ),
+) + fadeIn(animationSpec = tween(durationMillis = 140))
+
+private val TimelineCollapseExit = shrinkVertically(
+    shrinkTowards = Alignment.Top,
+    clip = true,
+    animationSpec = spring(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = Spring.StiffnessMediumLow,
+        visibilityThreshold = IntSize(1, 1),
+    ),
+) + fadeOut(animationSpec = tween(durationMillis = 100))
 
 private sealed interface TimelineListEntry {
     val key: String
@@ -121,7 +147,7 @@ fun MilestoneReferenceEntryCard(
                 modifier = Modifier.weight(1f),
             ) {
                 Text(
-                    text = "0–36 月龄发育里程碑时间线",
+                    text = "0–36 月发育里程碑时间线",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -130,10 +156,10 @@ fun MilestoneReferenceEntryCard(
                     modifier = Modifier.semantics { heading() },
                 )
                 Text(
-                    text = "宝宝 $ageText · 已记 $achievedCount/$totalCount 项（WHO · 国家卫健委 · CDC）",
+                    text = "宝宝 $ageText · 已记录 $achievedCount / $totalCount 项",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -208,7 +234,7 @@ fun MilestoneReferenceSheet(
             } else {
                 -1
             }
-            val dividerLabel = if (pickerMode) "记录当天 · $ageText" else "宝宝现在 · $ageText"
+            val dividerLabel = if (pickerMode) "当天 · $ageText" else "当前 · $ageText"
             val totalRowCount = timelineItems.size + if (showCurrentAgeMarker) 1 else 0
             buildList(totalRowCount) {
                 var rowIdx = 0
@@ -277,7 +303,7 @@ fun MilestoneReferenceSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (pickerMode) "按发育时间线选标签" else "0–36 月龄发育里程碑时间线",
+                        text = if (pickerMode) "选里程碑标签" else "发育里程碑时间线",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -285,10 +311,10 @@ fun MilestoneReferenceSheet(
                     )
                     Text(
                         text = when {
-                            isBeforeBirth -> "所选日期在出生前 · 可自由浏览 0–36 月参考"
-                            isBeyondReference -> "当前 $ageText（超出 36 月参考期）· 已记 ${achievedIds.size}/${DevelopmentalMilestoneCatalog.ITEMS.size}"
-                            pickerMode -> "记录当天：$ageText · 点击右侧选用标签"
-                            else -> "宝宝当前：$ageText · 已记 ${achievedIds.size}/${DevelopmentalMilestoneCatalog.ITEMS.size} 项"
+                            isBeforeBirth -> "出生前日期 · 可自由浏览 0–36 月参考"
+                            isBeyondReference -> "$ageText · 已记 ${achievedIds.size}/${DevelopmentalMilestoneCatalog.ITEMS.size} 项"
+                            pickerMode -> "当天 $ageText · 点击右侧选用"
+                            else -> "宝宝 $ageText · 已记 ${achievedIds.size}/${DevelopmentalMilestoneCatalog.ITEMS.size} 项"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -481,18 +507,14 @@ private fun CurrentAgeTimelineDivider(
 ) {
     val railColor = MaterialTheme.colorScheme.outlineVariant
     val primary = MaterialTheme.colorScheme.primary
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(IntrinsicSize.Min),
-    ) {
-        Box(
-            modifier = Modifier
-                .width(58.dp)
-                .fillMaxHeight(),
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Box(modifier = Modifier.matchParentSize()) {
+            Canvas(
+                modifier = Modifier
+                    .width(58.dp)
+                    .fillMaxHeight()
+                    .align(Alignment.TopStart),
+            ) {
                 val x = 50.dp.toPx()
                 val cy = size.height / 2f
                 val stroke = 1.5.dp.toPx()
@@ -509,8 +531,8 @@ private fun CurrentAgeTimelineDivider(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier
-                .weight(1f)
-                .padding(vertical = 6.dp),
+                .fillMaxWidth()
+                .padding(start = 58.dp, top = 6.dp, bottom = 6.dp),
         ) {
             HorizontalDivider(
                 modifier = Modifier.width(14.dp),
@@ -522,7 +544,7 @@ private fun CurrentAgeTimelineDivider(
                 color = MaterialTheme.colorScheme.primaryContainer,
             ) {
                 Text(
-                    text = "当前 · $label",
+                    text = label,
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -561,18 +583,17 @@ private fun MilestoneTimelineRow(
         DevelopmentalMilestoneCatalog.formatMonthTick(item.typicalSortMonth)
     }
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(IntrinsicSize.Min),
-    ) {
-        // 左侧时间轴轨道：月龄刻度（42dp 适配 1.15× 字号）+ 贯穿细线 + 领域色点/已完成对勾
-        Box(
-            modifier = Modifier
-                .width(58.dp)
-                .fillMaxHeight(),
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
+    // 用 Box + matchParentSize 替代 Row(IntrinsicSize.Min)，让右侧卡片决定每帧真实高度，
+    // 消除 AnimatedVisibility 展开/收起时外层固有高度跳变导致的下方项僵硬位移。
+    Box(modifier = Modifier.fillMaxWidth()) {
+        // 左侧时间轴轨道：按父 Box 实时高度逐帧贴合绘制，零延迟零断缝
+        Box(modifier = Modifier.matchParentSize()) {
+            Canvas(
+                modifier = Modifier
+                    .width(58.dp)
+                    .fillMaxHeight()
+                    .align(Alignment.TopStart),
+            ) {
                 val x = 50.dp.toPx()
                 val nodeY = 27.dp.toPx().coerceAtMost(size.height / 2f)
                 val stroke = 1.5.dp.toPx()
@@ -596,6 +617,7 @@ private fun MilestoneTimelineRow(
                     textAlign = TextAlign.End,
                     maxLines = 1,
                     modifier = Modifier
+                        .align(Alignment.TopStart)
                         .width(42.dp)
                         .padding(top = 19.dp),
                 )
@@ -604,6 +626,7 @@ private fun MilestoneTimelineRow(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
+                        .align(Alignment.TopStart)
                         .offset(x = 43.dp, y = 20.dp)
                         .size(14.dp)
                         .background(sem.statusDone, CircleShape),
@@ -628,8 +651,8 @@ private fun MilestoneTimelineRow(
                 MaterialTheme.colorScheme.surfaceContainerLow
             },
             modifier = Modifier
-                .weight(1f)
-                .padding(vertical = 3.dp),
+                .fillMaxWidth()
+                .padding(start = 58.dp, top = 3.dp, bottom = 3.dp),
         ) {
             Column(
                 modifier = Modifier
@@ -750,7 +773,11 @@ private fun MilestoneTimelineRow(
                     }
                 }
 
-                AnimatedVisibility(visible = expanded) {
+                AnimatedVisibility(
+                    visible = expanded,
+                    enter = TimelineExpandEnter,
+                    exit = TimelineCollapseExit,
+                ) {
                     Column(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.fillMaxWidth(),

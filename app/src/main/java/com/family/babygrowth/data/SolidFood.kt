@@ -338,4 +338,20 @@ object SolidFoodLedger {
                 log.solidDetails?.items.orEmpty().any { SolidFoodCodec.normalizeKey(it.name) == targetKey }
         }
     }
+
+    /** 返回当前宝宝最近一顿已标注食材的辅食清单（供「复用上餐」一键带入） */
+    fun latestTaggedMealItems(
+        solidLogs: List<CareLog>,
+        excludeLogId: Long = 0L,
+    ): List<SolidFoodItem> {
+        return solidLogs
+            .asSequence()
+            .filter { it.kind == CareKind.SOLID && (excludeLogId == 0L || it.id != excludeLogId) }
+            .sortedWith(compareByDescending<CareLog> { it.start }.thenByDescending { it.id })
+            .mapNotNull { log ->
+                log.solidDetails?.let { SolidFoodCodec.sanitize(it).items }?.takeIf { it.isNotEmpty() }
+            }
+            .firstOrNull()
+            .orEmpty()
+    }
 }

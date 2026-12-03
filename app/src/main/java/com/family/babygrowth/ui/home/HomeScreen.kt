@@ -151,6 +151,8 @@ fun HomeScreen(
     val growthFlow = remember(child.id) { container.repo.growth(child.id) }
     val todayCareFlow = remember(child.id, todayStart) { container.repo.careSince(child.id, todayStart) }
     val activeSleepFlow = remember(child.id) { container.repo.activeSleepLogs(child.id) }
+    val latestCompletedSleepFlow = remember(child.id) { container.repo.latestCompletedSleep(child.id) }
+    val latestDiaperFlow = remember(child.id) { container.repo.latestDiaper(child.id) }
     val recentMilkFlow = remember(child.id) { container.repo.recentMilk(child.id, 30) }
     val allSolidFlow = remember(child.id) { container.repo.allSolidLogs(child.id) }
     val medicalFlow = remember(child.id) { container.repo.medical(child.id) }
@@ -172,6 +174,8 @@ fun HomeScreen(
         }
     }
     val rawRecentMilk by recentMilkFlow.collectAsState(initial = emptyList())
+    val rawLatestCompletedSleep by latestCompletedSleepFlow.collectAsState(initial = null)
+    val rawLatestDiaper by latestDiaperFlow.collectAsState(initial = null)
     val rawAllSolid by allSolidFlow.collectAsState(initial = emptyList())
     val rawMedical by medicalFlow.collectAsState(initial = emptyList())
     val diaryList by diaryFlow.collectAsState(initial = emptyList())
@@ -179,6 +183,12 @@ fun HomeScreen(
     // 切换宝宝时立即按当前 child.id 过滤，防止短暂残留上一位宝宝的计时器或喂奶状态
     val todayCare = remember(rawTodayCare, child.id) { rawTodayCare.filter { it.childId == child.id } }
     val recentMilk = remember(rawRecentMilk, child.id) { rawRecentMilk.filter { it.childId == child.id } }
+    val latestCompletedSleep = remember(rawLatestCompletedSleep, child.id) {
+        rawLatestCompletedSleep?.takeIf { it.childId == child.id }
+    }
+    val latestDiaper = remember(rawLatestDiaper, child.id) {
+        rawLatestDiaper?.takeIf { it.childId == child.id }
+    }
     val childSolidLogs = remember(rawAllSolid, child.id) { rawAllSolid.filter { it.childId == child.id && it.kind == CareKind.SOLID } }
     val childMedical = remember(rawMedical, child.id) { rawMedical.filter { it.childId == child.id } }
     val solidFoodCount = remember(childSolidLogs) { SolidFoodLedger.build(childSolidLogs).foods.size }
@@ -404,7 +414,7 @@ fun HomeScreen(
                             )
                         }
 
-                        // 状态条：直接订阅 activeSleepLogs（0 条展示上次喂养；1 条直接结束；多条跳照护页）
+                        // 睡眠进行中时保留显眼的结束计时条；下方始终展示全天候交接条（跨午夜、熟睡期均不遮挡上次喂奶与尿布）
                         when (val mode = sleepPresentation.mode) {
                             is HomeSleepBannerMode.SingleActive -> {
                                 ActiveTimerBanner(
@@ -431,22 +441,54 @@ fun HomeScreen(
                                     onOpenCare = { onOpenCare(com.family.babygrowth.ui.care.CARE_ACTION_FILTER_SLEEP) },
                                 )
                             }
-                            HomeSleepBannerMode.Loading, HomeSleepBannerMode.LastFeed -> {
-                                LastMilkBanner(
-                                    latestMilk = latestMilk,
-                                    nowMillis = nowMillis,
-                                    onClickBanner = {
-                                        if (latestMilk != null) {
-                                            editingCareLog = latestMilk
-                                            quickCareSheetKind = if (latestMilk.kind == CareKind.BOTTLE) CareKind.FORMULA else latestMilk.kind
-                                        } else {
-                                            editingCareLog = null
-                                            quickCareSheetKind = CareKind.FORMULA
-                                        }
-                                    },
-                                )
-                            }
+                            HomeSleepBannerMode.Loading, HomeSleepBannerMode.LastFeed -> Unit
                         }
+
+                        val activeSleepsForChild = remember(rawActiveSleeps, child.id) {
+                            rawActiveSleeps.orEmpty().filter { it.childId == child.id && it.end == null }
+                        }
+                        val handover = remember(latestMilk, activeSleepsForChild, latestCompletedSleep, latestDiaper, nowMillis) {
+                            CareQuickHelper.buildHomeHandover(
+                                latestMilk = latestMilk,
+                                activeSleeps = activeSleepsForChild,
+                                latestCompletedSleep = latestCompletedSleep,
+                                latestDiaper = latestDiaper,
+                                nowMillis = nowMillis,
+                            )
+                        }
+                        HomeHandoverStrip(
+                            snapshot = handover,
+                            isSleeping = activeSleepsForChild.isNotEmpty(),
+                            onClickMilk = {
+                                if (latestMilk != null) {
+                                    editingCareLog = latestMilk
+                                    quickCareSheetKind = if (latestMilk.kind == CareKind.BOTTLE) CareKind.FORMULA else latestMilk.kind
+                                } else {
+                                    editingCareLog = null
+                                    quickCareSheetKind = CareKind.FORMULA
+                                }
+                            },
+                            onClickSleep = {
+                                if (activeSleepsForChild.isNotEmpty()) {
+                                    onOpenCare(com.family.babygrowth.ui.care.CARE_ACTION_FILTER_SLEEP)
+                                } else if (latestCompletedSleep != null) {
+                                    editingCareLog = latestCompletedSleep
+                                    quickCareSheetKind = CareKind.SLEEP
+                                } else {
+                                    editingCareLog = null
+                                    quickCareSheetKind = CareKind.SLEEP
+                                }
+                            },
+                            onClickDiaper = {
+                                if (latestDiaper != null) {
+                                    editingCareLog = latestDiaper
+                                    quickCareSheetKind = CareKind.DIAPER
+                                } else {
+                                    editingCareLog = null
+                                    quickCareSheetKind = CareKind.DIAPER
+                                }
+                            },
+                        )
 
                         // 三格今日总结（喂奶 / 睡眠 / 尿布，均可点击弹出对应记录弹窗）
                         Row(
@@ -786,9 +828,16 @@ fun HomeScreen(
             suggestedMilkAmounts = topMilkAmounts,
             defaultBreastSide = nextBreastSide,
             hasActiveSleepTimer = !sleepPresentation.canStartInstantSleep,
+            existingSolidLogs = childSolidLogs,
+            solidHistoryLoaded = true,
             onDismiss = {
                 quickCareSheetKind = null
                 editingCareLog = null
+            },
+            onQuickSave = { log, label ->
+                quickCareSheetKind = null
+                editingCareLog = null
+                quickLogCare(log, label)
             },
             onSave = { log ->
                 scope.launch {
@@ -1310,65 +1359,87 @@ private fun MultipleActiveTimersBanner(
 }
 
 @Composable
-private fun LastMilkBanner(
-    latestMilk: CareLog?,
-    nowMillis: Long,
-    onClickBanner: () -> Unit,
+private fun HomeHandoverStrip(
+    snapshot: CareQuickHelper.HomeHandoverSnapshot,
+    isSleeping: Boolean,
+    onClickMilk: () -> Unit,
+    onClickSleep: () -> Unit,
+    onClickDiaper: () -> Unit,
 ) {
     val sem = AppTheme.colors
-    val text = if (latestMilk == null) {
-        "还没有喂奶记录 · 点下方快捷键 1 秒直记"
-    } else {
-        val anchor = latestMilk.end ?: latestMilk.start
-        val minsAgo = ((nowMillis - anchor) / 60_000L).coerceAtLeast(0)
-        val agoStr = if (minsAgo < 1) "刚刚" else "${Formatters.durationMinutes(minsAgo)}前"
-        val detail = when (latestMilk.kind) {
-            CareKind.BREAST -> "母乳${latestMilk.side?.let { "(${CareKind.sideLabel(it)})" } ?: ""}"
-            else -> "奶粉${latestMilk.amountMl?.let { " ${it}ml" } ?: ""}"
-        }
-        "距上次喂奶 $agoStr · 上次$detail"
-    }
-    val actionLabel = if (latestMilk == null) null else "修改 ›"
-
-    Surface(
-        onClick = onClickBanner,
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+        HomeHandoverCell(
+            title = "上次喂奶",
+            primary = snapshot.milkElapsed,
+            detail = snapshot.milkDetail,
+            accent = sem.accentMilk,
+            onClick = onClickMilk,
+            modifier = Modifier.weight(1f),
+        )
+        HomeHandoverCell(
+            title = snapshot.wakeLabel,
+            primary = snapshot.wakeElapsed,
+            detail = snapshot.wakeDetail,
+            accent = if (isSleeping) MaterialTheme.colorScheme.primary else sem.accentSleep,
+            onClick = onClickSleep,
+            modifier = Modifier.weight(1f),
+        )
+        HomeHandoverCell(
+            title = "上次尿布",
+            primary = snapshot.diaperElapsed,
+            detail = snapshot.diaperDetail,
+            accent = sem.accentDiaper,
+            onClick = onClickDiaper,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun HomeHandoverCell(
+    title: String,
+    primary: String,
+    detail: String,
+    accent: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = modifier,
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 8.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f),
-            ) {
-                Icon(
-                    imageVector = AppIcons.MilkBottle,
-                    contentDescription = null,
-                    tint = sem.accentMilk,
-                    modifier = Modifier.size(16.dp),
-                )
-                Text(
-                    text = text,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (actionLabel != null) {
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = actionLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = sem.accentMilk,
-                )
-            }
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelSmall,
+                color = accent,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = primary,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = detail,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

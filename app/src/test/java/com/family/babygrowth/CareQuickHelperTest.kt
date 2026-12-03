@@ -72,4 +72,58 @@ class CareQuickHelperTest {
         assertEquals(210L, summary.minutes)
         assertEquals(3, summary.sessionCount)
     }
+
+    @Test
+    fun buildHomeHandover_keepsCrossMidnightAndActiveSleepContextVisible() {
+        val minute = 60_000L
+        val now = 1_750_000_000_000L
+        val milk = CareLog(id = 10, childId = 1, kind = CareKind.FORMULA, start = now - 50 * minute, end = now - 50 * minute, amountMl = 150)
+        val completedSleep = CareLog(id = 11, childId = 1, kind = CareKind.SLEEP, start = now - 150 * minute, end = now - 60 * minute)
+        val diaper = CareLog(id = 12, childId = 1, kind = CareKind.DIAPER, start = now - 55 * minute, end = now - 55 * minute, diaper = "WET")
+
+        // 1. 清醒态（含跨午夜场景）
+        val awake = CareQuickHelper.buildHomeHandover(
+            latestMilk = milk,
+            activeSleeps = emptyList(),
+            latestCompletedSleep = completedSleep,
+            latestDiaper = diaper,
+            nowMillis = now,
+        )
+        assertEquals("50分前", awake.milkElapsed)
+        assertEquals("已清醒", awake.wakeLabel)
+        assertEquals("1小时", awake.wakeElapsed)
+        assertEquals("55分前", awake.diaperElapsed)
+
+        // 2. 熟睡计时进行中：睡眠格显示正在睡觉，但喂奶与尿布依然完整可见不被遮挡
+        val activeSleep = CareLog(id = 13, childId = 1, kind = CareKind.SLEEP, start = now - 75 * minute, end = null)
+        val sleeping = CareQuickHelper.buildHomeHandover(
+            latestMilk = milk,
+            activeSleeps = listOf(activeSleep),
+            latestCompletedSleep = completedSleep,
+            latestDiaper = diaper,
+            nowMillis = now,
+        )
+        assertEquals("50分前", sleeping.milkElapsed)
+        assertEquals("正在睡觉", sleeping.wakeLabel)
+        assertEquals("1h15m", sleeping.wakeElapsed)
+        assertEquals("55分前", sleeping.diaperElapsed)
+
+        // 3. 有结束时间的喂奶按结束时间计算距今间隔（与历史口径一致）
+        val timedMilk = CareLog(
+            id = 14,
+            childId = 1,
+            kind = CareKind.BREAST,
+            start = now - 30 * minute,
+            end = now - 10 * minute,
+            side = "L",
+        )
+        val timedHandover = CareQuickHelper.buildHomeHandover(timedMilk, emptyList(), null, null, now)
+        assertEquals("10分前", timedHandover.milkElapsed)
+
+        // 4. 空状态优雅降级
+        val empty = CareQuickHelper.buildHomeHandover(null, emptyList(), null, null, now)
+        assertEquals("未记录", empty.milkElapsed)
+        assertEquals("未记录", empty.wakeElapsed)
+        assertEquals("未记录", empty.diaperElapsed)
+    }
 }

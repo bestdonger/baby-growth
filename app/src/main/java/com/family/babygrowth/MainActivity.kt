@@ -236,7 +236,7 @@ private fun BabyGrowthAppRoot(
     LaunchedEffect(syncConfig.isConfigured, syncConfig.autoSyncEnabled) {
         if (!syncConfig.isConfigured || !syncConfig.autoSyncEnabled) return@LaunchedEffect
         container.repo.localMutations.collectLatest {
-            delay(30_000L)
+            delay(15_000L)
             container.webDavSync.syncNow(isBackgroundAuto = true)
         }
     }
