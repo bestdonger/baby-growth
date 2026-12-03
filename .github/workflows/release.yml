@@ -78,6 +78,7 @@ jobs:
         id: artifact
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
           EXPECTED_SHA256: ${{ secrets.SIGNING_EXPECTED_SHA256 }}
         run: |
           set -euo pipefail
@@ -119,7 +120,29 @@ jobs:
 
           APK_SHA256=$(sha256sum "$OUT_APK" | awk '{print $1}')
           (cd "$OUT_DIR" && sha256sum "$APK_NAME" > "${APK_NAME}.sha256")
-          APK_SIZE_MB=$(awk "BEGIN {printf \"%.2f\", $(stat -c%s "$OUT_APK") / 1048576}")
+          APK_SIZE_BYTES=$(stat -c%s "$OUT_APK")
+          APK_SIZE_MB=$(awk "BEGIN {printf \"%.2f\", $APK_SIZE_BYTES / 1048576}")
+          PUBLISHED_AT_MS=$(($(date +%s) * 1000))
+
+          MANIFEST_PATH="$OUT_DIR/latest.json"
+          python3 - "$MANIFEST_PATH" "$VER_CODE" "$VER_NAME" "releases/$APK_NAME" "$APK_SHA256" "$APK_SIZE_BYTES" "$PUBLISHED_AT_MS" "$TAG_NAME" <<'PYEOF'
+          import json, os, sys
+          out_path, ver_code, ver_name, apk_key, sha256, size_bytes, published_at, tag_name = sys.argv[1:9]
+          notes = os.environ.get("INPUT_RELEASE_NOTES", "").strip()
+          manifest = {
+              "versionCode": int(ver_code),
+              "versionName": ver_name,
+              "apkKey": apk_key,
+              "sha256": sha256.lower(),
+              "sizeBytes": int(size_bytes),
+              "releaseNotes": notes,
+              "publishedAt": int(published_at),
+              "tagName": tag_name,
+          }
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PYEOF
 
           echo "version_name=$VER_NAME" >> "$GITHUB_OUTPUT"
           echo "version_code=$VER_CODE" >> "$GITHUB_OUTPUT"
@@ -127,6 +150,7 @@ jobs:
           echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
           echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
           echo "sha_path=${OUT_APK}.sha256" >> "$GITHUB_OUTPUT"
+          echo "manifest_path=$MANIFEST_PATH" >> "$GITHUB_OUTPUT"
           echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
           echo "apk_size_mb=$APK_SIZE_MB" >> "$GITHUB_OUTPUT"
           echo "signer_sha256=$SIGNER_SHA" >> "$GITHUB_OUTPUT"
@@ -150,6 +174,7 @@ jobs:
           files: |
             ${{ steps.artifact.outputs.apk_path }}
             ${{ steps.artifact.outputs.sha_path }}
+            ${{ steps.artifact.outputs.manifest_path }}
 
       - name: Clean up temporary keystore
         if: always()

@@ -157,6 +157,13 @@ fun AppUpdateDialogHost(manager: AppUpdateManager) {
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        if (s.routeLabel.isNotBlank()) {
+                            Text(
+                                text = "线路：${s.routeLabel}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 },
                 confirmButton = {

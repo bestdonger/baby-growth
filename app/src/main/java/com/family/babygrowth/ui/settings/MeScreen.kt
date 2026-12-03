@@ -388,9 +388,9 @@ fun MeScreen(
                     )
                     HorizontalDivider()
                     val updateSubtitle = when {
-                        updateState is AppUpdateState.Checking -> "正在从七牛云检查最新版本…"
+                        updateState is AppUpdateState.Checking -> "正在检查最新版本…"
                         latestAvailableUpdate != null -> "发现新版本 v${latestAvailableUpdate!!.versionName}，点此立即更新"
-                        else -> "当前版本 v${BuildConfig.VERSION_NAME} · 从七牛云检测并更新"
+                        else -> "当前版本 v${BuildConfig.VERSION_NAME} · 自动从 GitHub 检测并更新"
                     }
                     MenuRow(
                         title = "检查软件更新",
@@ -403,7 +403,7 @@ fun MeScreen(
                                         AppUpdateCheckOutcome.UpToDate ->
                                             snackbar.showSnackbar("当前已是最新版本 (v${BuildConfig.VERSION_NAME})")
                                         AppUpdateCheckOutcome.NotConfigured ->
-                                            snackbar.showSnackbar("请先点击顶部「家庭云同步」配置七牛云空间")
+                                            snackbar.showSnackbar("未配置可用的更新源")
                                         is AppUpdateCheckOutcome.Error ->
                                             snackbar.showSnackbar("检查更新失败：${res.message}")
                                     }

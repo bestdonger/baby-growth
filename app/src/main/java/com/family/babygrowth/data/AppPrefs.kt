@@ -167,6 +167,15 @@ class AppPrefs(context: Context) {
         sp.edit().putInt(KEY_IGNORED_UPDATE_CODE, versionCode).apply()
     }
 
+    fun lastWorkingUpdateProxy(): String = sp.getString(KEY_LAST_WORKING_UPDATE_PROXY, "") ?: ""
+
+    fun setLastWorkingUpdateProxy(prefix: String?) {
+        val ed = sp.edit()
+        if (prefix.isNullOrBlank()) ed.remove(KEY_LAST_WORKING_UPDATE_PROXY)
+        else ed.putString(KEY_LAST_WORKING_UPDATE_PROXY, prefix)
+        ed.apply()
+    }
+
     fun checkupQuestions(childKey: String): List<CheckupQuestion> {
         val raw = sp.getString("$KEY_CHECKUP_QUESTIONS_PREFIX$childKey", null) ?: return emptyList()
         return runCatching {
@@ -195,6 +204,7 @@ class AppPrefs(context: Context) {
         private const val KEY_LAST_UPDATE_PROMPT_CODE = "last_update_prompt_version_code"
         private const val KEY_CACHED_UPDATE_MANIFEST = "cached_update_manifest_json"
         private const val KEY_IGNORED_UPDATE_CODE = "ignored_update_version_code"
+        private const val KEY_LAST_WORKING_UPDATE_PROXY = "last_working_update_proxy"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_THEME_PALETTE = "theme_palette"
         private const val KEY_CHECKUP_QUESTIONS_PREFIX = "checkup_questions_v1_"
