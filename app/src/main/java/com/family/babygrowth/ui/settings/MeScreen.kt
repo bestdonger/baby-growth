@@ -585,8 +585,9 @@ fun MeScreen(
                     Text("导出时间：$exportedText", style = MaterialTheme.typography.bodySmall)
                     Text("备份类型：$modeLabel", style = MaterialTheme.typography.bodySmall)
                     Text("宝宝档案：$babiesText", style = MaterialTheme.typography.bodySmall)
+                    val videoPart = if (preview.videoCount > 0) " · 视频 ${preview.videoCount}" else ""
                     Text(
-                        text = "包含记录：照护 ${preview.careCount} · 日记 ${preview.diaryCount} · 生长 ${preview.growthCount} · 疫苗 ${preview.vaccineCount} · 就医 ${preview.medicalCount} · 乳牙 ${preview.toothCount} · 待问 ${preview.questionCount}",
+                        text = "包含记录：照护 ${preview.careCount} · 日记 ${preview.diaryCount} · 生长 ${preview.growthCount} · 疫苗 ${preview.vaccineCount} · 就医 ${preview.medicalCount} · 乳牙 ${preview.toothCount} · 待问 ${preview.questionCount}$videoPart",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Text(photoLine, style = MaterialTheme.typography.bodySmall)
@@ -933,7 +934,18 @@ fun ReminderSettingsSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Switch(checked = enabled, onCheckedChange = onToggleEnabled)
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = { on ->
+                        onToggleEnabled(on)
+                        if (on) {
+                            VaccineNotifications.ensureChannel(context)
+                            VaccineNotifications.scheduleDaily(context)
+                        } else {
+                            VaccineNotifications.cancelDaily(context)
+                        }
+                    },
+                )
             }
             if (enabled) {
                 if (channelState != VaccineChannelState.READY) {
@@ -1317,7 +1329,7 @@ internal fun WebDavConfigSheet(
 
             HorizontalDivider()
 
-            // 自动双向同步间隔（默认 10 分钟，支持自定义）
+            // 自动双向同步间隔（默认 30 分钟，支持自定义）
             Row(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
@@ -1331,7 +1343,7 @@ internal fun WebDavConfigSheet(
             }
 
             if (autoSyncEnabled) {
-                Text("同步间隔（分钟，默认 10 分钟）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("同步间隔（分钟，默认 ${WebDavConfig.DEFAULT_INTERVAL_MINUTES} 分钟）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),

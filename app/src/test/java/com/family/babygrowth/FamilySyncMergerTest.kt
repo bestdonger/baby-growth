@@ -316,4 +316,72 @@ class FamilySyncMergerTest {
         assertEquals("6月儿保（旧端补充备注）", mixedRes.merged.medical.single().title)
         assertEquals("g-link-1", mixedRes.merged.medical.single().linkedGrowthSyncId)
     }
+
+    @Test
+    fun mergeDiaryVideos_handlesConcurrentAddDeleteAndMixedV49PeerPreservation() {
+        val baby = Child(id = 1, name = "团团", gender = "F", birthDay = 20400, syncId = "c1", updatedAt = 100L)
+        val diary = DiaryEntry(id = 1, childId = 1, time = 1_750_000_000_000L, title = "翻身", content = "加油", syncId = "d1", updatedAt = 200L)
+        val v1 = com.family.babygrowth.data.db.DiaryVideo(
+            id = 1, childId = 1, diarySyncId = "d1",
+            videoPath = "videos/v1.mp4", posterPath = "videos/v1_poster.jpg",
+            durationMs = 8000L, sizeBytes = 4_000_000L, syncId = "v1", updatedAt = 210L,
+        )
+        val v2 = com.family.babygrowth.data.db.DiaryVideo(
+            id = 2, childId = 1, diarySyncId = "d1",
+            videoPath = "videos/v2.mp4", posterPath = "videos/v2_poster.jpg",
+            durationMs = 6000L, sizeBytes = 3_000_000L, syncId = "v2", updatedAt = 220L,
+        )
+        val local = emptyPayload(children = listOf(baby), diary = listOf(diary)).copy(
+            diaryVideos = listOf(v1, v2),
+            hasDiaryVideosSection = true,
+        )
+        // 1) 混版 v4.9 设备修改了同一篇日记正文（updatedAt 更高），但不知晓 diaryVideos 字段 -> 必须完整保留 v1、v2！
+        val remoteV49 = emptyPayload(
+            children = listOf(baby),
+            diary = listOf(diary.copy(content = "旧版手机补充了文字", updatedAt = 300L)),
+        ).copy(
+            diaryVideos = emptyList(),
+            hasDiaryVideosSection = false,
+        )
+        val mixed = FamilySyncMerger.merge(local, remoteV49, nowMillis = 400L)
+        assertEquals("旧版手机补充了文字", mixed.merged.diary.single().content)
+        assertEquals(listOf("v1", "v2"), mixed.merged.diaryVideos.map { it.syncId })
+
+        // 2) 另一台 v5.0 设备删除了 v2（写入 DIARY_VIDEO tombstone）并新增了 v3
+        val v3 = com.family.babygrowth.data.db.DiaryVideo(
+            id = 3, childId = 1, diarySyncId = "d1",
+            videoPath = "videos/v3.mp4", posterPath = "videos/v3_poster.jpg",
+            durationMs = 5000L, sizeBytes = 2_000_000L, syncId = "v3", updatedAt = 350L,
+        )
+        val remoteV50 = emptyPayload(
+            children = listOf(baby),
+            diary = listOf(diary),
+            tombstones = listOf(SyncTombstone(SyncTombstone.DIARY_VIDEO, "v2", 340L)),
+        ).copy(
+            diaryVideos = listOf(v1, v3),
+            hasDiaryVideosSection = true,
+        )
+        val synced = FamilySyncMerger.merge(local, remoteV50, nowMillis = 400L)
+        assertEquals(listOf("v1", "v3"), synced.merged.diaryVideos.map { it.syncId })
+
+        // 3) 若父日记 d1 被删除（DIARY tombstone），挂在 d1 下的所有视频也自动过滤清理
+        val remoteDeletedDiary = emptyPayload(
+            children = listOf(baby),
+            tombstones = listOf(SyncTombstone(SyncTombstone.DIARY, "d1", 500L)),
+        ).copy(hasDiaryVideosSection = true)
+        val afterParentDelete = FamilySyncMerger.merge(local, remoteDeletedDiary, nowMillis = 600L)
+        assertTrue(afterParentDelete.merged.diary.isEmpty())
+        assertTrue(afterParentDelete.merged.diaryVideos.isEmpty())
+
+        // 4) 若旧版 v4.9 在 t=500 删除了 d1，但离线 v5.0 在 t=550 编辑了 d1 并添加新视频 v4 -> 日记与新视频均应存活
+        val revivedDiary = diary.copy(content = "离线编辑并加视频", updatedAt = 550L)
+        val v4 = v1.copy(id = 4, syncId = "v4", videoPath = "videos/v4.mp4", posterPath = "videos/v4_poster.jpg", updatedAt = 560L)
+        val localRevived = emptyPayload(children = listOf(baby), diary = listOf(revivedDiary)).copy(
+            diaryVideos = listOf(v4),
+            hasDiaryVideosSection = true,
+        )
+        val afterRevive = FamilySyncMerger.merge(localRevived, remoteDeletedDiary, nowMillis = 600L)
+        assertEquals(1, afterRevive.merged.diary.size)
+        assertEquals(listOf("v4"), afterRevive.merged.diaryVideos.map { it.syncId })
+    }
 }

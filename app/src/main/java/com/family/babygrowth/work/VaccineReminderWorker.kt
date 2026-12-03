@@ -160,6 +160,10 @@ object VaccineNotifications {
         )
     }
 
+    fun cancelDaily(context: Context) {
+        WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+    }
+
     fun inspectChannelState(context: Context): VaccineChannelState {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED

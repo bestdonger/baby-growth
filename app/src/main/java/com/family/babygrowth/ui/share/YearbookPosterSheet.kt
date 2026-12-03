@@ -78,11 +78,13 @@ fun YearbookPosterSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val diaryFlow = remember(child.id) { container.repo.diaryWithPhotos(child.id) }
+    val videoFlow = remember(child.id) { container.repo.diaryVideos(child.id) }
     val teethFlow = remember(child.id) { container.repo.teeth(child.id) }
     val vacFlow = remember(child.id) { container.repo.vaccinations(child.id) }
     val optFlow = remember(child.id) { container.repo.vaccineOptions(child.id) }
 
     val diaryWithPhotos by diaryFlow.collectAsState(initial = null)
+    val diaryVideos by videoFlow.collectAsState(initial = emptyList())
     val teeth by teethFlow.collectAsState(initial = null)
     val vaccinations by vacFlow.collectAsState(initial = null)
     val enabledOptions by optFlow.collectAsState(initial = null)
@@ -93,8 +95,21 @@ fun YearbookPosterSheet(
     val birthDate = remember(child.birthDay) { LocalDate.ofEpochDay(child.birthDay) }
     val daysOld = remember(birthDate, today) { ChronoUnit.DAYS.between(birthDate, today).coerceAtLeast(0L) }
 
-    val autoSlots = remember(birthDate, today, diaryWithPhotos) {
-        YearbookMonthSlotPicker.buildSlots(birthDate, today, diaryWithPhotos.orEmpty())
+    val autoSlots = remember(birthDate, today, diaryWithPhotos, diaryVideos) {
+        val videosBySync = diaryVideos.groupBy { it.diarySyncId }
+        val enriched = diaryWithPhotos.orEmpty().map { (entry, photos) ->
+            if (photos.isNotEmpty() || entry.syncId.isBlank()) {
+                entry to photos
+            } else {
+                val poster = videosBySync[entry.syncId]?.firstOrNull { it.posterPath.isNotBlank() }?.posterPath
+                if (poster != null) {
+                    entry to listOf(com.family.babygrowth.data.db.Photo(ownerType = com.family.babygrowth.data.db.Photo.DIARY, ownerId = entry.id, path = poster))
+                } else {
+                    entry to photos
+                }
+            }
+        }
+        YearbookMonthSlotPicker.buildSlots(birthDate, today, enriched)
     }
 
     var headline by remember(child.id) { mutableStateOf("${child.name}的成长年鉴") }

@@ -379,6 +379,49 @@ object FamilySyncMerger {
             )
         }
 
+        // 11. 合并日记高清短视频（通过 diarySyncId 独立关联与合并，绝不因旧版 v4.9 同步日记而丢失；DIARY_VIDEO / DIARY 墓碑终结删除）
+        val videoMap = linkedMapOf<String, Pair<Pair<Long, com.family.babygrowth.data.db.DiaryVideo>?, Pair<Long, com.family.babygrowth.data.db.DiaryVideo>?>>()
+        for (v in local.diaryVideos) {
+            val (cid, ck) = localChildIdToResolved[v.childId] ?: continue
+            val k = effectiveSyncId(v.syncId, "$ck|video|${v.diarySyncId}|${v.videoPath}")
+            videoMap[k] = (cid to v) to videoMap[k]?.second
+        }
+        for (v in remote.diaryVideos) {
+            val (cid, ck) = remoteChildIdToResolved[v.childId] ?: continue
+            val k = effectiveSyncId(v.syncId, "$ck|video|${v.diarySyncId}|${v.videoPath}")
+            videoMap[k] = videoMap[k]?.first to (cid to v)
+        }
+        val survivingDiaryChildBySyncId = mergedDiary.associate { it.syncId to it.childId }
+        val videoIdAlloc = IdAllocator(local.diaryVideos.map { it.id })
+        val mergedVideos = mutableListOf<com.family.babygrowth.data.db.DiaryVideo>()
+        for ((k, pair) in videoMap.entries.sortedBy { if (it.value.first != null) 0 else 1 }) {
+            if (tombstonesMap.containsKey(SyncTombstone.DIARY_VIDEO to k)) continue
+            val (lp, rp) = pair
+            val pickRemote = rp != null && (
+                lp == null || isStrictlyPreferred(
+                    candidate = rp.second,
+                    current = lp.second,
+                    updatedAtOf = { it.updatedAt },
+                    tieBreakerOf = {
+                        Json.encodeToString(listOf(it.diarySyncId, it.videoPath, it.posterPath, it.durationMs.toString(), it.sort.toString()))
+                    },
+                )
+            )
+            val chosen = (if (pickRemote) rp else lp) ?: continue
+            // 按最终存活的父日记（及归属宝宝）判定视频归属，避免「旧端墓碑早于新端复活编辑」误删新视频
+            if (chosen.second.diarySyncId.isBlank() || survivingDiaryChildBySyncId[chosen.second.diarySyncId] != chosen.first) {
+                continue
+            }
+            val newId = videoIdAlloc.keepOrAllocate(lp?.second?.id)
+            mergedVideos.add(
+                chosen.second.copy(
+                    id = newId,
+                    childId = chosen.first,
+                    syncId = k,
+                )
+            )
+        }
+
         val mergedTombstones = tombstonesMap.entries
             .map { (k, ts) -> SyncTombstone(k.first, k.second, ts) }
             .sortedWith(compareBy({ it.entityType }, { it.syncKey }))
@@ -398,6 +441,8 @@ object FamilySyncMerger {
             teeth = mergedTeeth,
             checkupQuestions = mergedQuestions.sortedWith(compareBy({ it.childId }, { it.createdAt }, { it.id })),
             hasCheckupQuestionsSection = true,
+            diaryVideos = mergedVideos.sortedWith(compareBy({ it.childId }, { it.diarySyncId }, { it.sort }, { it.id })),
+            hasDiaryVideosSection = true,
         )
 
         val localSig = semanticSignature(local)
@@ -605,6 +650,8 @@ object FamilySyncMerger {
                 .sorted().forEach { append("E:").append(it).append('\n') }
             p.checkupQuestions.map { "${ck(it.childId)}|${it.syncId}|${it.text}|${it.checked}|${it.createdAt}|${it.updatedAt}" }
                 .sorted().forEach { append("Q:").append(it).append('\n') }
+            p.diaryVideos.map { "${ck(it.childId)}|${it.syncId}|${it.diarySyncId}|${it.videoPath}|${it.posterPath}|${it.durationMs}|${it.sort}|${it.updatedAt}" }
+                .sorted().forEach { append("W:").append(it).append('\n') }
             p.tombstones.map { "${it.entityType}|${it.syncKey}|${it.deletedAt}" }
                 .sorted().forEach { append("T:").append(it).append('\n') }
         }

@@ -1,5 +1,7 @@
 package com.family.babygrowth.ui.diary
 
+import android.net.Uri
+import android.widget.VideoView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -39,6 +41,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -46,13 +49,16 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
@@ -82,6 +88,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -111,16 +118,23 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
 import com.family.babygrowth.AppContainer
 import com.family.babygrowth.data.Formatters
 import com.family.babygrowth.data.Milestones
 import com.family.babygrowth.data.PhotoStore
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.db.DiaryEntry
+import com.family.babygrowth.data.db.DiaryVideo
 import com.family.babygrowth.data.db.Photo
+import java.io.File
 import com.family.babygrowth.ui.components.ChildSwitcherChip
 import com.family.babygrowth.ui.components.DatePickerField
 import com.family.babygrowth.ui.components.EmptyPlaceholder
@@ -182,6 +196,10 @@ fun DiaryScreen(
         } else {
             emptyList()
         }
+    }
+    val rawVideos by remember(child.id) { container.repo.diaryVideos(child.id) }.collectAsState(initial = emptyList())
+    val videosByDiarySyncId = remember(rawVideos, child.id) {
+        rawVideos.filter { it.childId == child.id }.groupBy { it.diarySyncId }
     }
 
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 }) // 0=全部日记, 1=里程碑, 2=照片墙
@@ -256,8 +274,18 @@ fun DiaryScreen(
     val displayedMilestoneEntries = remember(milestoneEntries, searchQuery, zone) {
         DiarySearchHelper.filter(milestoneEntries, searchQuery, zone)
     }
-    val wallLayout = remember(entries, child.birthDay) {
-        DiaryGalleryHelper.buildWallLayout(entries, child.birthDay)
+    val totalMediaCount = remember(entries, videosByDiarySyncId) {
+        entries.sumOf { (entry, photos) ->
+            photos.size + if (entry.syncId.isNotBlank()) videosByDiarySyncId[entry.syncId].orEmpty().size else 0
+        }
+    }
+    val shouldBuildWall = selectedTab == 2 || viewerSession?.source == ViewerSource.WALL
+    val wallLayout = remember(shouldBuildWall, entries, videosByDiarySyncId, child.birthDay) {
+        if (shouldBuildWall) {
+            DiaryGalleryHelper.buildWallLayout(entries, child.birthDay, videosByDiarySyncId = videosByDiarySyncId)
+        } else {
+            WallLayout(emptyList(), emptyList(), emptyMap(), emptyList())
+        }
     }
 
     // 照片墙底部「看原日记」切换回日记 Tab 后等待搜索清空且数据就绪并校验 syncId 定位
@@ -340,21 +368,21 @@ fun DiaryScreen(
                     }
                     Box {
                         TextButton(onClick = { showKeepsakeMenu = true }) {
-                            Text("制作海报", fontWeight = FontWeight.SemiBold)
+                            Text("纪念", fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
-                        androidx.compose.material3.DropdownMenu(
+                        DropdownMenu(
                             expanded = showKeepsakeMenu,
                             onDismissRequest = { showKeepsakeMenu = false },
                         ) {
-                            androidx.compose.material3.DropdownMenuItem(
-                                text = { Text("成长年鉴高清长图（0–12月）") },
+                            DropdownMenuItem(
+                                text = { Text("年度成长海报（0–12月）") },
                                 onClick = {
                                     showKeepsakeMenu = false
                                     onOpenYearbook()
                                 },
                             )
-                            androidx.compose.material3.DropdownMenuItem(
-                                text = { Text("生成宝宝成长纪念卡") },
+                            DropdownMenuItem(
+                                text = { Text("分享卡片") },
                                 onClick = {
                                     showKeepsakeMenu = false
                                     onOpenShareCard()
@@ -407,7 +435,7 @@ fun DiaryScreen(
                         }
                         scope.launch { pagerState.animateScrollToPage(2) }
                     },
-                    text = { Text("照片墙 (${wallLayout.photos.size})") },
+                    text = { Text("照片墙 ($totalMediaCount)", maxLines = 1) },
                 )
             }
 
@@ -551,12 +579,53 @@ fun DiaryScreen(
                                                         }
                                                     },
                                             ) {
-                                                AsyncImage(
-                                                    model = container.photoStore.fileOfOrNull(item.path),
-                                                    contentDescription = item.caption,
-                                                    contentScale = ContentScale.Crop,
-                                                    modifier = Modifier.fillMaxSize(),
-                                                )
+                                                val posterFile = container.photoStore.fileOfOrNull(item.path)
+                                                if (posterFile != null) {
+                                                    val wallCtx = LocalContext.current
+                                                    AsyncImage(
+                                                        model = remember(posterFile) {
+                                                            ImageRequest.Builder(wallCtx)
+                                                                .data(posterFile)
+                                                                .size(360)
+                                                                .build()
+                                                        },
+                                                        contentDescription = item.caption,
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier.fillMaxSize(),
+                                                    )
+                                                } else {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .background(Color(0xFF1F242D)),
+                                                        contentAlignment = Alignment.Center,
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.PlayArrow,
+                                                            contentDescription = null,
+                                                            tint = Color.White.copy(alpha = 0.8f),
+                                                            modifier = Modifier.size(28.dp),
+                                                        )
+                                                    }
+                                                }
+                                                if (item.isVideo) {
+                                                    val sec = (item.durationMs / 1000L).coerceAtLeast(1L)
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .align(Alignment.TopStart)
+                                                            .padding(4.dp)
+                                                            .clip(RoundedCornerShape(6.dp))
+                                                            .background(Color.Black.copy(alpha = 0.62f))
+                                                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                                                    ) {
+                                                        Text(
+                                                            text = "▶ %d:%02d".format(sec / 60L, sec % 60L),
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = Color.White,
+                                                            maxLines = 1,
+                                                        )
+                                                    }
+                                                }
                                                 Box(
                                                     modifier = Modifier
                                                         .align(Alignment.BottomEnd)
@@ -638,6 +707,10 @@ fun DiaryScreen(
                         }
                     } else {
                         items(filtered, key = { it.first.id }) { (entry, photos) ->
+                            val entryVideos = if (entry.syncId.isNotBlank()) videosByDiarySyncId[entry.syncId].orEmpty() else emptyList()
+                            val entryGallery = remember(entry, photos, entryVideos, child.birthDay) {
+                                DiaryGalleryHelper.buildEntryGallery(entry, photos, child.birthDay, videos = entryVideos)
+                            }
                             val isCardHighlighted = highlightedEntryId == entry.id
                             val cardBorder by animateColorAsState(
                                 targetValue = if (isCardHighlighted) MaterialTheme.colorScheme.primary else Color.Transparent,
@@ -646,7 +719,7 @@ fun DiaryScreen(
                             DiaryCard(
                                 child = child,
                                 entry = entry,
-                                photos = photos,
+                                galleryItems = entryGallery,
                                 photoStore = container.photoStore,
                                 highlightBorderColor = cardBorder,
                                 onClick = {
@@ -654,11 +727,10 @@ fun DiaryScreen(
                                     showEditor = true
                                 },
                                 onPhotoClick = { photoIndex ->
-                                    val gallery = DiaryGalleryHelper.buildEntryGallery(entry, photos, child.birthDay)
-                                    if (gallery.isNotEmpty()) {
+                                    if (entryGallery.isNotEmpty()) {
                                         viewerSession = PhotoViewerSession(
-                                            photos = gallery,
-                                            initialIndex = photoIndex.coerceIn(0, gallery.lastIndex),
+                                            photos = entryGallery,
+                                            initialIndex = photoIndex.coerceIn(0, entryGallery.lastIndex),
                                             source = if (isMilestoneTab) ViewerSource.MILESTONE_CARD else ViewerSource.DIARY_CARD,
                                         )
                                     }
@@ -677,11 +749,13 @@ fun DiaryScreen(
     // 删除日记二次确认弹窗
     deletingEntry?.let { (entry, photos) ->
         val dateStr = Formatters.date(Instant.ofEpochMilli(entry.time).atZone(ZoneId.systemDefault()).toLocalDate())
+        val entryVideoCount = if (entry.syncId.isNotBlank()) videosByDiarySyncId[entry.syncId].orEmpty().size else 0
         val summaryParts = buildList {
             add(dateStr)
             if (entry.title.isNotBlank()) add("「${entry.title}」")
             else if (!entry.milestone.isNullOrBlank()) add("★ ${entry.milestone}")
             if (photos.isNotEmpty()) add("含 ${photos.size} 张照片")
+            if (entryVideoCount > 0) add("含 $entryVideoCount 段视频")
         }
         AlertDialog(
             onDismissRequest = { deletingEntry = null },
@@ -729,10 +803,14 @@ fun DiaryScreen(
     }
 
     if (showEditor) {
+        val editingVideos = editing?.first?.syncId?.takeIf { it.isNotBlank() }
+            ?.let { videosByDiarySyncId[it].orEmpty() }
+            .orEmpty()
         DiaryEditorSheet(
             childId = child.id,
             childBirthDay = child.birthDay,
             initial = editing,
+            initialVideos = editingVideos,
             prefillMilestone = if (editing == null) prefillMilestone else "",
             allChildEntries = entries.map { it.first },
             photoStore = container.photoStore,
@@ -742,8 +820,8 @@ fun DiaryScreen(
                 editing = null
                 prefillMilestone = ""
             },
-            onSave = { entry, paths ->
-                container.repo.saveDiary(entry, paths)
+            onSave = { entry, paths, addedVideos, removedVideoSyncIds ->
+                container.repo.saveDiary(entry, paths, addedVideos = addedVideos, removedVideoSyncIds = removedVideoSyncIds)
             },
             onSaveSucceeded = {
                 showEditor = false
@@ -880,17 +958,26 @@ private fun DiaryPhotoViewerDialog(
                 modifier = Modifier.fillMaxSize(),
             ) { page ->
                 val item = session.photos[page]
-                ZoomablePhotoPage(
-                    item = item,
-                    photoStore = photoStore,
-                    isCurrentPage = pagerState.currentPage == page,
-                    onZoomedChanged = { zoomed ->
-                        if (pagerState.currentPage == page) {
-                            activePageZoomed = zoomed
-                        }
-                    },
-                    onSingleTap = { showOverlay = !showOverlay },
-                )
+                if (item.isVideo) {
+                    FullscreenVideoPlayerPage(
+                        item = item,
+                        photoStore = photoStore,
+                        isCurrentPage = pagerState.currentPage == page,
+                        onSingleTap = { showOverlay = !showOverlay },
+                    )
+                } else {
+                    ZoomablePhotoPage(
+                        item = item,
+                        photoStore = photoStore,
+                        isCurrentPage = pagerState.currentPage == page,
+                        onZoomedChanged = { zoomed ->
+                            if (pagerState.currentPage == page) {
+                                activePageZoomed = zoomed
+                            }
+                        },
+                        onSingleTap = { showOverlay = !showOverlay },
+                    )
+                }
             }
 
             // 顶部信息栏：页码 + 关闭按钮
@@ -1129,10 +1216,201 @@ private fun ZoomablePhotoPage(
 }
 
 @Composable
+private fun FullscreenVideoPlayerPage(
+    item: DiaryGalleryPhoto,
+    photoStore: PhotoStore,
+    isCurrentPage: Boolean,
+    onSingleTap: () -> Unit,
+) {
+    val videoFile: File? = remember(item.videoPath) {
+        item.videoPath?.let { photoStore.fileOfOrNull(it) }?.takeIf { it.exists() && it.isFile && it.length() > 0L }
+    }
+    val posterFile: File? = remember(item.path) {
+        item.path.takeIf { it.isNotBlank() }?.let { photoStore.fileOfOrNull(it) }?.takeIf { it.exists() && it.isFile }
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val latestIsCurrentPage by rememberUpdatedState(isCurrentPage)
+    var videoViewRef by remember(item.identity) { mutableStateOf<VideoView?>(null) }
+    var isPrepared by remember(item.identity) { mutableStateOf(false) }
+    var isPlaying by remember(item.identity) { mutableStateOf(false) }
+    var playbackError by remember(item.identity) { mutableStateOf(false) }
+    var positionMs by remember(item.identity) { mutableIntStateOf(0) }
+    var durationMs by remember(item.identity) { mutableIntStateOf(item.durationMs.toInt().coerceAtLeast(0)) }
+
+    // 切走页面时自动暂停，切回当前页且处于前台时按需恢复
+    LaunchedEffect(isCurrentPage, isPrepared, videoViewRef) {
+        val vv = videoViewRef ?: return@LaunchedEffect
+        if (!isCurrentPage) {
+            if (vv.isPlaying) {
+                vv.pause()
+            }
+            isPlaying = false
+        } else if (
+            isPrepared &&
+            !playbackError &&
+            !vv.isPlaying &&
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        ) {
+            vv.start()
+            isPlaying = true
+        }
+    }
+
+    // 播放中每 250ms 刷新进度文本（仅限本播放器子组件，不触发外层重组）
+    LaunchedEffect(isPlaying, isCurrentPage, videoViewRef) {
+        while (isPlaying && isCurrentPage) {
+            val vv = videoViewRef ?: break
+            positionMs = runCatching { vv.currentPosition }.getOrDefault(positionMs)
+            val d = runCatching { vv.duration }.getOrDefault(durationMs)
+            if (d > 0) durationMs = d
+            delay(250L)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, videoViewRef) {
+        val capturedView = videoViewRef
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                capturedView?.let { vv ->
+                    if (vv.isPlaying) vv.pause()
+                }
+                isPlaying = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            runCatching { capturedView?.stopPlayback() }
+        }
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .clickable { onSingleTap() },
+    ) {
+        if (videoFile == null || playbackError) {
+            if (posterFile != null) {
+                AsyncImage(
+                    model = posterFile,
+                    contentDescription = item.caption,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color.Black.copy(alpha = 0.72f),
+            ) {
+                Text(
+                    text = if (playbackError) "视频暂无法播放，请检查格式" else "高清视频待云端同步下载",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                )
+            }
+        } else {
+            AndroidView(
+                factory = { ctx ->
+                    VideoView(ctx).apply {
+                        setVideoURI(Uri.fromFile(videoFile))
+                        setOnPreparedListener { mp ->
+                            mp.isLooping = true
+                            val d = mp.duration.coerceAtLeast(0)
+                            if (d > 0) durationMs = d
+                            isPrepared = true
+                            if (latestIsCurrentPage && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                                start()
+                                isPlaying = true
+                            }
+                        }
+                        setOnErrorListener { _, _, _ ->
+                            playbackError = true
+                            isPlaying = false
+                            true
+                        }
+                        setOnCompletionListener {
+                            isPlaying = false
+                        }
+                        videoViewRef = this
+                    }
+                },
+                onRelease = { view ->
+                    runCatching { view.stopPlayback() }
+                    if (videoViewRef === view) videoViewRef = null
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+            if (!isPrepared && posterFile != null) {
+                AsyncImage(
+                    model = posterFile,
+                    contentDescription = item.caption,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            // 中央播放/暂停切换按钮
+            Box(
+                modifier = Modifier
+                    .size(64.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = if (isPlaying) 0.28f else 0.58f))
+                    .clickable {
+                        val vv = videoViewRef ?: return@clickable
+                        if (!isPrepared) return@clickable
+                        if (vv.isPlaying) {
+                            vv.pause()
+                            isPlaying = false
+                        } else {
+                            vv.start()
+                            isPlaying = true
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isPlaying) {
+                    Text(
+                        text = "❚❚",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White.copy(alpha = 0.85f),
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = "播放视频",
+                        tint = Color.White,
+                        modifier = Modifier.size(36.dp),
+                    )
+                }
+            }
+            // 底部进度时间胶囊（避开父级底部 caption 栏）
+            val curSec = (positionMs / 1000).coerceAtLeast(0)
+            val totalSec = (durationMs / 1000).coerceAtLeast(1)
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = Color.Black.copy(alpha = 0.56f),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 78.dp),
+            ) {
+                Text(
+                    text = "%d:%02d / %d:%02d".format(curSec / 60, curSec % 60, totalSec / 60, totalSec % 60),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun DiaryCard(
     child: Child,
     entry: DiaryEntry,
-    photos: List<Photo>,
+    galleryItems: List<DiaryGalleryPhoto>,
     photoStore: PhotoStore,
     highlightBorderColor: Color,
     onClick: () -> Unit,
@@ -1140,9 +1418,10 @@ private fun DiaryCard(
     onDelete: () -> Unit,
 ) {
     val entryDate = Instant.ofEpochMilli(entry.time).atZone(ZoneId.systemDefault()).toLocalDate()
+    var menuExpanded by remember { mutableStateOf(false) }
     Card(
         onClick = onClick,
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = if (highlightBorderColor != Color.Transparent) {
             BorderStroke(2.dp, highlightBorderColor)
@@ -1151,7 +1430,7 @@ private fun DiaryCard(
         },
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
@@ -1163,33 +1442,69 @@ private fun DiaryCard(
                             Formatters.date(entryDate),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
                         )
                         Text(
                             Formatters.ageText(child.birthDay, entryDate),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
                 if (!entry.milestone.isNullOrBlank()) {
                     StatusBadge(text = "★ ${entry.milestone}", fg = AppTheme.colors.brandText, bg = AppTheme.colors.brandContainer)
                 }
-                IconButton(onClick = onDelete) {
-                    Icon(Icons.Default.Delete, contentDescription = "删除", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Box {
+                    IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = Icons.Default.MoreVert,
+                            contentDescription = "更多操作",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("编辑日记") },
+                            onClick = {
+                                menuExpanded = false
+                                onClick()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("删除日记", color = MaterialTheme.colorScheme.error) },
+                            onClick = {
+                                menuExpanded = false
+                                onDelete()
+                            },
+                        )
+                    }
                 }
             }
 
             if (entry.title.isNotBlank()) {
-                Text(entry.title, style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = entry.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
             if (entry.content.isNotBlank()) {
-                Text(entry.content, style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    text = entry.content,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
+                )
             }
-            if (photos.isNotEmpty()) {
-                DiaryPhotoGrid(
-                    paths = photos.map { it.path },
+            if (galleryItems.isNotEmpty()) {
+                DiaryMediaGrid(
+                    items = galleryItems,
                     photoStore = photoStore,
-                    onPhotoClick = onPhotoClick,
+                    onMediaClick = onPhotoClick,
                 )
             }
         }
@@ -1197,25 +1512,109 @@ private fun DiaryCard(
 }
 
 @Composable
-private fun DiaryPhotoGrid(
-    paths: List<String>,
+private fun DiaryMediaTile(
+    item: DiaryGalleryPhoto,
     photoStore: PhotoStore,
-    onPhotoClick: (Int) -> Unit,
+    decodeWidth: Int,
+    decodeHeight: Int,
+    modifier: Modifier,
+    onClick: () -> Unit,
+    overflowCount: Int = 0,
 ) {
-    if (paths.isEmpty()) return
-    when (paths.size) {
-        1 -> {
-            val p = paths.first()
+    val ctx = LocalContext.current
+    val mediaFile = remember(item.path) { photoStore.fileOfOrNull(item.path) }
+    Box(
+        modifier = modifier.clickable(onClick = onClick),
+    ) {
+        if (mediaFile != null) {
             AsyncImage(
-                model = photoStore.fileOfOrNull(p),
-                contentDescription = "日记照片",
+                model = remember(mediaFile, decodeWidth, decodeHeight) {
+                    ImageRequest.Builder(ctx)
+                        .data(mediaFile)
+                        .size(decodeWidth, decodeHeight)
+                        .build()
+                },
+                contentDescription = if (item.isVideo) "日记视频" else "日记照片",
                 contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Box(
                 modifier = Modifier
-                    .widthIn(max = 260.dp)
+                    .fillMaxSize()
+                    .background(Color(0xFF1F242D)),
+            )
+        }
+        if (item.isVideo && overflowCount <= 0) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.52f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PlayArrow,
+                    contentDescription = "播放视频",
+                    tint = Color.White,
+                    modifier = Modifier.size(24.dp),
+                )
+            }
+            val sec = (item.durationMs / 1000L).coerceAtLeast(1L)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = "▶ %d:%02d".format(sec / 60L, sec % 60L),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    maxLines = 1,
+                )
+            }
+        }
+        if (overflowCount > 0) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.55f)),
+            ) {
+                Text(
+                    text = "+$overflowCount",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiaryMediaGrid(
+    items: List<DiaryGalleryPhoto>,
+    photoStore: PhotoStore,
+    onMediaClick: (Int) -> Unit,
+) {
+    if (items.isEmpty()) return
+    when (items.size) {
+        1 -> {
+            DiaryMediaTile(
+                item = items.first(),
+                photoStore = photoStore,
+                decodeWidth = 960,
+                decodeHeight = 600,
+                modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(4f / 3f)
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable { onPhotoClick(0) },
+                    .aspectRatio(16f / 10f)
+                    .clip(RoundedCornerShape(16.dp)),
+                onClick = { onMediaClick(0) },
             )
         }
 
@@ -1224,16 +1623,17 @@ private fun DiaryPhotoGrid(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                paths.forEachIndexed { idx, p ->
-                    AsyncImage(
-                        model = photoStore.fileOfOrNull(p),
-                        contentDescription = "日记照片",
-                        contentScale = ContentScale.Crop,
+                items.forEachIndexed { idx, item ->
+                    DiaryMediaTile(
+                        item = item,
+                        photoStore = photoStore,
+                        decodeWidth = 540,
+                        decodeHeight = 405,
                         modifier = Modifier
                             .weight(1f)
-                            .aspectRatio(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { onPhotoClick(idx) },
+                            .aspectRatio(4f / 3f)
+                            .clip(RoundedCornerShape(12.dp)),
+                        onClick = { onMediaClick(idx) },
                     )
                 }
             }
@@ -1242,24 +1642,25 @@ private fun DiaryPhotoGrid(
         4 -> {
             Column(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.widthIn(max = 280.dp).fillMaxWidth(),
+                modifier = Modifier.widthIn(max = 300.dp).fillMaxWidth(),
             ) {
-                paths.chunked(2).forEachIndexed { rowIdx, row ->
+                items.chunked(2).forEachIndexed { rowIdx, row ->
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        row.forEachIndexed { colIdx, p ->
+                        row.forEachIndexed { colIdx, item ->
                             val idx = rowIdx * 2 + colIdx
-                            AsyncImage(
-                                model = photoStore.fileOfOrNull(p),
-                                contentDescription = "日记照片",
-                                contentScale = ContentScale.Crop,
+                            DiaryMediaTile(
+                                item = item,
+                                photoStore = photoStore,
+                                decodeWidth = 420,
+                                decodeHeight = 420,
                                 modifier = Modifier
                                     .weight(1f)
                                     .aspectRatio(1f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable { onPhotoClick(idx) },
+                                    .clip(RoundedCornerShape(12.dp)),
+                                onClick = { onMediaClick(idx) },
                             )
                         }
                     }
@@ -1268,8 +1669,8 @@ private fun DiaryPhotoGrid(
         }
 
         else -> {
-            val shown = paths.take(9)
-            val extraCount = paths.size - shown.size
+            val shown = items.take(9)
+            val extraCount = items.size - shown.size
             Column(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.fillMaxWidth(),
@@ -1279,38 +1680,21 @@ private fun DiaryPhotoGrid(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        row.forEachIndexed { colIdx, p ->
+                        row.forEachIndexed { colIdx, item ->
                             val idx = rowIdx * 3 + colIdx
                             val isLastOverflow = extraCount > 0 && rowIdx == 2 && colIdx == 2
-                            Box(
+                            DiaryMediaTile(
+                                item = item,
+                                photoStore = photoStore,
+                                decodeWidth = 360,
+                                decodeHeight = 360,
                                 modifier = Modifier
                                     .weight(1f)
                                     .aspectRatio(1f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable { onPhotoClick(idx) },
-                            ) {
-                                AsyncImage(
-                                    model = photoStore.fileOfOrNull(p),
-                                    contentDescription = "日记照片",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                                if (isLastOverflow) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .background(Color.Black.copy(alpha = 0.55f)),
-                                    ) {
-                                        Text(
-                                            text = "+$extraCount",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = Color.White,
-                                        )
-                                    }
-                                }
-                            }
+                                    .clip(RoundedCornerShape(10.dp)),
+                                onClick = { onMediaClick(idx) },
+                                overflowCount = if (isLastOverflow) extraCount else 0,
+                            )
                         }
                         repeat(3 - row.size) {
                             Spacer(Modifier.weight(1f))
@@ -1328,12 +1712,13 @@ private fun DiaryEditorSheet(
     childId: Long,
     childBirthDay: Long,
     initial: Pair<DiaryEntry, List<Photo>>?,
+    initialVideos: List<DiaryVideo> = emptyList(),
     prefillMilestone: String = "",
     allChildEntries: List<DiaryEntry> = emptyList(),
     photoStore: PhotoStore,
     onCleanupDraftPhotos: (List<String>) -> Unit,
     onDismiss: () -> Unit,
-    onSave: suspend (DiaryEntry, List<String>) -> Boolean,
+    onSave: suspend (DiaryEntry, List<String>, List<DiaryVideo>, Set<String>) -> Boolean,
     onSaveSucceeded: () -> Unit,
 ) {
     val initialDate = remember(initial) {
@@ -1347,6 +1732,8 @@ private fun DiaryEditorSheet(
         initial?.first?.milestone ?: prefillMilestone
     }
     val initialPhotos = remember(initial) { initial?.second?.map { it.path } ?: emptyList() }
+    val initialVideoList = remember(initial) { initialVideos }
+    val initialVideoSyncIds = remember(initial) { initialVideos.map { it.syncId }.filter { it.isNotBlank() }.toSet() }
 
     var date by remember(initial) { mutableStateOf(initialDate) }
     var title by remember(initial) { mutableStateOf(initialTitle) }
@@ -1354,6 +1741,8 @@ private fun DiaryEditorSheet(
     var milestone by remember(initial, prefillMilestone) { mutableStateOf(initialMilestone) }
     var showMilestonePicker by remember(initial) { mutableStateOf(false) }
     var photoPaths by remember(initial) { mutableStateOf(initialPhotos) }
+    var videoDrafts by remember(initial) { mutableStateOf(initialVideoList) }
+    var explicitlyRemovedVideoSyncIds by remember(initial) { mutableStateOf<Set<String>>(emptySet()) }
 
     val draftAdded = remember(initial) { mutableSetOf<String>() }
     var savedSuccessfully by remember(initial) { mutableStateOf(false) }
@@ -1376,7 +1765,7 @@ private fun DiaryEditorSheet(
         currentMilestone = milestone,
         initialPhotos = initialPhotos,
         currentPhotos = photoPaths,
-    )
+    ) || videoDrafts != initialVideoList
 
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
@@ -1437,37 +1826,71 @@ private fun DiaryEditorSheet(
             importingPhotos = true
             importNotice = null
             saveError = null
-            val imported = mutableListOf<String>()
-            var failedCount = 0
+            val importedPhotos = mutableListOf<String>()
+            val importedVideos = mutableListOf<DiaryVideo>()
+            val importedDraftPaths = java.util.Collections.synchronizedList(mutableListOf<String>())
+            var failedPhotoCount = 0
+            var failedVideoCount = 0
             var committedBatch = false
             try {
                 for (uri in cappedUris) {
-                    val path = photoStore.importFromUri(uri)
-                    if (path == null) {
-                        failedCount++
+                    if (photoStore.isVideoUri(uri)) {
+                        val draft = photoStore.importVideoFromUri(uri) { vPath, pPath ->
+                            importedDraftPaths.add(vPath)
+                            if (pPath.isNotBlank()) importedDraftPaths.add(pPath)
+                        }
+                        if (draft == null) {
+                            failedVideoCount++
+                        } else {
+                            importedVideos.add(
+                                DiaryVideo(
+                                    childId = childId,
+                                    diarySyncId = initial?.first?.syncId ?: "",
+                                    videoPath = draft.videoPath,
+                                    posterPath = draft.posterPath,
+                                    durationMs = draft.durationMs,
+                                    sizeBytes = draft.sizeBytes,
+                                    sha256 = draft.sha256,
+                                    mimeType = draft.mimeType,
+                                    syncId = draft.syncId,
+                                )
+                            )
+                        }
                     } else {
-                        imported.add(path)
+                        val path = photoStore.importFromUri(uri)
+                        if (path == null) {
+                            failedPhotoCount++
+                        } else {
+                            importedPhotos.add(path)
+                            importedDraftPaths.add(path)
+                        }
                     }
                 }
                 if (isActive) {
-                    draftAdded.addAll(imported)
-                    photoPaths = photoPaths + imported
+                    draftAdded.addAll(importedDraftPaths)
+                    if (importedPhotos.isNotEmpty()) photoPaths = photoPaths + importedPhotos
+                    if (importedVideos.isNotEmpty()) videoDrafts = videoDrafts + importedVideos
                     committedBatch = true
-                    val extraNote = if (skippedExtra > 0) "（单次最多导入 $maxPerBatch 张，已忽略多余 $skippedExtra 张）" else ""
+                    val addedCount = importedPhotos.size + importedVideos.size
+                    val extraNote = if (skippedExtra > 0) "（单次最多导入 $maxPerBatch 项，已忽略多余 $skippedExtra 项）" else ""
                     importNotice = when {
-                        failedCount > 0 && imported.isNotEmpty() ->
-                            "已添加 ${imported.size} 张，${failedCount} 张导入失败（文件可能损坏或过大）$extraNote"
-                        failedCount > 0 ->
-                            "所选 ${failedCount} 张照片导入失败，请重试$extraNote"
+                        failedVideoCount > 0 && addedCount > 0 ->
+                            "已添加 $addedCount 项；$failedVideoCount 段视频超过 80MB 或无法读取$extraNote"
+                        failedVideoCount > 0 ->
+                            "视频超过 80MB 或无法读取，请裁剪后重试$extraNote"
+                        failedPhotoCount > 0 && addedCount > 0 ->
+                            "已添加 $addedCount 项，$failedPhotoCount 张照片导入失败$extraNote"
+                        failedPhotoCount > 0 ->
+                            "所选 $failedPhotoCount 张照片导入失败，请重试$extraNote"
                         skippedExtra > 0 ->
-                            "已添加 ${imported.size} 张$extraNote"
+                            "已添加 $addedCount 项$extraNote"
                         else -> null
                     }
                 }
             } finally {
-                if (!committedBatch && imported.isNotEmpty()) {
-                    val leftover = imported.toList()
-                    imported.clear()
+                if (!committedBatch && importedDraftPaths.isNotEmpty()) {
+                    val leftover = importedDraftPaths.toList()
+                    importedDraftPaths.clear()
                     withContext(NonCancellable) {
                         onCleanupDraftPhotos(leftover)
                     }
@@ -1486,10 +1909,10 @@ private fun DiaryEditorSheet(
     val photoPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) {
-        if (PhotoLibraryPermissionHelper.hasAnyReadAccess(editorContext)) {
+        if (PhotoLibraryPermissionHelper.hasAnyReadAccess(editorContext, includeVideo = true)) {
             showSlidePhotoSheet = true
         } else {
-            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
         }
     }
 
@@ -1597,7 +2020,13 @@ private fun DiaryEditorSheet(
             )
 
             Text(
-                if (importingPhotos) "照片（正在导入，请稍候…）" else "照片（${photoPaths.size}张）",
+                if (importingPhotos) {
+                    "照片与视频（正在原画导入，请稍候…）"
+                } else if (videoDrafts.isNotEmpty()) {
+                    "照片与视频（${photoPaths.size} 张照片 · ${videoDrafts.size} 段视频）"
+                } else {
+                    "照片与视频（${photoPaths.size} 张，支持原画短视频 ≤80MB）"
+                },
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1610,14 +2039,86 @@ private fun DiaryEditorSheet(
                 },
                 onAddClick = if (isSaving || importingPhotos) null else {
                     {
-                        if (PhotoLibraryPermissionHelper.hasAnyReadAccess(editorContext)) {
+                        if (PhotoLibraryPermissionHelper.hasAnyReadAccess(editorContext, includeVideo = true)) {
                             showSlidePhotoSheet = true
                         } else {
-                            photoPermLauncher.launch(PhotoLibraryPermissionHelper.requiredPermissions())
+                            photoPermLauncher.launch(PhotoLibraryPermissionHelper.requiredPermissions(includeVideo = true))
                         }
                     }
                 },
             )
+            if (videoDrafts.isNotEmpty()) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    items(videoDrafts, key = { it.syncId.ifBlank { it.videoPath } }) { vid ->
+                        val posterFile = remember(vid.posterPath) {
+                            vid.posterPath.takeIf { it.isNotBlank() }?.let { photoStore.fileOfOrNull(it) }
+                        }
+                        val sec = (vid.durationMs / 1000L).coerceAtLeast(1L)
+                        val sizeMb = vid.sizeBytes / (1024.0 * 1024.0)
+                        Box(
+                            modifier = Modifier
+                                .size(width = 112.dp, height = 84.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xFF1F242D)),
+                        ) {
+                            if (posterFile != null) {
+                                AsyncImage(
+                                    model = posterFile,
+                                    contentDescription = "视频封面",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(4.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color.Black.copy(alpha = 0.68f))
+                                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = "▶ %d:%02d · %.1fM".format(sec / 60L, sec % 60L, sizeMb),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                )
+                            }
+                            if (!isSaving && !importingPhotos) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(4.dp)
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.65f))
+                                        .clickable {
+                                            videoDrafts = videoDrafts.filterNot { it == vid }
+                                            if (vid.syncId.isNotBlank() && vid.syncId in initialVideoSyncIds) {
+                                                explicitlyRemovedVideoSyncIds = explicitlyRemovedVideoSyncIds + vid.syncId
+                                            }
+                                            val toClean = mutableListOf<String>()
+                                            if (draftAdded.remove(vid.videoPath)) toClean.add(vid.videoPath)
+                                            if (vid.posterPath.isNotBlank() && draftAdded.remove(vid.posterPath)) toClean.add(vid.posterPath)
+                                            if (toClean.isNotEmpty()) onCleanupDraftPhotos(toClean)
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "移除视频",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             importNotice?.let { notice ->
                 Text(
@@ -1653,10 +2154,14 @@ private fun DiaryEditorSheet(
                         syncId = initial?.first?.syncId ?: "",
                     )
                     val pathsSnapshot = photoPaths
+                    val addedVideosSnapshot = videoDrafts.filter { it.syncId.isBlank() || it.syncId !in initialVideoSyncIds }
+                    val removedVideoSyncIdsSnapshot = explicitlyRemovedVideoSyncIds
                     editorScope.launch {
                         val saveJob = coroutineContext[Job]
                         val ok = withContext(NonCancellable) {
-                            val saved = runCatching { onSave(entry, pathsSnapshot) }.getOrDefault(false)
+                            val saved = runCatching {
+                                onSave(entry, pathsSnapshot, addedVideosSnapshot, removedVideoSyncIdsSnapshot)
+                            }.getOrDefault(false)
                             if (!saved && saveJob?.isActive != true) {
                                 onCleanupDraftPhotos(draftSnapshot)
                             }
@@ -1679,7 +2184,7 @@ private fun DiaryEditorSheet(
                     }
                 },
                 enabled = !isSaving && !importingPhotos &&
-                    (title.isNotBlank() || content.isNotBlank() || milestone.isNotBlank() || photoPaths.isNotEmpty()),
+                    (title.isNotBlank() || content.isNotBlank() || milestone.isNotBlank() || photoPaths.isNotEmpty() || videoDrafts.isNotEmpty()),
                 modifier = Modifier.fillMaxWidth().height(48.dp),
                 shape = RoundedCornerShape(12.dp),
             ) {
@@ -1722,13 +2227,14 @@ private fun DiaryEditorSheet(
     if (showSlidePhotoSheet) {
         SlideSelectPhotoSheet(
             maxSelection = 9,
+            allowVideos = true,
             onConfirm = { uris ->
                 showSlidePhotoSheet = false
                 importSelectedUris(uris)
             },
             onOpenSystemPicker = {
                 showSlidePhotoSheet = false
-                picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
             },
             onDismiss = { showSlidePhotoSheet = false },
         )

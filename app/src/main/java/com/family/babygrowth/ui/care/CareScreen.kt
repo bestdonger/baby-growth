@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -72,6 +73,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -307,25 +309,17 @@ fun CareScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(activeSleepTimers.size) {
-        nowMillis = System.currentTimeMillis()
-        if (activeSleepTimers.isNotEmpty()) {
-            while (true) {
-                delay(1000)
-                nowMillis = System.currentTimeMillis()
-            }
-        } else {
-            // 无活跃计时器时在 08:00 夜间结算边界与 00:00 跨日边界自动刷新时钟，避免「统计中」停滞
-            while (true) {
-                val cur = System.currentTimeMillis()
-                nowMillis = cur
-                val zdt = Instant.ofEpochMilli(cur).atZone(zone)
-                val todayEight = CareAnalytics.localClockToEpochMillis(zdt.toLocalDate(), CareAnalytics.NIGHT_END_HOUR, 0, zone)
-                val nextMidnight = zdt.toLocalDate().plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
-                val nextTarget = if (cur < todayEight) todayEight else nextMidnight
-                val waitMs = (nextTarget - cur + 500L).coerceIn(1_000L, 60_000L * 15L)
-                delay(waitMs)
-            }
+    LaunchedEffect(Unit) {
+        // 仅在 08:00 夜间结算边界与 00:00 跨日边界自动刷新时钟，避免活跃计时器每秒触发整页 CareScreen 重组
+        while (true) {
+            val cur = System.currentTimeMillis()
+            nowMillis = cur
+            val zdt = Instant.ofEpochMilli(cur).atZone(zone)
+            val todayEight = CareAnalytics.localClockToEpochMillis(zdt.toLocalDate(), CareAnalytics.NIGHT_END_HOUR, 0, zone)
+            val nextMidnight = zdt.toLocalDate().plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+            val nextTarget = if (cur < todayEight) todayEight else nextMidnight
+            val waitMs = (nextTarget - cur + 500L).coerceIn(1_000L, 60_000L * 15L)
+            delay(waitMs)
         }
     }
 
@@ -367,10 +361,9 @@ fun CareScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.fillMaxSize().padding(innerPadding),
         ) {
-            // 进行中的睡眠计时器
+            // 进行中的睡眠计时器（1秒跳动严格隔离在子组件内部，外层列表零重组）
             items(activeSleepTimers, key = { "timer_${it.id}" }) { timer ->
                 val sem = AppTheme.colors
-                val sec = ((nowMillis - timer.start) / 1000).coerceAtLeast(0)
                 Card(
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = sem.accentSleepBg),
@@ -383,11 +376,9 @@ fun CareScreen(
                     ) {
                         Column {
                             Text("睡眠计时中", style = MaterialTheme.typography.titleSmall, color = sem.accentSleep)
-                            Text(
-                                Formatters.timerSeconds(sec),
-                                style = MaterialTheme.typography.headlineSmall,
+                            ActiveSleepElapsedText(
+                                startMs = timer.start,
                                 color = sem.accentSleep,
-                                fontWeight = FontWeight.Bold,
                             )
                             Text("开始于 ${Formatters.time(timer.start)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
@@ -704,23 +695,55 @@ fun CareScreen(
                         )
                     }
                     items(dayLogs, key = { it.id }) { log ->
-                        Box(modifier = Modifier.alpha(if (isSwitchingQuery) 0.55f else 1f)) {
-                            CareLogCard(
-                                log = log,
-                                onClick = {
-                                    if (!isSwitchingQuery) {
-                                        editingLogId = log.id
-                                        editingLog = log
-                                        saveErrorText = null
-                                        sheetKind = if (log.kind == CareKind.BOTTLE) CareKind.FORMULA else log.kind
-                                    }
-                                },
-                                onDelete = {
-                                    if (!isSwitchingQuery) {
-                                        scope.launch { container.repo.deleteCare(log) }
-                                    }
-                                },
-                            )
+                        val timelineColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .alpha(if (isSwitchingQuery) 0.55f else 1f),
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.width(12.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(1.dp)
+                                        .height(14.dp)
+                                        .background(timelineColor),
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .width(1.dp)
+                                        .height(14.dp)
+                                        .background(timelineColor),
+                                )
+                            }
+                            Box(modifier = Modifier.weight(1f)) {
+                                CareLogCard(
+                                    log = log,
+                                    onClick = {
+                                        if (!isSwitchingQuery) {
+                                            editingLogId = log.id
+                                            editingLog = log
+                                            saveErrorText = null
+                                            sheetKind = if (log.kind == CareKind.BOTTLE) CareKind.FORMULA else log.kind
+                                        }
+                                    },
+                                    onDelete = {
+                                        if (!isSwitchingQuery) {
+                                            scope.launch { container.repo.deleteCare(log) }
+                                        }
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -2045,4 +2068,25 @@ private fun QuickTimeOffsetRow(
             )
         }
     }
+}
+
+@Composable
+private fun ActiveSleepElapsedText(
+    startMs: Long,
+    color: Color,
+) {
+    var now by remember(startMs) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(startMs) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(1_000L)
+        }
+    }
+    val sec = ((now - startMs) / 1000L).coerceAtLeast(0L)
+    Text(
+        text = Formatters.timerSeconds(sec),
+        style = MaterialTheme.typography.headlineSmall,
+        color = color,
+        fontWeight = FontWeight.Bold,
+    )
 }

@@ -97,7 +97,7 @@ object ReadableArchiveExporter {
 
         fun registerPhoto(rawPath: String, folder: String, prefix: String): String? {
             archivePathByRawPath[rawPath]?.let { return it }
-            if (!PhotoStore.isValidRelativePath(rawPath)) {
+            if (!PhotoStore.isValidMediaPath(rawPath)) {
                 missingPhotos++
                 return null
             }
@@ -136,6 +136,17 @@ object ReadableArchiveExporter {
             val folder = if (ownerDate != null) "photos/${ownerDate.format(MONTH_FMT)}" else "photos/other"
             val prefix = ownerDate?.toString() ?: fixedOwnerPrefix
             registerPhoto(photo.path, folder, prefix)
+        }
+
+        val diaryDateBySyncId = payload.diary
+            .filter { it.syncId.isNotBlank() }
+            .associate { entry -> entry.syncId to Instant.ofEpochMilli(entry.time).atZone(zoneId).toLocalDate() }
+        payload.diaryVideos.sortedWith(compareBy({ it.diarySyncId }, { it.sort }, { it.id })).forEach { vid ->
+            cancellationCheck()
+            val ownerDate = diaryDateBySyncId[vid.diarySyncId]
+            val folder = if (ownerDate != null) "videos/${ownerDate.format(MONTH_FMT)}" else "videos/other"
+            val prefix = ownerDate?.toString() ?: "video"
+            registerPhoto(vid.videoPath, folder, prefix)
         }
 
         val counting = CountingOutputStream(output)
@@ -329,8 +340,9 @@ object ReadableArchiveExporter {
         cancellationCheck: () -> Unit,
     ) {
         w.write(UTF8_BOM)
-        w.write(csvRow("宝宝", "时间", "里程碑", "内容", "关联照片"))
+        w.write(csvRow("宝宝", "时间", "里程碑", "内容", "关联照片", "关联视频"))
         w.newLine()
+        val videosByDiarySyncId = payload.diaryVideos.groupBy { it.diarySyncId }
         payload.diary.sortedBy { it.time }.forEach { entry ->
             cancellationCheck()
             val timeText = Instant.ofEpochMilli(entry.time).atZone(zoneId).format(DATETIME_FMT)
@@ -339,7 +351,16 @@ object ReadableArchiveExporter {
                 .sortedBy { it.sort }
                 .mapNotNull { archivePathByRawPath[it.path] }
                 .joinToString(" ; ")
-            w.write(csvRow(childNameById[entry.childId] ?: "", timeText, entry.milestone.orEmpty(), entry.content, photos))
+            val videos = videosByDiarySyncId[entry.syncId]
+                .orEmpty()
+                .sortedBy { it.sort }
+                .mapNotNull { vid ->
+                    archivePathByRawPath[vid.videoPath]?.let { arch ->
+                        if (vid.durationMs > 0L) "$arch (${(vid.durationMs / 1000L).coerceAtLeast(1L)}s)" else arch
+                    }
+                }
+                .joinToString(" ; ")
+            w.write(csvRow(childNameById[entry.childId] ?: "", timeText, entry.milestone.orEmpty(), entry.content, photos, videos))
             w.newLine()
         }
     }

@@ -613,9 +613,85 @@ class BackupCodecTest {
         val extractDir = createTempDirectory("v49_zip_gate").toFile()
         try {
             val extracted = BackupCodec.extractZipToStaging(zipBytes.toByteArray().inputStream(), extractDir)
-            assertEquals(5, extracted.payload.version)
+            assertEquals(BackupPayload.CURRENT_VERSION, extracted.payload.version)
             assertEquals(1, extracted.payload.checkupQuestions.size)
         } finally {
+            extractDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun zipV6_roundTrip_withDiaryVideos_andClaritySampleSizeGuard() {
+        val mediaRoot = createTempDirectory("v50_video_media").toFile()
+        val extractDir = createTempDirectory("v50_video_extract").toFile()
+        try {
+            val videosDir = File(mediaRoot, "videos").apply { mkdirs() }
+            val mp4File = File(videosDir, "vid1.mp4").apply { writeBytes(ByteArray(2048) { (it % 127).toByte() }) }
+            val posterFile = File(videosDir, "vid1_poster.jpg").apply { writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())) }
+            val child = Child(id = 1, name = "团团", gender = "F", birthDay = 20400, syncId = "c1", updatedAt = 100L)
+            val diary = DiaryEntry(id = 10, childId = 1, time = 1_750_000_000_000L, title = "第一次笑出声", content = "录下来了", syncId = "d1", updatedAt = 200L)
+            val video = com.family.babygrowth.data.db.DiaryVideo(
+                id = 1,
+                childId = 1,
+                diarySyncId = "d1",
+                videoPath = "videos/vid1.mp4",
+                posterPath = "videos/vid1_poster.jpg",
+                durationMs = 12_500L,
+                sizeBytes = mp4File.length(),
+                sha256 = "abc123",
+                mimeType = "video/mp4",
+                sort = 0,
+                syncId = "v1",
+                updatedAt = 210L,
+            )
+            val payload = BackupPayload(
+                version = BackupPayload.CURRENT_VERSION,
+                exportedAt = 300L,
+                children = listOf(child),
+                growth = emptyList(),
+                vaccinations = emptyList(),
+                vaccineOptions = emptyList(),
+                careLogs = emptyList(),
+                diary = listOf(diary),
+                medical = emptyList(),
+                photos = emptyList(),
+                diaryVideos = listOf(video),
+                hasDiaryVideosSection = true,
+            )
+            val zipOut = ByteArrayOutputStream()
+            BackupCodec.writeZip(payload, { rel -> File(mediaRoot, rel) }, zipOut, includePhotos = true)
+            val extracted = BackupCodec.extractZipToStaging(zipOut.toByteArray().inputStream(), extractDir)
+            assertEquals(BackupPayload.CURRENT_VERSION, extracted.payload.version)
+            assertTrue(extracted.payload.hasDiaryVideosSection)
+            assertEquals(1, extracted.payload.diaryVideos.size)
+            assertEquals("videos/vid1.mp4", extracted.payload.diaryVideos.single().videoPath)
+            assertTrue(File(extractDir, "videos/vid1.mp4").exists())
+            assertEquals(mp4File.length(), File(extractDir, "videos/vid1.mp4").length())
+            assertTrue(File(extractDir, "videos/vid1_poster.jpg").exists())
+            assertEquals(posterFile.length(), File(extractDir, "videos/vid1_poster.jpg").length())
+
+            // 验证 16MP 解码像素预算与清晰度优先采样策略
+            assertEquals(1, com.family.babygrowth.data.PhotoStore.computeSafeSampleSize(2560, 1920, 2560, 16_000_000L))
+            val hugeSample = com.family.babygrowth.data.PhotoStore.computeSafeSampleSize(12000, 9000, 2560, 16_000_000L)
+            assertTrue(hugeSample >= 4)
+            assertTrue((12000L / hugeSample) * (9000L / hugeSample) <= 16_000_000L)
+
+            // 验证 RestorePhotoSwapJournal 替换同长度但内容损坏的本地视频文件（按 SHA-256 校验，而非仅看长度）
+            val swapRoot = createTempDirectory("v50_video_swap").toFile()
+            try {
+                val liveVideos = File(swapRoot, "videos").apply { mkdirs() }
+                val corruptLocal = File(liveVideos, "vid1.mp4").apply { writeBytes(ByteArray(2048) { 0x55.toByte() }) }
+                val stagedDir = File(swapRoot, "restore_staging_v6").apply { mkdirs() }
+                File(stagedDir, "photos").mkdirs()
+                val stagedVideos = File(stagedDir, "videos").apply { mkdirs() }
+                File(stagedVideos, "vid1.mp4").writeBytes(mp4File.readBytes())
+                RestorePhotoSwapJournal.commitPhotoDirectorySwap(swapRoot, stagedDir, File(swapRoot, "photos_old_v6"))
+                assertTrue(corruptLocal.readBytes().contentEquals(mp4File.readBytes()))
+            } finally {
+                swapRoot.deleteRecursively()
+            }
+        } finally {
+            mediaRoot.deleteRecursively()
             extractDir.deleteRecursively()
         }
     }

@@ -42,7 +42,7 @@ object S3PhotoGcPolicy {
         val deletable = linkedSetOf<String>()
         for (entry in photoEntries) {
             val key = entry.key
-            if (!PhotoStore.isValidRelativePath(key)) continue
+            if (!PhotoStore.isValidMediaPath(key)) continue
             if (key in protectedPhotoPaths) continue
             val lastModified = entry.lastModified ?: continue
             if (lastModified.isAfter(serverNow)) continue

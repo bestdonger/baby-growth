@@ -186,24 +186,12 @@ private fun BabyGrowthAppRoot(
     onDeepLinkConsumed: () -> Unit,
     onToggleTheme: () -> Unit,
 ) {
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val notifLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { _ -> }
-    LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
-    }
-
-    // 多家人轻量增量双向同步引擎 + 按自然日更新检测：
+    // 多家人轻量增量双向同步引擎 + 按 1 天周期更新检测（通知权限延后至开启提醒时再按需申请，避免首屏打扰）：
     // 1. 按用户自定义间隔（默认 30 分钟）定时前台同步；
-    // 2. 切回前台且距上次同步 >= 5 分钟时自动拉取合并；跨自然日切回前台自动检查 1 次新版本；
-    // 3. 本地每次记录后防抖 30 秒自动合并上传（只传 ~15KB 压缩状态 + 新增照片）。
+    // 2. 切回前台且距上次同步 >= 5 分钟时自动拉取合并；距上次检查更新满 1 天（24 小时）自动检查 1 次新版本；
+    // 3. 本地每次记录后防抖 15 秒自动合并上传（只传 ~15KB 压缩状态 + 新增媒体）。
     val syncConfig by container.webDavConfigStore.configFlow.collectAsState()
     val latestAvailableUpdate by container.appUpdateManager.latestAvailable.collectAsState()
     val lifecycleOwner = LocalLifecycleOwner.current

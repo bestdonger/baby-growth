@@ -2,6 +2,7 @@ package com.family.babygrowth.ui.diary
 
 import com.family.babygrowth.data.Formatters
 import com.family.babygrowth.data.db.DiaryEntry
+import com.family.babygrowth.data.db.DiaryVideo
 import com.family.babygrowth.data.db.Photo
 import java.time.Instant
 import java.time.LocalDate
@@ -23,6 +24,9 @@ data class DiaryGalleryPhoto(
     val date: LocalDate,
     val monthKey: String,
     val caption: String,
+    val isVideo: Boolean = false,
+    val videoPath: String? = null,
+    val durationMs: Long = 0L,
 ) {
     val path: String get() = identity.path
     val entryId: Long get() = identity.entryId
@@ -82,13 +86,14 @@ object DiaryGalleryHelper {
         photos: List<Photo>,
         birthDayEpoch: Long,
         zone: ZoneId = ZoneId.systemDefault(),
+        videos: List<DiaryVideo> = emptyList(),
     ): List<DiaryGalleryPhoto> {
-        if (photos.isEmpty()) return emptyList()
+        if (photos.isEmpty() && videos.isEmpty()) return emptyList()
         val date = Instant.ofEpochMilli(entry.time).atZone(zone).toLocalDate()
         val monthKey = "${date.year}年${date.monthValue}月"
         val caption = buildCaption(entry, date, birthDayEpoch)
         val seenCount = mutableMapOf<String, Int>()
-        return photos.map { photo ->
+        val photoItems = photos.map { photo ->
             val occ = seenCount[photo.path] ?: 0
             seenCount[photo.path] = occ + 1
             DiaryGalleryPhoto(
@@ -103,15 +108,37 @@ object DiaryGalleryHelper {
                 caption = caption,
             )
         }
+        val videoItems = videos.map { vid ->
+            val displayPath = vid.posterPath.ifBlank { vid.videoPath }
+            val occ = seenCount[displayPath] ?: 0
+            seenCount[displayPath] = occ + 1
+            DiaryGalleryPhoto(
+                identity = PhotoIdentity(
+                    entryId = entry.id,
+                    path = displayPath,
+                    occurrenceInEntry = occ,
+                ),
+                entrySyncId = entry.syncId,
+                date = date,
+                monthKey = monthKey,
+                caption = caption,
+                isVideo = true,
+                videoPath = vid.videoPath,
+                durationMs = vid.durationMs,
+            )
+        }
+        return photoItems + videoItems
     }
 
     fun buildWallLayout(
         entries: List<Pair<DiaryEntry, List<Photo>>>,
         birthDayEpoch: Long,
         zone: ZoneId = ZoneId.systemDefault(),
+        videosByDiarySyncId: Map<String, List<DiaryVideo>> = emptyMap(),
     ): WallLayout {
         val allPhotos = entries.flatMap { (entry, photos) ->
-            buildEntryGallery(entry, photos, birthDayEpoch, zone)
+            val vids = if (entry.syncId.isNotBlank()) videosByDiarySyncId[entry.syncId].orEmpty() else emptyList()
+            buildEntryGallery(entry, photos, birthDayEpoch, zone, videos = vids)
         }
         if (allPhotos.isEmpty()) {
             return WallLayout(

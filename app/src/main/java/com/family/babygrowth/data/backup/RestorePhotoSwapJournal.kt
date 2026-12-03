@@ -132,7 +132,7 @@ object RestorePhotoSwapJournal {
         )
     }
 
-    /** 幂等完成 staged/photos -> live photos/ 切换（可在正常提交后或崩溃恢复时调用） */
+    /** 幂等完成 staged/photos 与 staged/videos -> live 目录切换（可在正常提交后或崩溃恢复时调用） */
     fun commitPhotoDirectorySwap(
         rootDir: File,
         stagedRoot: File,
@@ -152,6 +152,30 @@ object RestorePhotoSwapJournal {
                     oldPhotosBackup.renameTo(livePhotosDir)
                 }
                 throw IllegalStateException("无法切换恢复后的照片目录，重启后将继续恢复")
+            }
+        }
+        val stagedVideosDir = File(stagedRoot, "videos")
+        if (stagedVideosDir.exists() && stagedVideosDir.isDirectory) {
+            val liveVideosDir = File(rootDir, "videos").apply { mkdirs() }
+            stagedVideosDir.listFiles()?.forEach { src ->
+                if (src.isFile) {
+                    val dest = File(liveVideosDir, src.name)
+                    val sameContent = dest.exists() &&
+                        dest.isFile &&
+                        dest.length() == src.length() &&
+                        com.family.babygrowth.data.sync.S3SigV4.sha256Hex(dest) == com.family.babygrowth.data.sync.S3SigV4.sha256Hex(src)
+                    if (sameContent) {
+                        src.delete()
+                    } else if (!src.renameTo(dest)) {
+                        val tmp = File(liveVideosDir, "${src.name}.part")
+                        src.copyTo(tmp, overwrite = true)
+                        if (!tmp.renameTo(dest)) {
+                            tmp.copyTo(dest, overwrite = true)
+                            tmp.delete()
+                        }
+                        src.delete()
+                    }
+                }
             }
         }
         markerFile(rootDir).delete()

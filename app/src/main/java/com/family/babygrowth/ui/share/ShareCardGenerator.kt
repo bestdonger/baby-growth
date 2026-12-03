@@ -238,8 +238,12 @@ object ShareCardGenerator {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, opts)
         if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
-        var sample = 1
-        while (max(opts.outWidth / sample, opts.outHeight / sample) > maxDim * 2) sample *= 2
+        val sample = com.family.babygrowth.data.PhotoStore.computeSafeSampleSize(
+            width = opts.outWidth,
+            height = opts.outHeight,
+            maxEdge = maxDim,
+            maxDecodePixels = 6_000_000L,
+        )
         val raw = BitmapFactory.decodeFile(
             file.absolutePath,
             BitmapFactory.Options().apply { inSampleSize = sample },
@@ -360,6 +364,7 @@ fun ShareCardSheet(
     val vacRecords by container.repo.vaccinations(child.id).collectAsState(initial = emptyList())
     val vacOptions by container.repo.vaccineOptions(child.id).collectAsState(initial = emptySet())
     val diaries by container.repo.diaryWithPhotos(child.id).collectAsState(initial = emptyList())
+    val diaryVideos by remember(child.id) { container.repo.diaryVideos(child.id) }.collectAsState(initial = emptyList())
 
     val today = remember { LocalDate.now() }
     val daysOld = ChronoUnit.DAYS.between(LocalDate.ofEpochDay(child.birthDay), today).coerceAtLeast(0)
@@ -378,8 +383,12 @@ fun ShareCardSheet(
     var headline by remember(child.id) {
         mutableStateOf(defaultMilestone?.let { "★ $it" } ?: "${child.name}的${Formatters.ageText(child.birthDay)}纪念")
     }
-    val defaultPhoto = remember(diaries, child.avatarPath) {
-        diaries.firstNotNullOfOrNull { it.second.firstOrNull()?.path } ?: child.avatarPath
+    val defaultPhoto = remember(diaries, diaryVideos, child.avatarPath) {
+        val videosBySync = diaryVideos.groupBy { it.diarySyncId }
+        diaries.firstNotNullOfOrNull { (entry, photos) ->
+            photos.firstOrNull()?.path
+                ?: videosBySync[entry.syncId]?.firstOrNull { it.posterPath.isNotBlank() }?.posterPath
+        } ?: child.avatarPath
     }
     var customPhotoPath by remember(child.id) { mutableStateOf<String?>(null) }
     var tempPickedPath by remember { mutableStateOf<String?>(null) }

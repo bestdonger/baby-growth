@@ -7,6 +7,7 @@ import com.family.babygrowth.data.db.CheckupQuestionEntity
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.db.ChildVaccineOption
 import com.family.babygrowth.data.db.DiaryEntry
+import com.family.babygrowth.data.db.DiaryVideo
 import com.family.babygrowth.data.db.GrowthRecord
 import com.family.babygrowth.data.db.MedicalRecord
 import com.family.babygrowth.data.db.Photo
@@ -51,8 +52,25 @@ class BabyRepository(
     val localMutations: SharedFlow<Long> = _localMutations.asSharedFlow()
 
     private fun notifyMutated() {
+        prefs.bumpLocalMutationGeneration()
         _localMutations.tryEmit(System.currentTimeMillis())
     }
+
+    fun latestWeight(childId: Long): Flow<GrowthRecord?> = dao.latestWeightOfChild(childId)
+
+    fun latestHeight(childId: Long): Flow<GrowthRecord?> = dao.latestHeightOfChild(childId)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun latestDiaryWithMedia(childId: Long): Flow<Triple<DiaryEntry, List<Photo>, List<DiaryVideo>>?> =
+        dao.latestDiaryOfChild(childId).flatMapLatest { entry ->
+            if (entry == null) {
+                flowOf(null)
+            } else {
+                val pFlow = dao.photosOfOwnerFlow(Photo.DIARY, entry.id)
+                val vFlow = if (entry.syncId.isNotBlank()) dao.diaryVideosByDiarySyncIdFlow(entry.syncId) else flowOf(emptyList())
+                combine(pFlow, vFlow) { photos, videos -> Triple(entry, photos, videos) }
+            }
+        }
 
     private fun newSyncId(existing: String): String = existing.ifBlank { UUID.randomUUID().toString() }
 
@@ -129,17 +147,31 @@ class BabyRepository(
 
     suspend fun deleteChild(childId: Long) {
         val now = System.currentTimeMillis()
-        val target = dao.childById(childId)
-        val photos = dao.photosOfChild(childId)
-        db.withTransaction {
+        val mediaPaths = db.withTransaction {
+            val target = dao.childById(childId)
+            val photos = dao.photosOfChild(childId)
+            val videos = dao.allDiaryVideos().filter { it.childId == childId }
             if (target != null && target.syncId.isNotBlank()) {
                 dao.putTombstone(SyncTombstone(SyncTombstone.CHILD, target.syncId, now))
             }
+            for (v in videos) {
+                if (v.syncId.isNotBlank()) {
+                    dao.putTombstone(SyncTombstone(SyncTombstone.DIARY_VIDEO, v.syncId, maxOf(now, v.updatedAt + 1L)))
+                }
+            }
             dao.deletePhotos(photos)
             dao.deleteChild(childId)
+            buildList {
+                photos.forEach { add(it.path) }
+                videos.forEach { v ->
+                    if (v.videoPath.isNotBlank()) add(v.videoPath)
+                    if (v.posterPath.isNotBlank()) add(v.posterPath)
+                }
+                target?.avatarPath?.let { add(it) }
+            }.distinct()
         }
-        photos.forEach { photoStore.delete(it.path) }
-        target?.avatarPath?.let { photoStore.delete(it) }
+        mediaPaths.forEach { photoStore.delete(it) }
+        if (mediaPaths.isNotEmpty()) prefs.markMediaDeletedForGc()
         if (prefs.activeChildId.value == childId) {
             val next = dao.childrenNow().firstOrNull()?.id
             prefs.setActiveChildId(next)
@@ -152,7 +184,7 @@ class BabyRepository(
     fun vaccineOptions(childId: Long): Flow<Set<String>> = dao.options(childId).map { it.toSet() }
 
     fun vaccinePhotosByDoseKey(childId: Long): Flow<Map<String, List<Photo>>> =
-        combine(dao.vaccinations(childId), dao.photosOfType(Photo.VACCINE)) { recs, photos ->
+        combine(dao.vaccinations(childId), dao.photosOfChildVaccines(childId)) { recs, photos ->
             val byOwner = photos.groupBy { it.ownerId }
             recs.associate { it.doseKey to (byOwner[it.id] ?: emptyList()) }
         }
@@ -377,17 +409,24 @@ class BabyRepository(
         notifyMutated()
     }
 
-    // ---- 日记与照片 ----
+    // ---- 日记与照片/视频 ----
     fun diaryWithPhotos(childId: Long): Flow<List<Pair<DiaryEntry, List<Photo>>>> =
-        combine(dao.diary(childId), dao.photosOfType(Photo.DIARY)) { entries, photos ->
+        combine(dao.diary(childId), dao.photosOfChildDiaries(childId)) { entries, photos ->
             val byOwner = photos.groupBy { it.ownerId }
             entries.map { it to (byOwner[it.id] ?: emptyList()) }
         }
 
-    suspend fun saveDiary(entry: DiaryEntry, photoPaths: List<String>): Boolean {
+    fun diaryVideos(childId: Long): Flow<List<DiaryVideo>> = dao.diaryVideosOfChild(childId)
+
+    suspend fun saveDiary(
+        entry: DiaryEntry,
+        photoPaths: List<String>,
+        addedVideos: List<DiaryVideo> = emptyList(),
+        removedVideoSyncIds: Set<String> = emptySet(),
+    ): Boolean {
         val now = System.currentTimeMillis()
         val isEdit = entry.id != 0L
-        var unreferencedPhotos: List<String> = emptyList()
+        var unreferencedMedia: List<String> = emptyList()
         val saved = db.withTransaction {
             val existing = if (isEdit) dao.diaryById(entry.id) else null
             val targetSyncId = entry.syncId.ifBlank { existing?.syncId ?: "" }
@@ -407,32 +446,70 @@ class BabyRepository(
                     Photo(ownerType = Photo.DIARY, ownerId = id, path = p, sort = idx)
                 })
             }
-            val keep = photoPaths.toSet()
-            unreferencedPhotos = oldPhotos.map { it.path }.distinct().filter { p ->
-                p !in keep && dao.photoReferenceCount(p) == 0 && dao.avatarReferenceCount(p) == 0
+
+            val removedMediaCandidates = mutableListOf<String>()
+            val keepPhotos = photoPaths.toSet()
+            oldPhotos.map { it.path }.distinct().filterTo(removedMediaCandidates) { it !in keepPhotos }
+
+            // 仅按显式增量（新增/移除）更新视频附件，避免编辑文字期间并发同步合入的视频被旧快照误删或已删视频被复活
+            if (removedVideoSyncIds.isNotEmpty() || addedVideos.isNotEmpty()) {
+                val currentVideos = dao.diaryVideosByDiarySyncIdNow(stamped.syncId)
+                for (oldV in currentVideos) {
+                    if (oldV.syncId in removedVideoSyncIds) {
+                        dao.putTombstone(SyncTombstone(SyncTombstone.DIARY_VIDEO, oldV.syncId, maxOf(now, oldV.updatedAt + 1L)))
+                        dao.deleteDiaryVideoBySyncId(oldV.syncId)
+                        if (oldV.videoPath.isNotBlank()) removedMediaCandidates.add(oldV.videoPath)
+                        if (oldV.posterPath.isNotBlank()) removedMediaCandidates.add(oldV.posterPath)
+                    }
+                }
+                var nextSort = (currentVideos.maxOfOrNull { it.sort } ?: -1) + 1
+                for (v in addedVideos) {
+                    val sid = v.syncId.ifBlank { UUID.randomUUID().toString() }
+                    if (sid in removedVideoSyncIds) continue
+                    dao.clearTombstone(SyncTombstone.DIARY_VIDEO, sid)
+                    dao.upsertDiaryVideo(
+                        v.copy(
+                            childId = stamped.childId,
+                            diarySyncId = stamped.syncId,
+                            syncId = sid,
+                            sort = nextSort++,
+                            updatedAt = maxOf(now, v.updatedAt),
+                        )
+                    )
+                }
+            }
+
+            unreferencedMedia = removedMediaCandidates.distinct().filter { p ->
+                dao.photoReferenceCount(p) == 0 && dao.avatarReferenceCount(p) == 0 && dao.videoReferenceCount(p) == 0
             }
             true
         }
         if (!saved) return false
-        unreferencedPhotos.forEach { photoStore.delete(it) }
+        if (unreferencedMedia.isNotEmpty()) {
+            unreferencedMedia.forEach { photoStore.delete(it) }
+            prefs.markMediaDeletedForGc()
+        }
         notifyMutated()
         return true
     }
 
     suspend fun deleteUnreferencedPhotos(paths: Collection<String>) {
-        val unique = paths.distinct()
+        val unique = paths.distinct().filter { it.isNotBlank() }
         if (unique.isEmpty()) return
         val unreferenced = db.withTransaction {
             unique.filter { p ->
-                dao.photoReferenceCount(p) == 0 && dao.avatarReferenceCount(p) == 0
+                dao.photoReferenceCount(p) == 0 && dao.avatarReferenceCount(p) == 0 && dao.videoReferenceCount(p) == 0
             }
         }
-        unreferenced.forEach { photoStore.delete(it) }
+        if (unreferenced.isNotEmpty()) {
+            unreferenced.forEach { photoStore.delete(it) }
+            prefs.markMediaDeletedForGc()
+        }
     }
 
-    /** 在应用级后台协程安全清理未被引用的草稿照片，不随页面销毁而中断，也绝不误删已提交附件 */
+    /** 在应用级后台协程安全清理未被引用的草稿照片/视频，不随页面销毁而中断，也绝不误删已提交附件 */
     fun scheduleCleanupUnreferencedPhotos(paths: Collection<String>) {
-        val snapshot = paths.distinct()
+        val snapshot = paths.distinct().filter { it.isNotBlank() }
         if (snapshot.isEmpty()) return
         backgroundScope.launch {
             runCatching { deleteUnreferencedPhotos(snapshot) }
@@ -441,19 +518,34 @@ class BabyRepository(
 
     suspend fun deleteDiary(entryId: Long) {
         val now = System.currentTimeMillis()
-        val unreferencedPhotos = db.withTransaction {
+        val unreferencedMedia = db.withTransaction {
             val existing = dao.diaryById(entryId)
             val photos = dao.photosOf(Photo.DIARY, entryId)
+            val videos = if (existing != null && existing.syncId.isNotBlank()) {
+                dao.diaryVideosByDiarySyncIdNow(existing.syncId)
+            } else {
+                emptyList()
+            }
             if (existing != null && existing.syncId.isNotBlank()) {
-                dao.putTombstone(SyncTombstone(SyncTombstone.DIARY, existing.syncId, now))
+                dao.putTombstone(SyncTombstone(SyncTombstone.DIARY, existing.syncId, maxOf(now, existing.updatedAt + 1L)))
+            }
+            for (v in videos) {
+                if (v.syncId.isNotBlank()) {
+                    dao.putTombstone(SyncTombstone(SyncTombstone.DIARY_VIDEO, v.syncId, maxOf(now, v.updatedAt + 1L)))
+                }
+                dao.deleteDiaryVideoBySyncId(v.syncId)
             }
             dao.deletePhotosOf(Photo.DIARY, entryId)
             dao.deleteDiary(entryId)
-            photos.map { it.path }.distinct().filter { p ->
-                dao.photoReferenceCount(p) == 0 && dao.avatarReferenceCount(p) == 0
+            val candidates = photos.map { it.path } + videos.flatMap { listOfNotNull(it.videoPath.takeIf(String::isNotBlank), it.posterPath.takeIf(String::isNotBlank)) }
+            candidates.distinct().filter { p ->
+                dao.photoReferenceCount(p) == 0 && dao.avatarReferenceCount(p) == 0 && dao.videoReferenceCount(p) == 0
             }
         }
-        unreferencedPhotos.forEach { photoStore.delete(it) }
+        if (unreferencedMedia.isNotEmpty()) {
+            unreferencedMedia.forEach { photoStore.delete(it) }
+            prefs.markMediaDeletedForGc()
+        }
         notifyMutated()
     }
 
@@ -611,7 +703,7 @@ class BabyRepository(
     fun medical(childId: Long): Flow<List<MedicalRecord>> = dao.medical(childId)
 
     fun medicalWithPhotos(childId: Long): Flow<List<Pair<MedicalRecord, List<Photo>>>> =
-        combine(dao.medical(childId), dao.photosOfType(Photo.MEDICAL)) { records, photos ->
+        combine(dao.medical(childId), dao.photosOfChildMedical(childId)) { records, photos ->
             val byOwner = photos.groupBy { it.ownerId }
             records.map { it to (byOwner[it.id] ?: emptyList()) }
         }
@@ -1041,6 +1133,7 @@ class BabyRepository(
         if (removed) notifyMutated()
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun <T> forActiveChild(block: (Child) -> Flow<T>, empty: T): Flow<T> =
         activeChild.flatMapLatest { child -> if (child == null) flowOf(empty) else block(child) }
 
