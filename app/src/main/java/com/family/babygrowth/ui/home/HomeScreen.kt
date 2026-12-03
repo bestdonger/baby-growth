@@ -879,7 +879,9 @@ private fun BabyHeroCard(
     var switcherExpanded by remember { mutableStateOf(false) }
     val sem = AppTheme.colors
     val cfg = LocalConfiguration.current
-    val compactHero = cfg.fontScale >= 1.25f || cfg.screenWidthDp < 360
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val windowWidthDp = with(density) { androidx.compose.ui.platform.LocalWindowInfo.current.containerSize.width.toDp().value }
+    val compactHero = cfg.fontScale >= 1.25f || windowWidthDp < 360f
     val gradient = Brush.linearGradient(
         colors = listOf(
             sem.heroGradientStart,
@@ -1060,8 +1062,8 @@ private fun HeroStatPill(
     label: String,
     value: String,
     dateTag: String,
-    stackDateLine: Boolean = false,
     modifier: Modifier = Modifier,
+    stackDateLine: Boolean = false,
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -1450,9 +1452,9 @@ private fun HomeHandoverCell(
  */
 @Composable
 private fun TwoPartCaptionLayout(
+    modifier: Modifier = Modifier,
     horizontalGap: Dp = 6.dp,
     verticalGap: Dp = 2.dp,
-    modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
     val policy = remember(horizontalGap, verticalGap) {
@@ -1662,12 +1664,12 @@ private fun CareMetricTile(
     icon: ImageVector,
     label: String,
     value: String,
-    caption: String = "",
-    captionContent: (@Composable () -> Unit)? = null,
     accent: Color,
     containerBg: Color,
-    modifier: Modifier = Modifier,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    caption: String = "",
+    captionContent: (@Composable () -> Unit)? = null,
 ) {
     Surface(
         onClick = onClick,

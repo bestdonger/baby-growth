@@ -1,5 +1,7 @@
 package com.family.babygrowth.data.update
 
+import androidx.core.net.toUri
+
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
@@ -1065,7 +1067,7 @@ class AppUpdateManager(
         fun buildUnknownSourcesSettingsIntent(context: Context): Intent =
             Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}"),
+                "package:${context.packageName}".toUri(),
             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
         fun buildInstallApkIntent(context: Context, apkFile: File): Intent {

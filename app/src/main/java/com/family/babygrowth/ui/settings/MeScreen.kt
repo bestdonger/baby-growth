@@ -1,6 +1,9 @@
 package com.family.babygrowth.ui.settings
 
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -107,6 +110,9 @@ import com.family.babygrowth.ui.components.BabyAvatar
 import com.family.babygrowth.ui.theme.AppTheme
 import com.family.babygrowth.ui.theme.ThemePalettes
 import com.family.babygrowth.ui.vaccine.VaccineOptionsSheet
+import com.family.babygrowth.data.backup.BackupPayload
+import com.family.babygrowth.data.backup.BackupPreviewInfo
+import com.family.babygrowth.work.VaccineChannelState
 import com.family.babygrowth.work.VaccineNotifications
 import kotlinx.coroutines.launch
 import java.time.LocalDate
@@ -139,8 +145,18 @@ fun MeScreen(
     var showAppearanceSheet by remember { mutableStateOf(false) }
     var showLocalBackupSheet by remember { mutableStateOf(false) }
     var pendingExportIncludePhotos by rememberSaveable { mutableStateOf(true) }
-    var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingBackupPreview by remember { mutableStateOf<BackupPreviewInfo?>(null) }
+    var preparingPreview by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+
+    val latestUnclaimedPreviewToken = androidx.compose.runtime.rememberUpdatedState(pendingBackupPreview?.previewToken)
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            latestUnclaimedPreviewToken.value?.let { token ->
+                container.backupManager.cancelRestorePreviewSync(token)
+            }
+        }
+    }
 
     val avatarPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -199,7 +215,22 @@ fun MeScreen(
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
-        if (uri != null) pendingImportUri = uri
+        if (uri != null) {
+            scope.launch {
+                pendingBackupPreview?.let { old ->
+                    container.backupManager.cancelRestorePreview(old.previewToken)
+                    pendingBackupPreview = null
+                }
+                preparingPreview = true
+                val res = container.backupManager.prepareRestorePreviewFromUri(uri)
+                preparingPreview = false
+                res.onSuccess { info ->
+                    pendingBackupPreview = info
+                }.onFailure { err ->
+                    snackbar.showSnackbar("备份包校验失败：${err.message ?: "格式无效"}")
+                }
+            }
+        }
     }
 
     Scaffold(
@@ -510,29 +541,83 @@ fun MeScreen(
         )
     }
 
-    pendingImportUri?.let { uri ->
+    if (preparingPreview) {
         AlertDialog(
-            onDismissRequest = { pendingImportUri = null },
-            title = { Text("确认从备份恢复？") },
+            onDismissRequest = {},
+            title = { Text("正在校验备份包…") },
+            text = { Text("正在流式解析数据与校验照片完整性，请稍候。") },
+            confirmButton = {},
+        )
+    }
+
+    pendingBackupPreview?.let { preview ->
+        val isTextOnly = preview.mediaMode == BackupPayload.MEDIA_MODE_TEXT_ONLY
+        val modeLabel = if (isTextOnly) "仅文字轻量备份（保留本机已有照片）" else "完整备份（含照片）"
+        val exportedText = if (preview.exportedAt > 0L) Formatters.dateTime(preview.exportedAt) else "未知"
+        val babiesText = if (preview.childNames.isEmpty()) "0 位" else "${preview.childCount} 位（${preview.childNames.joinToString("、")}）"
+        val photoLine = when {
+            isTextOnly -> "照片：将保留本机现有照片（命中 ${preview.preservedLocalPhotoCount} 张，缺失 ${preview.missingPhotoCount} 张）"
+            preview.hasPhotoChecksums -> buildString {
+                append("照片：含 ${preview.extractedPhotoCount} 张（SHA-256 校验通过 ${preview.verifiedPhotoCount} 张")
+                if (preview.corruptedPhotoCount > 0) append("，异常 ${preview.corruptedPhotoCount} 张")
+                append("）")
+            }
+            else -> "照片：含 ${preview.extractedPhotoCount} 张（旧版格式，无校验和）"
+        }
+        val extraHint = buildList {
+            if (!isTextOnly && preview.preservedLocalPhotoCount > 0) {
+                add("将自动保留本机已有的 ${preview.preservedLocalPhotoCount} 张归档外照片")
+            }
+            if (preview.preservedLocalQuestionCount > 0) {
+                add("旧版备份不含待问清单，将保留本机匹配的 ${preview.preservedLocalQuestionCount} 条待问问题")
+            }
+        }.joinToString("；")
+
+        AlertDialog(
+            onDismissRequest = {
+                val token = preview.previewToken
+                pendingBackupPreview = null
+                scope.launch { container.backupManager.cancelRestorePreview(token) }
+            },
+            title = { Text("确认恢复此备份？") },
             text = {
-                Text(
-                    "将覆盖当前手机上的全部宝宝记录。若导入的是完整备份，会同时恢复包内照片；若导入的是「仅文字备份」，则会保留本机现有照片文件。建议先导出当前数据以防误操作。"
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("导出时间：$exportedText", style = MaterialTheme.typography.bodySmall)
+                    Text("备份类型：$modeLabel", style = MaterialTheme.typography.bodySmall)
+                    Text("宝宝档案：$babiesText", style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        text = "包含记录：照护 ${preview.careCount} · 日记 ${preview.diaryCount} · 生长 ${preview.growthCount} · 疫苗 ${preview.vaccineCount} · 就医 ${preview.medicalCount} · 乳牙 ${preview.toothCount} · 待问 ${preview.questionCount}",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text(photoLine, style = MaterialTheme.typography.bodySmall)
+                    if (extraHint.isNotBlank()) {
+                        Text(extraHint, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Text(
+                        text = "确认后将覆盖当前手机上的全部宝宝记录，请核对无误后再继续。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val u = uri
-                    pendingImportUri = null
+                    val token = preview.previewToken
+                    pendingBackupPreview = null
                     scope.launch {
                         busy = true
-                        val res = container.webDavSync.restoreLocalBackupFromUri(u)
+                        val res = container.webDavSync.confirmPreparedLocalRestore(token)
                         busy = false
                         snackbar.showSnackbar(res.fold(onSuccess = { it.summary }, onFailure = { "恢复失败：${it.message}" }))
                     }
-                }) { Text("确认覆盖恢复") }
+                }) { Text("确认覆盖恢复", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
-                TextButton(onClick = { pendingImportUri = null }) { Text("取消") }
+                TextButton(onClick = {
+                    val token = preview.previewToken
+                    pendingBackupPreview = null
+                    scope.launch { container.backupManager.cancelRestorePreview(token) }
+                }) { Text("取消") }
             },
         )
     }
@@ -802,6 +887,33 @@ fun ReminderSettingsSheet(
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var channelState by remember { mutableStateOf(VaccineNotifications.inspectChannelState(context)) }
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                channelState = VaccineNotifications.inspectChannelState(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    fun openSystemNotificationSettings(openChannel: Boolean) {
+        val intent = if (openChannel) {
+            Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                putExtra(Settings.EXTRA_CHANNEL_ID, VaccineNotifications.CHANNEL_ID)
+            }
+        } else {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            }
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
@@ -824,6 +936,51 @@ fun ReminderSettingsSheet(
                 Switch(checked = enabled, onCheckedChange = onToggleEnabled)
             }
             if (enabled) {
+                if (channelState != VaccineChannelState.READY) {
+                    val isBlocked = channelState != VaccineChannelState.CHANNEL_SILENT
+                    val warnText = when (channelState) {
+                        VaccineChannelState.PERMISSION_DENIED -> "系统尚未授予通知权限，到期提醒将无法弹出。"
+                        VaccineChannelState.APP_NOTIFICATIONS_DISABLED -> "本应用系统通知总开关已关闭，提醒将无法弹出。"
+                        VaccineChannelState.CHANNEL_BLOCKED -> "「疫苗接种提醒」通知渠道已在系统设置中被关闭，提醒将无法送达。"
+                        VaccineChannelState.CHANNEL_SILENT -> "「疫苗接种提醒」渠道当前为静音/低优先级，可能会被折叠在通知栏底部。"
+                        VaccineChannelState.READY -> ""
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isBlocked) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(12.dp),
+                        ) {
+                            Text(
+                                text = warnText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isBlocked) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            TextButton(
+                                onClick = {
+                                    openSystemNotificationSettings(
+                                        openChannel = channelState == VaccineChannelState.CHANNEL_BLOCKED ||
+                                            channelState == VaccineChannelState.CHANNEL_SILENT
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                            ) {
+                                Text(
+                                    text = if (channelState == VaccineChannelState.CHANNEL_BLOCKED || channelState == VaccineChannelState.CHANNEL_SILENT) {
+                                        "去开启疫苗通知渠道 ›"
+                                    } else {
+                                        "去开启系统通知 ›"
+                                    },
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
                 Text("提前提醒天数", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(1, 3, 7).forEach { d ->

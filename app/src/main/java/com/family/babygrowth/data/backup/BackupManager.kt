@@ -8,6 +8,7 @@ import com.family.babygrowth.data.AppPrefs
 import com.family.babygrowth.data.PhotoStore
 import com.family.babygrowth.data.db.AppDatabase
 import com.family.babygrowth.data.db.CareLog
+import com.family.babygrowth.data.db.CheckupQuestionEntity
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.db.ChildVaccineOption
 import com.family.babygrowth.data.db.DiaryEntry
@@ -59,17 +60,24 @@ data class BackupPayload(
     val teeth: List<ToothRecord> = emptyList(),
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val photoChecksums: Map<String, String> = emptyMap(),
+    val checkupQuestions: List<CheckupQuestionEntity> = emptyList(),
+    val hasCheckupQuestionsSection: Boolean = false,
 ) {
     fun hasV39OnlyData(): Boolean =
         teeth.isNotEmpty() || medical.any { it.illnessDetails != null }
 
+    fun hasV49OnlyData(): Boolean =
+        checkupQuestions.isNotEmpty() ||
+            medical.any { !it.linkedGrowthSyncId.isNullOrBlank() } ||
+            tombstones.any { it.entityType == SyncTombstone.CHECKUP_QUESTION }
+
     companion object {
-        const val CURRENT_VERSION = 4
+        const val CURRENT_VERSION = 5
         /**
          * 云同步 state.json.gz 维持协议版本 2：
          * v3.5–v3.8 端校验 version in 1..2 且开启 ignoreUnknownKeys，可平滑读取并忽略新字段；
          * WebDAV 另存独立 v39-ext-state.json.gz 保护 v3.9 独有数据不被旧端两轮发布清理；
-         * 本地手动 .zip 备份在含 v3.9 独有数据（乳牙/病程详情）时写入版本 4，防止 v3.8 误导入丢数据。
+         * 本地手动 .zip 备份统一写入 CURRENT_VERSION = 5，防止旧版误导入静默丢失待问清单与儿保生长关联。
          */
         const val CLOUD_SYNC_VERSION = 2
         const val MEDIA_MODE_FULL = "FULL"
@@ -104,6 +112,28 @@ data class StagedRestore(
     val corruptedPhotos: List<String> = emptyList(),
 )
 
+data class BackupPreviewInfo(
+    val previewToken: String,
+    val exportedAt: Long,
+    val mediaMode: String,
+    val childNames: List<String>,
+    val childCount: Int,
+    val careCount: Int,
+    val diaryCount: Int,
+    val growthCount: Int,
+    val vaccineCount: Int,
+    val medicalCount: Int,
+    val toothCount: Int,
+    val questionCount: Int,
+    val extractedPhotoCount: Int,
+    val verifiedPhotoCount: Int,
+    val corruptedPhotoCount: Int,
+    val hasPhotoChecksums: Boolean,
+    val preservedLocalPhotoCount: Int,
+    val missingPhotoCount: Int,
+    val preservedLocalQuestionCount: Int,
+)
+
 object BackupCodec {
     private val json = Json {
         prettyPrint = true
@@ -123,6 +153,35 @@ object BackupCodec {
 
     fun referencedPhotoPaths(payload: BackupPayload): List<String> =
         (payload.photos.map { it.path } + payload.children.mapNotNull { it.avatarPath }).distinct()
+
+    /** 恢复前校验主键唯一性与外键引用完整性，防止损坏包在 Room 事务阶段才回滚 */
+    fun validatePayloadIntegrity(payload: BackupPayload) {
+        val childIds = HashSet<Long>(payload.children.size)
+        for (c in payload.children) {
+            if (!childIds.add(c.id)) {
+                throw IllegalArgumentException("备份包包含重复的宝宝主键 (${c.id})")
+            }
+        }
+        fun requireValidChild(owner: String, childId: Long) {
+            if (childId !in childIds) {
+                throw IllegalArgumentException("备份包 $owner 引用了不存在的宝宝 ($childId)")
+            }
+        }
+        payload.growth.forEach { requireValidChild("生长记录", it.childId) }
+        payload.vaccinations.forEach { requireValidChild("疫苗记录", it.childId) }
+        payload.vaccineOptions.forEach { requireValidChild("自费疫苗配置", it.childId) }
+        payload.diary.forEach { requireValidChild("成长日记", it.childId) }
+        payload.careLogs.forEach { requireValidChild("照护记录", it.childId) }
+        payload.medical.forEach { requireValidChild("体检就医记录", it.childId) }
+        payload.teeth.forEach { requireValidChild("乳牙记录", it.childId) }
+        payload.checkupQuestions.forEach { requireValidChild("待问问题", it.childId) }
+        val questionSyncIds = HashSet<String>(payload.checkupQuestions.size)
+        for (q in payload.checkupQuestions) {
+            if (q.syncId.isNotBlank() && !questionSyncIds.add(q.syncId)) {
+                throw IllegalArgumentException("备份包包含重复的待问问题标识 (${q.syncId})")
+            }
+        }
+    }
 
     /** 将纯结构化数据编码为紧凑 gzip 字节流（用于分离增量云同步，体积通常仅 5–30 KB，保持 CLOUD_SYNC_VERSION 兼容 v3.5 混合同步） */
     fun encodePayloadGzip(payload: BackupPayload): ByteArray {
@@ -435,6 +494,12 @@ class BackupManager(
     private val photoStore: PhotoStore,
     private val prefs: AppPrefs,
 ) {
+    private val pendingPreviews = java.util.concurrent.ConcurrentHashMap<String, StagedRestore>()
+
+    fun cleanupStalePreviewDirs(maxAgeMillis: Long = 0L) {
+        RestorePhotoSwapJournal.cleanupStalePreviewDirs(photoStore.rootDir, maxAgeMillis = maxAgeMillis)
+    }
+
     /** 严格只读快照（不触发任何 DB 写入或旧记录 syncId 补写），供首页判断未同步更改使用 */
     suspend fun buildReadOnlyPayload(): BackupPayload = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
@@ -453,6 +518,8 @@ class BackupManager(
                 photos = dao.allPhotos(),
                 tombstones = dao.allTombstones(),
                 teeth = dao.allTeeth(),
+                checkupQuestions = dao.allCheckupQuestions(),
+                hasCheckupQuestionsSection = true,
             )
         }
     }
@@ -514,6 +581,13 @@ class BackupManager(
                 fixed
             } else t
         }
+        val checkupQuestions = dao.allCheckupQuestions().map { q ->
+            if (q.syncId.isBlank()) {
+                val fixed = q.copy(syncId = UUID.randomUUID().toString(), updatedAt = q.updatedAt.takeIf { it > 0 } ?: now)
+                dao.upsertCheckupQuestion(fixed)
+                fixed
+            } else q
+        }
         return BackupPayload(
             version = BackupPayload.CURRENT_VERSION,
             exportedAt = now,
@@ -527,6 +601,8 @@ class BackupManager(
             photos = dao.allPhotos(),
             tombstones = dao.allTombstones(),
             teeth = teeth,
+            checkupQuestions = checkupQuestions,
+            hasCheckupQuestionsSection = true,
         )
     }
 
@@ -604,6 +680,7 @@ class BackupManager(
                 dao.insertCare(mergeRes.merged.careLogs)
                 dao.insertMedical(mergeRes.merged.medical)
                 dao.insertTeeth(mergeRes.merged.teeth)
+                dao.insertCheckupQuestions(mergeRes.merged.checkupQuestions)
                 dao.insertPhotos(mergeRes.merged.photos)
                 dao.insertTombstones(mergeRes.merged.tombstones)
                 nextActiveId = mergeRes.merged.children.firstOrNull { it.syncId == currentActiveSyncId }?.id
@@ -630,18 +707,31 @@ class BackupManager(
         result
     }
 
-    suspend fun recoverPendingRestoreIfNeeded(): Boolean = withContext(Dispatchers.IO) {
-        if (!RestorePhotoSwapJournal.markerFile(photoStore.rootDir).exists()) {
-            return@withContext RestorePhotoSwapJournal.recoverPendingIfNeeded(photoStore.rootDir, { "" })
+    private fun cursorResetMarkerFile(): File = File(photoStore.rootDir, "restore_cursor_reset.pending")
+
+    suspend fun recoverPendingRestoreIfNeeded(
+        onRolledForward: (() -> Unit)? = null,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cursorMarker = cursorResetMarkerFile()
+        val hasPhotoMarker = RestorePhotoSwapJournal.markerFile(photoStore.rootDir).exists()
+        val recovered = if (!hasPhotoMarker) {
+            RestorePhotoSwapJournal.recoverPendingIfNeeded(photoStore.rootDir, { "" })
+        } else {
+            val snapshot = buildReadOnlyPayload()
+            RestorePhotoSwapJournal.recoverPendingIfNeeded(
+                rootDir = photoStore.rootDir,
+                currentDbSignatureProvider = { FamilySyncMerger.semanticSignature(snapshot) },
+                legacyDbSignatureProvider = {
+                    if (!snapshot.hasV39OnlyData()) FamilySyncMerger.legacyV38SemanticSignature(snapshot) else null
+                },
+                onRolledForward = onRolledForward,
+            )
         }
-        val snapshot = buildReadOnlyPayload()
-        RestorePhotoSwapJournal.recoverPendingIfNeeded(
-            rootDir = photoStore.rootDir,
-            currentDbSignatureProvider = { FamilySyncMerger.semanticSignature(snapshot) },
-            legacyDbSignatureProvider = {
-                if (!snapshot.hasV39OnlyData()) FamilySyncMerger.legacyV38SemanticSignature(snapshot) else null
-            },
-        )
+        if (cursorMarker.exists() && onRolledForward != null) {
+            onRolledForward.invoke()
+            runCatching { cursorMarker.delete() }
+        }
+        recovered
     }
 
     suspend fun exportPayloadToStream(
@@ -708,20 +798,219 @@ class BackupManager(
         }
     }
 
-    suspend fun importFromStream(input: InputStream): Result<RestoreReport> = withContext(Dispatchers.IO) {
+    /** 解析并流式落盘到独立预览目录（restore_preview_*），供 UI 展示完整数据统计后再由用户确认覆盖 */
+    suspend fun prepareRestorePreviewFromStream(input: InputStream): Result<BackupPreviewInfo> = withContext(Dispatchers.IO) {
+        val previewToken = "${RestorePhotoSwapJournal.PREVIEW_PREFIX}${UUID.randomUUID()}"
+        val previewRoot = File(photoStore.rootDir, previewToken)
+        try {
+            previewRoot.mkdirs()
+            val staged = BackupCodec.extractZipToStaging(input, previewRoot)
+            BackupCodec.validatePayloadIntegrity(staged.payload)
+            val p = staged.payload
+            val isTextOnly = p.mediaMode == BackupPayload.MEDIA_MODE_TEXT_ONLY
+            val referenced = BackupCodec.referencedPhotoPaths(p)
+            val preservedLocalPhotos: Int
+            val missingPhotos: Int
+            if (isTextOnly) {
+                preservedLocalPhotos = existingReferencedPhotos(p).size
+                missingPhotos = (referenced.size - preservedLocalPhotos).coerceAtLeast(0)
+            } else {
+                var preserved = 0
+                var missing = 0
+                for (rel in referenced) {
+                    val fileName = rel.removePrefix("photos/")
+                    val inStaged = File(staged.stagedPhotosDir, fileName)
+                    if (inStaged.exists() && inStaged.isFile) continue
+                    val localFile = photoStore.fileOfOrNull(rel)
+                    if (localFile != null && localFile.exists() && localFile.isFile) preserved++ else missing++
+                }
+                preservedLocalPhotos = preserved
+                missingPhotos = missing
+            }
+
+            val preservedQuestionCount = if (!p.hasCheckupQuestionsSection) {
+                computePreservedLegacyQuestions(p).size
+            } else {
+                0
+            }
+
+            pendingPreviews[previewToken] = staged
+            try {
+                coroutineContext.ensureActive()
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                cancelRestorePreviewSync(previewToken)
+                throw ce
+            }
+            Result.success(
+                BackupPreviewInfo(
+                    previewToken = previewToken,
+                    exportedAt = p.exportedAt,
+                    mediaMode = p.mediaMode,
+                    childNames = p.children.map { it.name },
+                    childCount = p.children.size,
+                    careCount = p.careLogs.size,
+                    diaryCount = p.diary.size,
+                    growthCount = p.growth.size,
+                    vaccineCount = p.vaccinations.size,
+                    medicalCount = p.medical.size,
+                    toothCount = p.teeth.size,
+                    questionCount = if (p.hasCheckupQuestionsSection) p.checkupQuestions.size else preservedQuestionCount,
+                    extractedPhotoCount = staged.extractedPhotoCount,
+                    verifiedPhotoCount = staged.verifiedPhotoCount,
+                    corruptedPhotoCount = staged.corruptedPhotos.size,
+                    hasPhotoChecksums = p.photoChecksums.isNotEmpty(),
+                    preservedLocalPhotoCount = preservedLocalPhotos,
+                    missingPhotoCount = missingPhotos,
+                    preservedLocalQuestionCount = preservedQuestionCount,
+                )
+            )
+        } catch (t: Throwable) {
+            previewRoot.deleteRecursively()
+            Result.failure(t)
+        }
+    }
+
+    suspend fun prepareRestorePreviewFromUri(uri: Uri): Result<BackupPreviewInfo> = withContext(Dispatchers.IO) {
+        runCatching {
+            val ins = context.contentResolver.openInputStream(uri)
+                ?: throw IllegalStateException("无法读取备份文件")
+            ins.use { prepareRestorePreviewFromStream(it).getOrThrow() }
+        }
+    }
+
+    fun cancelRestorePreviewSync(previewToken: String) {
+        val claimed = pendingPreviews.remove(previewToken) ?: return
+        if (previewToken.startsWith(RestorePhotoSwapJournal.PREVIEW_PREFIX) && !previewToken.contains('/') && !previewToken.contains("..")) {
+            runCatching { File(photoStore.rootDir, previewToken).deleteRecursively() }
+        }
+        claimed.stagedPhotosDir.parentFile?.let { parent ->
+            if (parent.name.startsWith(RestorePhotoSwapJournal.PREVIEW_PREFIX) && parent.exists()) {
+                runCatching { parent.deleteRecursively() }
+            }
+        }
+    }
+
+    suspend fun cancelRestorePreview(previewToken: String) = withContext(Dispatchers.IO) {
+        cancelRestorePreviewSync(previewToken)
+    }
+
+    suspend fun commitPreparedRestore(
+        previewToken: String,
+        onDbCommitted: ((String) -> Unit)? = null,
+    ): Result<RestoreReport> = withContext(Dispatchers.IO) {
+        recoverPendingRestoreIfNeeded()
+        val staged = pendingPreviews.remove(previewToken)
+            ?: return@withContext Result.failure(IllegalStateException("备份预览已过期，请重新选择备份文件"))
+        if (!previewToken.startsWith(RestorePhotoSwapJournal.PREVIEW_PREFIX) || previewToken.contains('/') || previewToken.contains("..")) {
+            return@withContext Result.failure(IllegalArgumentException("无效的预览句柄"))
+        }
+        val previewRoot = File(photoStore.rootDir, previewToken)
+        val previewPhotosDir = File(previewRoot, "photos")
+        if (!previewRoot.exists() || !previewRoot.isDirectory || !previewPhotosDir.exists()) {
+            return@withContext Result.failure(IllegalStateException("预览缓存已失效，请重新选择备份文件"))
+        }
+        if (staged.payload.mediaMode != BackupPayload.MEDIA_MODE_TEXT_ONLY && staged.extractedPhotoCount > 0) {
+            val omitted = staged.payload.omittedPhotos.toSet()
+            val expectedInPreview = BackupCodec.referencedPhotoPaths(staged.payload).filterNot { it in omitted }
+            val anyMissing = expectedInPreview.any { rel ->
+                val f = File(previewPhotosDir, rel.removePrefix("photos/"))
+                !f.exists() || !f.isFile
+            }
+            if (anyMissing) {
+                runCatching { previewRoot.deleteRecursively() }
+                return@withContext Result.failure(IllegalStateException("预览暂存照片不完整，请重新选择备份文件"))
+            }
+        }
+        val stagingName = "${RestorePhotoSwapJournal.STAGED_PREFIX}${UUID.randomUUID()}"
+        val stagingRoot = File(photoStore.rootDir, stagingName)
+        if (!previewRoot.renameTo(stagingRoot)) {
+            previewRoot.deleteRecursively()
+            return@withContext Result.failure(IllegalStateException("无法移交备份暂存目录，请重试"))
+        }
+        val reboundStaged = staged.copy(stagedPhotosDir = File(stagingRoot, "photos"))
+        commitStagedRestore(reboundStaged, stagingRoot, stagingName, onDbCommitted = onDbCommitted)
+    }
+
+    private suspend fun computePreservedLegacyQuestions(restoredPayload: BackupPayload): List<CheckupQuestionEntity> {
+        val restoredChildIdBySyncId = restoredPayload.children
+            .filter { it.syncId.isNotBlank() }
+            .associate { it.syncId to it.id }
+        if (restoredChildIdBySyncId.isEmpty()) return emptyList()
+        val dao = db.dao()
+        val localChildSyncById = dao.childrenNow()
+            .filter { it.syncId.isNotBlank() }
+            .associate { it.id to it.syncId }
+        return dao.allCheckupQuestions().mapNotNull { q ->
+            val childSyncId = localChildSyncById[q.childId] ?: return@mapNotNull null
+            val restoredChildId = restoredChildIdBySyncId[childSyncId] ?: return@mapNotNull null
+            q.copy(id = 0L, childId = restoredChildId)
+        }
+    }
+
+    suspend fun importFromStream(
+        input: InputStream,
+        onDbCommitted: ((String) -> Unit)? = null,
+    ): Result<RestoreReport> = withContext(Dispatchers.IO) {
         // 先完成可能残留的上次崩溃恢复
         recoverPendingRestoreIfNeeded()
 
         val stagingName = "${RestorePhotoSwapJournal.STAGED_PREFIX}${UUID.randomUUID()}"
-        val oldPhotosName = "${RestorePhotoSwapJournal.OLD_PHOTOS_PREFIX}${UUID.randomUUID()}"
         val stagingRoot = File(photoStore.rootDir, stagingName)
-        val oldPhotosBackup = File(photoStore.rootDir, oldPhotosName)
-        var keepStagingForCrashRecovery = false
-
         try {
             stagingRoot.mkdirs()
             val staged = BackupCodec.extractZipToStaging(input, stagingRoot)
-            val p = staged.payload
+            BackupCodec.validatePayloadIntegrity(staged.payload)
+            commitStagedRestore(staged, stagingRoot, stagingName, onDbCommitted = onDbCommitted)
+        } catch (t: Throwable) {
+            stagingRoot.deleteRecursively()
+            Result.failure(t)
+        }
+    }
+
+    private suspend fun commitStagedRestore(
+        staged: StagedRestore,
+        stagingRoot: File,
+        stagingName: String,
+        onDbCommitted: ((String) -> Unit)? = null,
+    ): Result<RestoreReport> {
+        val oldPhotosName = "${RestorePhotoSwapJournal.OLD_PHOTOS_PREFIX}${UUID.randomUUID()}"
+        val oldPhotosBackup = File(photoStore.rootDir, oldPhotosName)
+        var keepStagingForCrashRecovery = false
+
+        return try {
+            val rawPayload = staged.payload
+            val finalQuestions = if (rawPayload.hasCheckupQuestionsSection) {
+                rawPayload.checkupQuestions
+            } else {
+                computePreservedLegacyQuestions(rawPayload)
+            }
+            val finalTombstones = if (rawPayload.hasCheckupQuestionsSection) {
+                rawPayload.tombstones
+            } else {
+                val localQuestionTombstones = db.dao().allTombstones()
+                    .filter { it.entityType == SyncTombstone.CHECKUP_QUESTION }
+                if (localQuestionTombstones.isEmpty()) {
+                    rawPayload.tombstones
+                } else {
+                    val merged = linkedMapOf<Pair<String, String>, SyncTombstone>()
+                    for (t in rawPayload.tombstones) {
+                        val k = t.entityType to t.syncKey
+                        val prev = merged[k]
+                        if (prev == null || t.deletedAt > prev.deletedAt) merged[k] = t
+                    }
+                    for (t in localQuestionTombstones) {
+                        val k = t.entityType to t.syncKey
+                        val prev = merged[k]
+                        if (prev == null || t.deletedAt > prev.deletedAt) merged[k] = t
+                    }
+                    merged.values.toList()
+                }
+            }
+            val p = rawPayload.copy(
+                checkupQuestions = finalQuestions,
+                hasCheckupQuestionsSection = true,
+                tombstones = finalTombstones,
+            )
             val isTextOnly = p.mediaMode == BackupPayload.MEDIA_MODE_TEXT_ONLY
 
             val preservation = if (!isTextOnly) {
@@ -741,22 +1030,69 @@ class BackupManager(
 
             withContext(NonCancellable) {
                 var dbCommitted = false
+                val cursorMarker = cursorResetMarkerFile()
+                var expectedSig = ""
                 try {
+                    runCatching { cursorMarker.writeText("pending") }
                     if (!isTextOnly) {
-                        val expectedSig = FamilySyncMerger.semanticSignature(p)
+                        expectedSig = FamilySyncMerger.semanticSignature(p)
                         RestorePhotoSwapJournal.writeMarker(
                             rootDir = photoStore.rootDir,
                             marker = PendingRestoreMarker(
                                 stagedDirName = stagingName,
                                 oldDirName = oldPhotosName,
                                 expectedSignature = expectedSig,
+                                dbCommitted = false,
                             ),
                         )
                     }
 
                     db.withTransaction {
-                        db.clearAllTables()
                         val dao = db.dao()
+                        val txFinalQuestions: List<CheckupQuestionEntity>
+                        val txFinalTombstones: List<SyncTombstone>
+                        if (rawPayload.hasCheckupQuestionsSection) {
+                            txFinalQuestions = rawPayload.checkupQuestions
+                            txFinalTombstones = rawPayload.tombstones
+                        } else {
+                            val localQuestionTombstones = dao.allTombstones()
+                                .filter { it.entityType == SyncTombstone.CHECKUP_QUESTION }
+                            val tombKeys = localQuestionTombstones.map { it.syncKey }.toSet()
+                            val restoredChildIdBySyncId = rawPayload.children
+                                .filter { it.syncId.isNotBlank() }
+                                .associate { it.syncId to it.id }
+                            val localChildSyncById = dao.childrenNow()
+                                .filter { it.syncId.isNotBlank() }
+                                .associate { it.id to it.syncId }
+                            txFinalQuestions = if (restoredChildIdBySyncId.isEmpty()) {
+                                emptyList()
+                            } else {
+                                dao.allCheckupQuestions().mapNotNull { q ->
+                                    if (q.syncId in tombKeys) return@mapNotNull null
+                                    val childSyncId = localChildSyncById[q.childId] ?: return@mapNotNull null
+                                    val restoredChildId = restoredChildIdBySyncId[childSyncId] ?: return@mapNotNull null
+                                    q.copy(id = 0L, childId = restoredChildId)
+                                }
+                            }
+                            txFinalTombstones = if (localQuestionTombstones.isEmpty()) {
+                                rawPayload.tombstones
+                            } else {
+                                val merged = linkedMapOf<Pair<String, String>, SyncTombstone>()
+                                for (t in rawPayload.tombstones) {
+                                    val k = t.entityType to t.syncKey
+                                    val prev = merged[k]
+                                    if (prev == null || t.deletedAt > prev.deletedAt) merged[k] = t
+                                }
+                                for (t in localQuestionTombstones) {
+                                    val k = t.entityType to t.syncKey
+                                    val prev = merged[k]
+                                    if (prev == null || t.deletedAt > prev.deletedAt) merged[k] = t
+                                }
+                                merged.values.toList()
+                            }
+                        }
+
+                        db.clearAllTables()
                         dao.insertChildren(p.children)
                         dao.insertGrowth(p.growth)
                         dao.insertVaccinations(p.vaccinations)
@@ -765,13 +1101,34 @@ class BackupManager(
                         dao.insertCare(p.careLogs)
                         dao.insertMedical(p.medical)
                         dao.insertTeeth(p.teeth)
+                        dao.insertCheckupQuestions(txFinalQuestions)
                         dao.insertPhotos(p.photos)
-                        dao.insertTombstones(p.tombstones)
+                        dao.insertTombstones(txFinalTombstones)
                     }
                     dbCommitted = true
-
                     if (!isTextOnly) {
                         keepStagingForCrashRecovery = true
+                    }
+
+                    // 立刻落盘 dbCommitted=true 标记，防止后续照片切换失败后用户编辑 DB 导致下次启动误删 staging
+                    if (!isTextOnly) {
+                        RestorePhotoSwapJournal.writeMarker(
+                            rootDir = photoStore.rootDir,
+                            marker = PendingRestoreMarker(
+                                stagedDirName = stagingName,
+                                oldDirName = oldPhotosName,
+                                expectedSignature = expectedSig,
+                                markerVersion = 3,
+                                dbCommitted = true,
+                            ),
+                        )
+                    }
+
+                    // 立刻在 NonCancellable 中执行同步游标失效，避免外层协程取消或进程中断造成旧游标残留
+                    onDbCommitted?.invoke(p.mediaMode)
+                    runCatching { cursorMarker.delete() }
+
+                    if (!isTextOnly) {
                         RestorePhotoSwapJournal.commitPhotoDirectorySwap(
                             rootDir = photoStore.rootDir,
                             stagedRoot = stagingRoot,
@@ -814,8 +1171,11 @@ class BackupManager(
                         )
                     )
                 } catch (t: Throwable) {
-                    if (!dbCommitted && !isTextOnly) {
-                        RestorePhotoSwapJournal.markerFile(photoStore.rootDir).delete()
+                    if (!dbCommitted) {
+                        runCatching { cursorMarker.delete() }
+                        if (!isTextOnly) {
+                            RestorePhotoSwapJournal.markerFile(photoStore.rootDir).delete()
+                        }
                     }
                     Result.failure(t)
                 }
@@ -829,11 +1189,14 @@ class BackupManager(
         }
     }
 
-    suspend fun importFromUri(uri: Uri): Result<RestoreReport> = withContext(Dispatchers.IO) {
+    suspend fun importFromUri(
+        uri: Uri,
+        onDbCommitted: ((String) -> Unit)? = null,
+    ): Result<RestoreReport> = withContext(Dispatchers.IO) {
         runCatching {
             val ins = context.contentResolver.openInputStream(uri)
                 ?: throw IllegalStateException("无法读取备份文件")
-            ins.use { importFromStream(it).getOrThrow() }
+            ins.use { importFromStream(it, onDbCommitted = onDbCommitted).getOrThrow() }
         }
     }
 

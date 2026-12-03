@@ -242,11 +242,29 @@ fun VaccineScreen(
                         }
                         if (onOpenReminderSettings != null) {
                             item(key = "cfg_reminder") {
+                                val reminderContext = androidx.compose.ui.platform.LocalContext.current
+                                val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+                                var canDeliver by remember(reminderEnabled) {
+                                    mutableStateOf(!reminderEnabled || com.family.babygrowth.work.VaccineNotifications.canPost(reminderContext))
+                                }
+                                androidx.compose.runtime.DisposableEffect(lifecycleOwner, reminderEnabled) {
+                                    val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                                        if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                                            canDeliver = !reminderEnabled || com.family.babygrowth.work.VaccineNotifications.canPost(reminderContext)
+                                        }
+                                    }
+                                    lifecycleOwner.lifecycle.addObserver(observer)
+                                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                                }
                                 androidx.compose.material3.AssistChip(
                                     onClick = onOpenReminderSettings,
                                     label = {
                                         Text(
-                                            text = if (reminderEnabled) "提醒 · 提前${reminderDays}天" else "提醒已关",
+                                            text = when {
+                                                !reminderEnabled -> "提醒已关"
+                                                !canDeliver -> "提醒受限 · 去开启"
+                                                else -> "提醒 · 提前${reminderDays}天"
+                                            },
                                             style = MaterialTheme.typography.labelMedium,
                                             maxLines = 1,
                                         )
@@ -861,7 +879,7 @@ private fun DoseActionSheet(
     onPhotoClick: (String) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var mode by remember(plan) { mutableStateOf(0) }
+    var mode by remember(plan) { androidx.compose.runtime.mutableIntStateOf(0) }
     var doneDate by remember(plan) {
         mutableStateOf(plan.record?.doneDay?.let(LocalDate::ofEpochDay) ?: LocalDate.now())
     }

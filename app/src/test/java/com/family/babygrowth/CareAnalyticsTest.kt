@@ -224,4 +224,59 @@ class CareAnalyticsTest {
         assertEquals(4.0f, havanaRow.completedSpans.first().endHour, 0.01f)
         assertEquals(300L, havanaRow.longestNightSleepMinutes) // 22:00..24:00 (2h) + 01:00..04:00 (3h) = 5h = 300m
     }
+
+    @Test
+    fun summarizeSevenDayAverage_excludesBlankAndIncompleteTodayAndHandlesBreastOnly() {
+        val today = LocalDate.of(2026, 6, 10)
+        // 仅 2 个已完成日有瓶喂（600ml、800ml），今日未结束仅 120ml，其余 4 天空白 -> 均值应为 700ml 而非 (600+800+120)/7=217ml
+        val bottleTrend = listOf(
+            com.family.babygrowth.ui.care.DailyTrend(today.minusDays(6), 0, 0, 0L, 0),
+            com.family.babygrowth.ui.care.DailyTrend(today.minusDays(5), 0, 0, 0L, 0),
+            com.family.babygrowth.ui.care.DailyTrend(today.minusDays(4), 0, 0, 0L, 0),
+            com.family.babygrowth.ui.care.DailyTrend(today.minusDays(3), 0, 0, 0L, 0),
+            com.family.babygrowth.ui.care.DailyTrend(today.minusDays(2), 600, 5, 660L, 0),
+            com.family.babygrowth.ui.care.DailyTrend(today.minusDays(1), 800, 6, 780L, 0),
+            com.family.babygrowth.ui.care.DailyTrend(today, 120, 1, 90L, 0),
+        )
+        assertEquals(
+            "过去 2 个记录日日均 700 ml（不含今日）",
+            CareAnalytics.summarizeSevenDayAverage(bottleTrend, today, isMilk = true),
+        )
+        assertEquals(
+            "过去 2 个记录日日均睡眠 12小时（不含今日）",
+            CareAnalytics.summarizeSevenDayAverage(bottleTrend, today, isMilk = false),
+        )
+
+        // 纯母乳亲喂（milkMl == 0，breastCount > 0）应显示日均亲喂次数而非 0 ml
+        val breastOnlyTrend = listOf(
+            com.family.babygrowth.ui.care.DailyTrend(today.minusDays(2), 0, 8, 600L, 8),
+            com.family.babygrowth.ui.care.DailyTrend(today.minusDays(1), 0, 9, 660L, 9),
+            com.family.babygrowth.ui.care.DailyTrend(today, 0, 2, 120L, 2),
+        )
+        assertEquals(
+            "过去 2 个记录日日均亲喂 8.5 次（纯亲喂未计 ml）",
+            CareAnalytics.summarizeSevenDayAverage(breastOnlyTrend, today, isMilk = true),
+        )
+
+        // 混合场景：1 天瓶喂 600ml + 1 天纯亲喂，应明确标注为「计 ml 日」并提示另有纯亲喂日
+        val mixedTrend = listOf(
+            com.family.babygrowth.ui.care.DailyTrend(today.minusDays(2), 600, 4, 600L, 0),
+            com.family.babygrowth.ui.care.DailyTrend(today.minusDays(1), 0, 6, 600L, 6),
+            com.family.babygrowth.ui.care.DailyTrend(today, 100, 1, 90L, 0),
+        )
+        assertEquals(
+            "过去 1 个计 ml 日日均 600 ml（另有 1 天纯亲喂，不含今日）",
+            CareAnalytics.summarizeSevenDayAverage(mixedTrend, today, isMilk = true),
+        )
+
+        // 仅今日有记录
+        val todayOnly = listOf(
+            com.family.babygrowth.ui.care.DailyTrend(today.minusDays(1), 0, 0, 0L, 0),
+            com.family.babygrowth.ui.care.DailyTrend(today, 150, 1, 90L, 0),
+        )
+        assertEquals(
+            "仅今日有记录（满 1 个完整自然日后计算日均）",
+            CareAnalytics.summarizeSevenDayAverage(todayOnly, today, isMilk = true),
+        )
+    }
 }

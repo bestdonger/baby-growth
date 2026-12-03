@@ -7,6 +7,7 @@ import com.family.babygrowth.data.SolidDetails
 import com.family.babygrowth.data.SolidFoodCodec
 import com.family.babygrowth.data.backup.BackupPayload
 import com.family.babygrowth.data.db.CareLog
+import com.family.babygrowth.data.db.CheckupQuestionEntity
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.db.ChildVaccineOption
 import com.family.babygrowth.data.db.DiaryEntry
@@ -282,6 +283,8 @@ object FamilySyncMerger {
             )
             val chosen = (if (pickRemote) rp else lp) ?: continue
             val mergedIllness = mergeIllnessDetails(lp?.second?.illnessDetails, rp?.second?.illnessDetails)
+            val mergedLinkedGrowth = chosen.second.linkedGrowthSyncId?.takeIf { it.isNotBlank() }
+                ?: (if (pickRemote) lp?.second?.linkedGrowthSyncId else rp?.second?.linkedGrowthSyncId)?.takeIf { it.isNotBlank() }
             val newId = medIdAlloc.keepOrAllocate(lp?.second?.id)
             mergedMedical.add(
                 chosen.second.copy(
@@ -289,6 +292,7 @@ object FamilySyncMerger {
                     childId = chosen.first,
                     syncId = k,
                     illnessDetails = mergedIllness,
+                    linkedGrowthSyncId = mergedLinkedGrowth,
                 )
             )
             val srcPhotos = if (pickRemote) rpPhotos else lpPhotos
@@ -332,6 +336,49 @@ object FamilySyncMerger {
             )
         }
 
+        // 10. 合并儿保待问医生问题（按 UUID syncId 合并；CHECKUP_QUESTION 墓碑终结生效防删后复活；保留较早 createdAt 维持勾选排序稳定）
+        val questionMap = linkedMapOf<String, Pair<Pair<Long, CheckupQuestionEntity>?, Pair<Long, CheckupQuestionEntity>?>>()
+        for (q in local.checkupQuestions) {
+            val (cid, ck) = localChildIdToResolved[q.childId] ?: continue
+            val k = effectiveSyncId(q.syncId, "$ck|question|${q.id}")
+            questionMap[k] = (cid to q) to questionMap[k]?.second
+        }
+        for (q in remote.checkupQuestions) {
+            val (cid, ck) = remoteChildIdToResolved[q.childId] ?: continue
+            val k = effectiveSyncId(q.syncId, "$ck|question|${q.id}")
+            questionMap[k] = questionMap[k]?.first to (cid to q)
+        }
+        val questionIdAlloc = IdAllocator(local.checkupQuestions.map { it.id })
+        val mergedQuestions = mutableListOf<CheckupQuestionEntity>()
+        for ((k, pair) in questionMap.entries.sortedBy { if (it.value.first != null) 0 else 1 }) {
+            if (tombstonesMap.containsKey(SyncTombstone.CHECKUP_QUESTION to k)) continue
+            val (lp, rp) = pair
+            val pickRemote = rp != null && (
+                lp == null || isStrictlyPreferred(
+                    candidate = rp.second,
+                    current = lp.second,
+                    updatedAtOf = { it.updatedAt },
+                    tieBreakerOf = {
+                        Json.encodeToString(listOf(it.text, it.checked.toString(), it.createdAt.toString()))
+                    },
+                )
+            )
+            val chosen = (if (pickRemote) rp else lp) ?: continue
+            val mergedCreatedAt = listOfNotNull(
+                lp?.second?.createdAt?.takeIf { it > 0L },
+                rp?.second?.createdAt?.takeIf { it > 0L },
+            ).minOrNull() ?: chosen.second.createdAt
+            val newId = questionIdAlloc.keepOrAllocate(lp?.second?.id)
+            mergedQuestions.add(
+                chosen.second.copy(
+                    id = newId,
+                    childId = chosen.first,
+                    syncId = k,
+                    createdAt = mergedCreatedAt,
+                )
+            )
+        }
+
         val mergedTombstones = tombstonesMap.entries
             .map { (k, ts) -> SyncTombstone(k.first, k.second, ts) }
             .sortedWith(compareBy({ it.entityType }, { it.syncKey }))
@@ -349,6 +396,8 @@ object FamilySyncMerger {
             photos = mergedPhotos,
             tombstones = mergedTombstones,
             teeth = mergedTeeth,
+            checkupQuestions = mergedQuestions.sortedWith(compareBy({ it.childId }, { it.createdAt }, { it.id })),
+            hasCheckupQuestionsSection = true,
         )
 
         val localSig = semanticSignature(local)
@@ -433,6 +482,7 @@ object FamilySyncMerger {
                 m.hospital,
                 m.title,
                 m.note,
+                m.linkedGrowthSyncId.orEmpty(),
                 Json.encodeToString(orderedPhotos),
             )
         )
@@ -547,10 +597,14 @@ object FamilySyncMerger {
                 .sorted().forEach { append("D:").append(it).append('\n') }
             p.careLogs.map { "${ck(it.childId)}|${it.syncId}|${it.kind}|${it.start}|${it.end}|${it.amountMl}|${it.side}|${it.diaper}|${it.note}|${SolidFoodCodec.canonicalSignature(it.solidDetails)}|${it.updatedAt}" }
                 .sorted().forEach { append("K:").append(it).append('\n') }
-            p.medical.map { "${ck(it.childId)}|${it.syncId}|${it.day}|${it.kind}|${it.hospital}|${it.title}|${it.note}|${IllnessCodec.canonicalSignature(it.illnessDetails)}|${it.updatedAt}|${photoMap[Photo.MEDICAL to it.id]}" }
-                .sorted().forEach { append("M:").append(it).append('\n') }
+            p.medical.map {
+                val linkSuffix = it.linkedGrowthSyncId?.takeIf { s -> s.isNotBlank() }?.let { s -> "|L=$s" }.orEmpty()
+                "${ck(it.childId)}|${it.syncId}|${it.day}|${it.kind}|${it.hospital}|${it.title}|${it.note}|${IllnessCodec.canonicalSignature(it.illnessDetails)}$linkSuffix|${it.updatedAt}|${photoMap[Photo.MEDICAL to it.id]}"
+            }.sorted().forEach { append("M:").append(it).append('\n') }
             p.teeth.map { "${ck(it.childId)}|${it.toothKey}|${it.eruptedDay}|${it.note}|${it.updatedAt}" }
                 .sorted().forEach { append("E:").append(it).append('\n') }
+            p.checkupQuestions.map { "${ck(it.childId)}|${it.syncId}|${it.text}|${it.checked}|${it.createdAt}|${it.updatedAt}" }
+                .sorted().forEach { append("Q:").append(it).append('\n') }
             p.tombstones.map { "${it.entityType}|${it.syncKey}|${it.deletedAt}" }
                 .sorted().forEach { append("T:").append(it).append('\n') }
         }

@@ -3,6 +3,7 @@ package com.family.babygrowth.data
 import androidx.room.withTransaction
 import com.family.babygrowth.data.db.AppDatabase
 import com.family.babygrowth.data.db.CareLog
+import com.family.babygrowth.data.db.CheckupQuestionEntity
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.db.ChildVaccineOption
 import com.family.babygrowth.data.db.DiaryEntry
@@ -28,6 +29,15 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 
 @OptIn(ExperimentalCoroutinesApi::class)
+sealed interface CheckupGrowthLinkMode {
+    data object None : CheckupGrowthLinkMode
+    data object CreateNew : CheckupGrowthLinkMode
+    data class UpdateExisting(
+        val targetGrowthSyncId: String,
+        val overwriteNonNull: Boolean = true,
+    ) : CheckupGrowthLinkMode
+}
+
 class BabyRepository(
     private val db: AppDatabase,
     private val prefs: AppPrefs,
@@ -359,7 +369,8 @@ class BabyRepository(
             val stored = if (record.id > 0L) dao.growthById(record.id) else null
             val syncKey = record.syncId.ifBlank { stored?.syncId ?: "" }
             if (syncKey.isNotBlank()) {
-                dao.putTombstone(SyncTombstone(SyncTombstone.GROWTH, syncKey, now))
+                val tombAt = maxOf(now, maxOf(record.updatedAt, stored?.updatedAt ?: 0L) + 1L)
+                dao.putTombstone(SyncTombstone(SyncTombstone.GROWTH, syncKey, tombAt))
             }
             dao.deleteGrowth(stored ?: record)
         }
@@ -605,9 +616,35 @@ class BabyRepository(
             records.map { it to (byOwner[it.id] ?: emptyList()) }
         }
 
-    suspend fun saveMedical(record: MedicalRecord, photoPaths: List<String>): Boolean {
+    suspend fun saveMedical(record: MedicalRecord, photoPaths: List<String>): Boolean =
+        saveCheckupWithGrowth(
+            record = record,
+            photoPaths = photoPaths,
+            weightKg = null,
+            heightCm = null,
+            headCm = null,
+            growthLinkMode = CheckupGrowthLinkMode.None,
+        )
+
+    /**
+     * 儿保体检 × 生长曲线原子保存通道：
+     * 在同一 Room 事务内保存体检记录、照片引用以及可选的关联生长测量记录（新建或更新已有），
+     * 并在事务提交后只触发一次云同步变更通知。删除体检时绝不连带删除独立的生长测量。
+     */
+    suspend fun saveCheckupWithGrowth(
+        record: MedicalRecord,
+        photoPaths: List<String>,
+        weightKg: Double?,
+        heightCm: Double?,
+        headCm: Double?,
+        growthLinkMode: CheckupGrowthLinkMode,
+    ): Boolean {
         val now = System.currentTimeMillis()
         val isEdit = record.id != 0L
+        val safeW = weightKg?.takeIf { it.isFinite() && it > 0.0 }
+        val safeH = heightCm?.takeIf { it.isFinite() && it > 0.0 }
+        val safeHc = headCm?.takeIf { it.isFinite() && it > 0.0 }
+        val hasAnyMetric = safeW != null || safeH != null || safeHc != null
         var unreferencedPhotos: List<String> = emptyList()
         val saved = db.withTransaction {
             val existing = if (isEdit) dao.medicalById(record.id) else null
@@ -615,6 +652,83 @@ class BabyRepository(
             if (isEdit && (existing == null || existing.childId != record.childId || (targetSyncId.isNotBlank() && dao.tombstone(SyncTombstone.MEDICAL, targetSyncId) != null))) {
                 return@withTransaction false
             }
+
+            var resolvedGrowthSyncId: String? = if (record.kind == MedicalRecord.CHECKUP) {
+                record.linkedGrowthSyncId
+            } else {
+                null
+            }
+            if (record.kind == MedicalRecord.CHECKUP && hasAnyMetric) {
+                when (growthLinkMode) {
+                    CheckupGrowthLinkMode.None -> Unit
+                    CheckupGrowthLinkMode.CreateNew -> {
+                        val gSyncId = UUID.randomUUID().toString()
+                        val growthNote = record.title.trim().ifBlank { "儿保体检" }
+                        dao.upsertGrowth(
+                            GrowthRecord(
+                                childId = record.childId,
+                                day = record.day,
+                                weightKg = safeW,
+                                heightCm = safeH,
+                                headCm = safeHc,
+                                note = growthNote,
+                                syncId = gSyncId,
+                                updatedAt = now,
+                            )
+                        )
+                        dao.clearTombstone(SyncTombstone.GROWTH, gSyncId)
+                        resolvedGrowthSyncId = gSyncId
+                    }
+                    is CheckupGrowthLinkMode.UpdateExisting -> {
+                        val existingGrowth = dao.growthBySyncId(record.childId, growthLinkMode.targetGrowthSyncId)
+                        val isOwnExistingLinkWithDateEdit = existing != null &&
+                            !existing.linkedGrowthSyncId.isNullOrBlank() &&
+                            existing.linkedGrowthSyncId == existingGrowth?.syncId &&
+                            record.day != existing.day
+                        val targetStillValidOnDay = existingGrowth != null &&
+                            dao.tombstone(SyncTombstone.GROWTH, existingGrowth.syncId) == null &&
+                            (existingGrowth.day == record.day || isOwnExistingLinkWithDateEdit)
+                        if (targetStillValidOnDay) {
+                            val mergedW = if (growthLinkMode.overwriteNonNull) (safeW ?: existingGrowth.weightKg) else (existingGrowth.weightKg ?: safeW)
+                            val mergedH = if (growthLinkMode.overwriteNonNull) (safeH ?: existingGrowth.heightCm) else (existingGrowth.heightCm ?: safeH)
+                            val mergedHc = if (growthLinkMode.overwriteNonNull) (safeHc ?: existingGrowth.headCm) else (existingGrowth.headCm ?: safeHc)
+                            val changed = mergedW != existingGrowth.weightKg ||
+                                mergedH != existingGrowth.heightCm ||
+                                mergedHc != existingGrowth.headCm ||
+                                existingGrowth.day != record.day
+                            if (changed) {
+                                val updatedGrowth = existingGrowth.copy(
+                                    day = record.day,
+                                    weightKg = mergedW,
+                                    heightCm = mergedH,
+                                    headCm = mergedHc,
+                                    updatedAt = maxOf(now, existingGrowth.updatedAt + 1L),
+                                )
+                                dao.upsertGrowth(updatedGrowth)
+                            }
+                            resolvedGrowthSyncId = existingGrowth.syncId
+                        } else {
+                            // 原关联生长记录已被删除，按不复活墓碑原则新建一条并重新关联
+                            val gSyncId = UUID.randomUUID().toString()
+                            dao.upsertGrowth(
+                                GrowthRecord(
+                                    childId = record.childId,
+                                    day = record.day,
+                                    weightKg = safeW,
+                                    heightCm = safeH,
+                                    headCm = safeHc,
+                                    note = record.title.trim().ifBlank { "儿保体检" },
+                                    syncId = gSyncId,
+                                    updatedAt = now,
+                                )
+                            )
+                            dao.clearTombstone(SyncTombstone.GROWTH, gSyncId)
+                            resolvedGrowthSyncId = gSyncId
+                        }
+                    }
+                }
+            }
+
             val normalizedIllness = record.illnessDetails?.let { raw ->
                 val clean = IllnessCodec.sanitize(raw)
                 val prevRev = existing?.illnessDetails?.revisedAt ?: 0L
@@ -622,6 +736,7 @@ class BabyRepository(
             }
             val stamped = record.copy(
                 illnessDetails = normalizedIllness,
+                linkedGrowthSyncId = resolvedGrowthSyncId,
                 syncId = newSyncId(targetSyncId),
                 updatedAt = now,
             )
@@ -801,6 +916,129 @@ class BabyRepository(
             dao.deleteTooth(childId, cleanKey)
         }
         notifyMutated()
+    }
+
+    // ---- 儿保待问医生问题（跨手机云同步） ----
+    fun checkupQuestions(childId: Long): Flow<List<CheckupQuestionEntity>> =
+        dao.checkupQuestions(childId)
+
+    /** 一次性幂等迁移旧版 AppPrefs 中的待问问题到 Room，使用固定早期 updatedAt 防止覆盖另一台已勾选状态 */
+    suspend fun migrateLegacyCheckupQuestionsIfNeeded() {
+        if (prefs.isCheckupQuestionsMigratedToDb()) return
+        val children = dao.childrenNow()
+        var insertedAny = false
+        var hadParseFailure = false
+        db.withTransaction {
+            for (child in children) {
+                val keys = buildList {
+                    if (child.syncId.isNotBlank()) add(child.syncId)
+                    add("id_${child.id}")
+                }.distinct()
+                val seenIds = mutableSetOf<String>()
+                var orderIdx = 0L
+                for (key in keys) {
+                    val parsed = prefs.readLegacyCheckupQuestionsStrict(key)
+                    if (parsed == null) {
+                        hadParseFailure = true
+                        continue
+                    }
+                    for ((rawIdx, legacy) in parsed.withIndex()) {
+                        val cleanText = legacy.text.trim()
+                        if (cleanText.isEmpty()) continue
+                        val sid = legacy.id.trim().ifBlank {
+                            val childKey = child.syncId.ifBlank { "id_${child.id}" }
+                            UUID.nameUUIDFromBytes("legacy-q:$childKey:$key:$rawIdx:$cleanText".toByteArray(Charsets.UTF_8)).toString()
+                        }
+                        if (!seenIds.add(sid)) continue
+                        if (dao.checkupQuestionBySyncId(sid) != null) continue
+                        if (dao.tombstone(SyncTombstone.CHECKUP_QUESTION, sid) != null) continue
+                        dao.upsertCheckupQuestion(
+                            CheckupQuestionEntity(
+                                childId = child.id,
+                                syncId = sid,
+                                text = cleanText,
+                                checked = legacy.checked,
+                                createdAt = 1_000L + orderIdx,
+                                updatedAt = 1_000L,
+                            )
+                        )
+                        orderIdx++
+                        insertedAny = true
+                    }
+                }
+            }
+        }
+        if (!hadParseFailure) {
+            prefs.markCheckupQuestionsMigratedToDb()
+        }
+        if (insertedAny) notifyMutated()
+    }
+
+    suspend fun addCheckupQuestion(childId: Long, rawText: String): Boolean {
+        val clean = rawText.trim()
+        if (clean.isEmpty()) return false
+        val now = System.currentTimeMillis()
+        val added = db.withTransaction {
+            val existing = dao.checkupQuestionsOfChildNow(childId)
+            if (existing.size >= AppPrefs.MAX_CHECKUP_QUESTIONS) return@withTransaction false
+            val sid = UUID.randomUUID().toString()
+            dao.upsertCheckupQuestion(
+                CheckupQuestionEntity(
+                    childId = childId,
+                    syncId = sid,
+                    text = clean,
+                    checked = false,
+                    createdAt = now,
+                    updatedAt = now,
+                )
+            )
+            dao.clearTombstone(SyncTombstone.CHECKUP_QUESTION, sid)
+            true
+        }
+        if (added) notifyMutated()
+        return added
+    }
+
+    suspend fun setCheckupQuestionChecked(syncId: String, checked: Boolean) {
+        val now = System.currentTimeMillis()
+        val updated = db.withTransaction {
+            val cur = dao.checkupQuestionBySyncId(syncId) ?: return@withTransaction false
+            if (cur.checked == checked) return@withTransaction false
+            dao.upsertCheckupQuestion(
+                cur.copy(
+                    checked = checked,
+                    updatedAt = maxOf(now, cur.updatedAt + 1L),
+                )
+            )
+            true
+        }
+        if (updated) notifyMutated()
+    }
+
+    suspend fun deleteCheckupQuestion(syncId: String) {
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            val cur = dao.checkupQuestionBySyncId(syncId)
+            val tombAt = maxOf(now, cur?.updatedAt ?: 0L)
+            dao.putTombstone(SyncTombstone(SyncTombstone.CHECKUP_QUESTION, syncId, tombAt))
+            dao.deleteCheckupQuestionBySyncId(syncId)
+        }
+        notifyMutated()
+    }
+
+    suspend fun clearCheckedQuestions(childId: Long) {
+        val now = System.currentTimeMillis()
+        val removed = db.withTransaction {
+            val checkedItems = dao.checkupQuestionsOfChildNow(childId).filter { it.checked }
+            if (checkedItems.isEmpty()) return@withTransaction false
+            for (item in checkedItems) {
+                val tombAt = maxOf(now, item.updatedAt)
+                dao.putTombstone(SyncTombstone(SyncTombstone.CHECKUP_QUESTION, item.syncId, tombAt))
+                dao.deleteCheckupQuestionBySyncId(item.syncId)
+            }
+            true
+        }
+        if (removed) notifyMutated()
     }
 
     fun <T> forActiveChild(block: (Child) -> Flow<T>, empty: T): Flow<T> =

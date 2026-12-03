@@ -1,10 +1,12 @@
 package com.family.babygrowth.data
 
+import androidx.core.content.edit
+
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
-import android.media.ExifInterface
+import androidx.exifinterface.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import com.family.babygrowth.data.backup.BackupCodec
@@ -95,28 +97,28 @@ class AppPrefs(context: Context) {
 
     fun setThemeMode(mode: ThemeMode) {
         _themeMode.value = mode
-        sp.edit().putString(KEY_THEME_MODE, mode.name).apply()
+        sp.edit { putString(KEY_THEME_MODE, mode.name) }
     }
 
     fun setThemePalette(palette: ThemePalette) {
         _themePalette.value = palette
-        sp.edit().putString(KEY_THEME_PALETTE, palette.id).apply()
+        sp.edit { putString(KEY_THEME_PALETTE, palette.id) }
     }
 
     fun setActiveChildId(id: Long?) {
         _activeChildId.value = id
-        sp.edit().putLong(KEY_ACTIVE_CHILD, id ?: -1L).apply()
+        sp.edit { putLong(KEY_ACTIVE_CHILD, id ?: -1L) }
     }
 
     fun setReminderEnabled(enabled: Boolean) {
         _reminderEnabled.value = enabled
-        sp.edit().putBoolean(KEY_REMINDER_ENABLED, enabled).apply()
+        sp.edit { putBoolean(KEY_REMINDER_ENABLED, enabled) }
     }
 
     fun setReminderDaysBefore(days: Int) {
         val clamped = days.coerceIn(0, 14)
         _reminderDaysBefore.value = clamped
-        sp.edit().putInt(KEY_REMINDER_DAYS, clamped).apply()
+        sp.edit { putInt(KEY_REMINDER_DAYS, clamped) }
     }
 
     fun sentReminderKeys(): Set<String> =
@@ -126,19 +128,19 @@ class AppPrefs(context: Context) {
         if (keys.isEmpty()) return
         val merged = sentReminderKeys().toMutableSet().apply { addAll(keys) }
         val trimmed = if (merged.size > 300) merged.sorted().takeLast(300).toSet() else merged
-        sp.edit().putStringSet(KEY_SENT_REMINDERS, trimmed).apply()
+        sp.edit { putStringSet(KEY_SENT_REMINDERS, trimmed) }
     }
 
     fun lastUpdateCheckAt(): Long = sp.getLong(KEY_LAST_UPDATE_CHECK, 0L)
 
     fun setLastUpdateCheckAt(ts: Long) {
-        sp.edit().putLong(KEY_LAST_UPDATE_CHECK, ts).apply()
+        sp.edit { putLong(KEY_LAST_UPDATE_CHECK, ts) }
     }
 
     fun lastUpdateCheckDay(): Long = sp.getLong(KEY_LAST_UPDATE_CHECK_DAY, 0L)
 
     fun setLastUpdateCheckDay(epochDay: Long) {
-        sp.edit().putLong(KEY_LAST_UPDATE_CHECK_DAY, epochDay).apply()
+        sp.edit { putLong(KEY_LAST_UPDATE_CHECK_DAY, epochDay) }
     }
 
     fun lastUpdatePromptDay(): Long = sp.getLong(KEY_LAST_UPDATE_PROMPT_DAY, 0L)
@@ -146,41 +148,41 @@ class AppPrefs(context: Context) {
     fun lastUpdatePromptVersionCode(): Int = sp.getInt(KEY_LAST_UPDATE_PROMPT_CODE, 0)
 
     fun setLastUpdatePrompt(epochDay: Long, versionCode: Int) {
-        sp.edit()
-            .putLong(KEY_LAST_UPDATE_PROMPT_DAY, epochDay)
-            .putInt(KEY_LAST_UPDATE_PROMPT_CODE, versionCode)
-            .apply()
+        sp.edit {
+            putLong(KEY_LAST_UPDATE_PROMPT_DAY, epochDay)
+            putInt(KEY_LAST_UPDATE_PROMPT_CODE, versionCode)
+        }
     }
 
     fun cachedUpdateManifestJson(): String = sp.getString(KEY_CACHED_UPDATE_MANIFEST, "") ?: ""
 
     fun setCachedUpdateManifestJson(rawJson: String?) {
-        val ed = sp.edit()
-        if (rawJson.isNullOrBlank()) ed.remove(KEY_CACHED_UPDATE_MANIFEST)
-        else ed.putString(KEY_CACHED_UPDATE_MANIFEST, rawJson)
-        ed.apply()
+        sp.edit {
+            if (rawJson.isNullOrBlank()) remove(KEY_CACHED_UPDATE_MANIFEST)
+            else putString(KEY_CACHED_UPDATE_MANIFEST, rawJson)
+        }
     }
 
     fun ignoredUpdateVersionCode(): Int = sp.getInt(KEY_IGNORED_UPDATE_CODE, 0)
 
     fun setIgnoredUpdateVersionCode(versionCode: Int) {
-        sp.edit().putInt(KEY_IGNORED_UPDATE_CODE, versionCode).apply()
+        sp.edit { putInt(KEY_IGNORED_UPDATE_CODE, versionCode) }
     }
 
     fun lastWorkingUpdateProxy(): String = sp.getString(KEY_LAST_WORKING_UPDATE_PROXY, "") ?: ""
 
     fun setLastWorkingUpdateProxy(prefix: String?) {
-        val ed = sp.edit()
-        if (prefix.isNullOrBlank()) ed.remove(KEY_LAST_WORKING_UPDATE_PROXY)
-        else ed.putString(KEY_LAST_WORKING_UPDATE_PROXY, prefix)
-        ed.apply()
+        sp.edit {
+            if (prefix.isNullOrBlank()) remove(KEY_LAST_WORKING_UPDATE_PROXY)
+            else putString(KEY_LAST_WORKING_UPDATE_PROXY, prefix)
+        }
     }
 
     fun highestVerifiedUpdateVersionCode(): Int = sp.getInt(KEY_HIGHEST_VERIFIED_UPDATE_CODE, 0)
 
     fun setHighestVerifiedUpdateVersionCode(versionCode: Int) {
         if (versionCode > highestVerifiedUpdateVersionCode()) {
-            sp.edit().putInt(KEY_HIGHEST_VERIFIED_UPDATE_CODE, versionCode).apply()
+            sp.edit { putInt(KEY_HIGHEST_VERIFIED_UPDATE_CODE, versionCode) }
         }
     }
 
@@ -191,12 +193,27 @@ class AppPrefs(context: Context) {
         }.getOrDefault(emptyList())
     }
 
+    /** 迁移专用：区分「键不存在（空）」与「JSON 损坏（null）」，防止迁移误标完成 */
+    fun readLegacyCheckupQuestionsStrict(childKey: String): List<CheckupQuestion>? {
+        val raw = sp.getString("$KEY_CHECKUP_QUESTIONS_PREFIX$childKey", null) ?: return emptyList()
+        return runCatching {
+            checkupJson.decodeFromString<List<CheckupQuestion>>(raw)
+        }.getOrNull()
+    }
+
+    fun isCheckupQuestionsMigratedToDb(): Boolean =
+        sp.getBoolean(KEY_CHECKUP_QUESTIONS_MIGRATED_DB, false)
+
+    fun markCheckupQuestionsMigratedToDb() {
+        sp.edit { putBoolean(KEY_CHECKUP_QUESTIONS_MIGRATED_DB, true) }
+    }
+
     fun saveCheckupQuestions(childKey: String, questions: List<CheckupQuestion>) {
         val cleaned = questions
             .map { it.copy(text = it.text.trim()) }
             .filter { it.text.isNotEmpty() }
             .take(MAX_CHECKUP_QUESTIONS)
-        sp.edit().putString("$KEY_CHECKUP_QUESTIONS_PREFIX$childKey", checkupJson.encodeToString(cleaned)).apply()
+        sp.edit { putString("$KEY_CHECKUP_QUESTIONS_PREFIX$childKey", checkupJson.encodeToString(cleaned)) }
     }
 
     companion object {
@@ -217,6 +234,7 @@ class AppPrefs(context: Context) {
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_THEME_PALETTE = "theme_palette"
         private const val KEY_CHECKUP_QUESTIONS_PREFIX = "checkup_questions_v1_"
+        private const val KEY_CHECKUP_QUESTIONS_MIGRATED_DB = "checkup_questions_migrated_to_db_v1"
     }
 }
 

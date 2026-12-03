@@ -16,7 +16,10 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
-import android.media.ExifInterface
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.toColorInt
+import androidx.core.graphics.withSave
+import androidx.exifinterface.media.ExifInterface
 import android.os.Build
 import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -94,14 +97,14 @@ object ShareCardGenerator {
         avatarFile: File?,
         featuredPhotoFile: File?,
     ): Bitmap {
-        val bmp = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888)
+        val bmp = createBitmap(WIDTH, HEIGHT)
         val canvas = Canvas(bmp)
 
         // 1. 柔和奶油→蜜桃渐变背景
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = LinearGradient(
                 0f, 0f, WIDTH.toFloat(), HEIGHT.toFloat(),
-                intArrayOf(Color.parseColor("#FFF9F4"), Color.parseColor("#FFEAE3"), Color.parseColor("#FFF4EE")),
+                intArrayOf("#FFF9F4".toColorInt(), "#FFEAE3".toColorInt(), "#FFF4EE".toColorInt()),
                 floatArrayOf(0f, 0.55f, 1f),
                 Shader.TileMode.CLAMP,
             )
@@ -109,7 +112,7 @@ object ShareCardGenerator {
         canvas.drawRect(0f, 0f, WIDTH.toFloat(), HEIGHT.toFloat(), bgPaint)
 
         // 装饰柔光圆斑
-        val decoPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#44FFFFFF") }
+        val decoPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = "#44FFFFFF".toColorInt() }
         canvas.drawCircle(140f, 160f, 200f, decoPaint)
         canvas.drawCircle(960f, 1280f, 240f, decoPaint)
 
@@ -117,7 +120,7 @@ object ShareCardGenerator {
         val cardRect = RectF(64f, 76f, WIDTH - 64f, HEIGHT - 96f)
         val cardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            setShadowLayer(28f, 0f, 12f, Color.parseColor("#22B86A5E"))
+            setShadowLayer(28f, 0f, 12f, "#22B86A5E".toColorInt())
         }
         canvas.drawRoundRect(cardRect, 48f, 48f, cardPaint)
 
@@ -130,7 +133,7 @@ object ShareCardGenerator {
             drawCircleBitmap(canvas, avatarBmp, avatarCenterX, avatarCenterY, avatarRadius)
             avatarBmp.recycle()
         } else {
-            val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#A63722") }
+            val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = "#A63722".toColorInt() }
             canvas.drawCircle(avatarCenterX, avatarCenterY, avatarRadius, circlePaint)
             val initPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
@@ -143,14 +146,14 @@ object ShareCardGenerator {
         }
 
         val namePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#3E2D28")
+            color = "#3E2D28".toColorInt()
             textSize = 54f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
         canvas.drawText(data.babyName, 286f, 188f, namePaint)
 
         val agePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#8A726A")
+            color = "#8A726A".toColorInt()
             textSize = 34f
         }
         canvas.drawText("${data.ageText} · 来到世界第 ${data.daysOld + 1} 天", 286f, 240f, agePaint)
@@ -162,17 +165,17 @@ object ShareCardGenerator {
             drawRoundedCropBitmap(canvas, photoBmp, photoRect, 34f)
             photoBmp.recycle()
         } else {
-            val placeholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFF2EC") }
+            val placeholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = "#FFF2EC".toColorInt() }
             canvas.drawRoundRect(photoRect, 34f, 34f, placeholderPaint)
             val bigDayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#A63722")
+                color = "#A63722".toColorInt()
                 textSize = 112f
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 textAlign = Paint.Align.CENTER
             }
             canvas.drawText("Day ${data.daysOld + 1}", photoRect.centerX(), photoRect.centerY() + 14f, bigDayPaint)
             val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#76554D")
+                color = "#76554D".toColorInt()
                 textSize = 36f
                 textAlign = Paint.Align.CENTER
             }
@@ -181,7 +184,7 @@ object ShareCardGenerator {
 
         // 5. 标题 / 祝福语
         val headlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#3E2D28")
+            color = "#3E2D28".toColorInt()
             textSize = 44f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textAlign = Paint.Align.CENTER
@@ -202,16 +205,16 @@ object ShareCardGenerator {
         items.forEachIndexed { idx, (label, value, bgHex) ->
             val left = 112f + idx * (pillW + gap)
             val rect = RectF(left, pillY, left + pillW, pillY + pillH)
-            val pBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor(bgHex) }
+            val pBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bgHex.toColorInt() }
             canvas.drawRoundRect(rect, 28f, 28f, pBg)
 
             val pLabel = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#7D6B65")
+                color = "#7D6B65".toColorInt()
                 textSize = 30f
                 textAlign = Paint.Align.CENTER
             }
             val pVal = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#3E2D28")
+                color = "#3E2D28".toColorInt()
                 textSize = 36f
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 textAlign = Paint.Align.CENTER
@@ -222,7 +225,7 @@ object ShareCardGenerator {
 
         // 7. 落款
         val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#76554D")
+            color = "#76554D".toColorInt()
             textSize = 28f
             textAlign = Paint.Align.CENTER
         }
@@ -277,19 +280,19 @@ object ShareCardGenerator {
     }
 
     private fun drawCircleBitmap(canvas: Canvas, src: Bitmap, cx: Float, cy: Float, r: Float) {
-        val save = canvas.save()
-        val path = Path().apply { addCircle(cx, cy, r, Path.Direction.CW) }
-        canvas.clipPath(path)
-        drawCenterCrop(canvas, src, RectF(cx - r, cy - r, cx + r, cy + r))
-        canvas.restoreToCount(save)
+        canvas.withSave {
+            val path = Path().apply { addCircle(cx, cy, r, Path.Direction.CW) }
+            clipPath(path)
+            drawCenterCrop(this, src, RectF(cx - r, cy - r, cx + r, cy + r))
+        }
     }
 
     private fun drawRoundedCropBitmap(canvas: Canvas, src: Bitmap, dst: RectF, radius: Float) {
-        val save = canvas.save()
-        val path = Path().apply { addRoundRect(dst, radius, radius, Path.Direction.CW) }
-        canvas.clipPath(path)
-        drawCenterCrop(canvas, src, dst)
-        canvas.restoreToCount(save)
+        canvas.withSave {
+            val path = Path().apply { addRoundRect(dst, radius, radius, Path.Direction.CW) }
+            clipPath(path)
+            drawCenterCrop(this, src, dst)
+        }
     }
 
     private fun drawCenterCrop(canvas: Canvas, src: Bitmap, dst: RectF) {

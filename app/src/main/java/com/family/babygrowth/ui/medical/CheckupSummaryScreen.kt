@@ -133,16 +133,15 @@ fun CheckupSummaryScreen(
         )
     }
 
-    val durableChildKey = remember(child.id, child.syncId) {
-        child.syncId.ifBlank { "id_${child.id}" }
+    val dbQuestionsFlow = remember(child.id) { container.repo.checkupQuestions(child.id) }
+    val rawDbQuestions by dbQuestionsFlow.collectAsState(initial = emptyList())
+    val questions = remember(rawDbQuestions, child.id) {
+        rawDbQuestions
+            .filter { it.childId == child.id }
+            .map { CheckupQuestion(id = it.syncId, text = it.text, checked = it.checked) }
     }
-    var questions by remember(durableChildKey) { mutableStateOf(container.prefs.checkupQuestions(durableChildKey)) }
-    var draftQuestion by remember(durableChildKey) { mutableStateOf("") }
-
-    fun updateQuestions(next: List<CheckupQuestion>) {
-        questions = next
-        container.prefs.saveCheckupQuestions(durableChildKey, next)
-    }
+    var draftQuestion by remember(child.id) { mutableStateOf("") }
+    var previewSummaryText by remember(child.id) { mutableStateOf<String?>(null) }
 
     fun tryAddQuestion(rawText: String): Boolean {
         val trimmed = rawText.trim()
@@ -154,24 +153,19 @@ fun CheckupSummaryScreen(
             }
             return false
         }
-        updateQuestions(
-            questions + CheckupQuestion(
-                id = UUID.randomUUID().toString(),
-                text = trimmed,
-            )
-        )
+        scope.launch {
+            val added = container.repo.addCheckupQuestion(child.id, trimmed)
+            if (!added) {
+                snackbarHostState.currentSnackbarData?.dismiss()
+                snackbarHostState.showSnackbar("最多保存 ${AppPrefs.MAX_CHECKUP_QUESTIONS} 条待问问题，请先删除或清理已勾选项")
+            }
+        }
         return true
     }
 
-    fun copySummaryText() {
+    fun openSummaryPreview() {
         val ready = summary ?: return
-        val text = CheckupSummaryBuilder.formatPlainText(ready, questions)
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        cm?.setPrimaryClip(ClipData.newPlainText("${child.name}儿保体检摘要", text))
-        scope.launch {
-            snackbarHostState.currentSnackbarData?.dismiss()
-            snackbarHostState.showSnackbar("已复制儿保体检摘要，可直接发给家人或门诊参考")
-        }
+        previewSummaryText = CheckupSummaryBuilder.formatPlainText(ready, questions)
     }
 
     val sem = AppTheme.colors
@@ -194,8 +188,8 @@ fun CheckupSummaryScreen(
                         }
                     },
                     actions = {
-                        TextButton(onClick = ::copySummaryText, enabled = summary != null) {
-                            Text("复制摘要", fontWeight = FontWeight.SemiBold)
+                        TextButton(onClick = ::openSummaryPreview, enabled = summary != null) {
+                            Text("预览 / 转发", fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
@@ -233,12 +227,15 @@ fun CheckupSummaryScreen(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = "儿保体检一页总览（待问清单保存在本机）",
+                            text = "儿保体检一页总览（待问清单支持云同步）",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = ::copySummaryText) {
-                            Text("复制摘要", fontWeight = FontWeight.SemiBold)
+                        TextButton(onClick = ::openSummaryPreview) {
+                            Text("预览 / 转发", fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
                     }
                 }
@@ -266,7 +263,7 @@ fun CheckupSummaryScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Button(
-                            onClick = ::copySummaryText,
+                            onClick = ::openSummaryPreview,
                             modifier = Modifier.heightIn(min = 48.dp),
                             shape = RoundedCornerShape(14.dp),
                         ) {
@@ -435,7 +432,7 @@ fun CheckupSummaryScreen(
             item(key = "questions") {
                 CheckupSectionCard(title = "五、待问儿保医生清单（${questions.size}/${AppPrefs.MAX_CHECKUP_QUESTIONS}）") {
                     Text(
-                        "提前记下想问医生的问题，体检完勾选即可，也会自动附在复制摘要里。",
+                        "提前记下想问医生的问题（支持多手机云同步，家人可共同补充与勾选），会自动附在儿保摘要里。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -516,9 +513,9 @@ fun CheckupSummaryScreen(
                                             value = item.checked,
                                             role = Role.Checkbox,
                                             onValueChange = { checked ->
-                                                updateQuestions(
-                                                    questions.map { if (it.id == item.id) it.copy(checked = checked) else it }
-                                                )
+                                                scope.launch {
+                                                    container.repo.setCheckupQuestionChecked(item.id, checked)
+                                                }
                                             },
                                         ),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -536,7 +533,11 @@ fun CheckupSummaryScreen(
                                     )
                                 }
                                 IconButton(
-                                    onClick = { updateQuestions(questions.filterNot { it.id == item.id }) },
+                                    onClick = {
+                                        scope.launch {
+                                            container.repo.deleteCheckupQuestion(item.id)
+                                        }
+                                    },
                                 ) {
                                     Icon(
                                         Icons.Default.Delete,
@@ -548,7 +549,7 @@ fun CheckupSummaryScreen(
                         }
                         if (questions.any { it.checked }) {
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                TextButton(onClick = { updateQuestions(questions.filterNot { it.checked }) }) {
+                                TextButton(onClick = { scope.launch { container.repo.clearCheckedQuestions(child.id) } }) {
                                     Text("清除已勾选")
                                 }
                             }
@@ -559,6 +560,22 @@ fun CheckupSummaryScreen(
 
             item(key = "bottom_spacer") { Spacer(Modifier.height(16.dp)) }
         }
+    }
+
+    previewSummaryText?.let { frozenText ->
+        SummaryPreviewSheet(
+            title = "儿保体检摘要预览",
+            subtitle = "核对内容后可一键复制或转发给家人/医生",
+            summaryText = frozenText,
+            clipLabel = "${child.name}儿保体检摘要",
+            onDismiss = { previewSummaryText = null },
+            onCopied = {
+                scope.launch {
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                    snackbarHostState.showSnackbar("已复制儿保体检摘要")
+                }
+            },
+        )
     }
 }
 

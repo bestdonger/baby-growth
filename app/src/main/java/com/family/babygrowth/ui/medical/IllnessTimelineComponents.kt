@@ -97,7 +97,9 @@ internal fun TemperatureCurveCard(
 ) {
     val sem = AppTheme.colors
     val cfg = LocalConfiguration.current
-    val stackActions = cfg.fontScale >= 1.25f || cfg.screenWidthDp < 360
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val windowWidthDp = with(density) { androidx.compose.ui.platform.LocalWindowInfo.current.containerSize.width.toDp().value }
+    val stackActions = cfg.fontScale >= 1.25f || windowWidthDp < 360f
     val tempPoints = remember(records, nowMillis, rangeHours) {
         IllnessHelper.temperatureSeries(records, nowMillis, rangeHours)
     }

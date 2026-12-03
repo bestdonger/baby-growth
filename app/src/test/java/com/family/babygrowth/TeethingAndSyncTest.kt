@@ -320,13 +320,13 @@ class TeethingAndSyncTest {
         assertEquals(BackupPayload.CLOUD_SYNC_VERSION, decoded.version)
         assertEquals(3, decoded.teeth.size)
 
-        // 手动 ZIP 含 v3.9 独有数据时升级到 version 4（防止 v3.8 静默丢数据）
+        // 手动 ZIP 写入 CURRENT_VERSION（防止旧版静默丢新字段）
         val zipOut = ByteArrayOutputStream()
         BackupCodec.writeZip(mergedAB, photoReader = { null }, output = zipOut, includePhotos = false)
         val tmpDir = Files.createTempDirectory("zip_v4_test").toFile()
         try {
             val staged = BackupCodec.extractZipToStaging(ByteArrayInputStream(zipOut.toByteArray()), tmpDir)
-            assertEquals(4, staged.payload.version)
+            assertEquals(BackupPayload.CURRENT_VERSION, staged.payload.version)
             assertEquals(3, staged.payload.teeth.size)
         } finally {
             tmpDir.deleteRecursively()
