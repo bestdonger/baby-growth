@@ -80,6 +80,10 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
           EXPECTED_SHA256: ${{ secrets.SIGNING_EXPECTED_SHA256 }}
+          SIGNING_STORE_FILE: ${{ steps.keystore.outputs.path }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           VER_NAME=$(grep -E 'val appVersionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
@@ -89,19 +93,49 @@ jobs:
             TAG_NAME="${INPUT_TAG:-v${VER_NAME}}"
           fi
 
+          if [ -z "$EXPECTED_SHA256" ]; then
+            echo "::error::Missing repository secret SIGNING_EXPECTED_SHA256. Refusing to publish unverified APK."
+            exit 1
+          fi
+
           SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -f "$SRC_APK" ]; then
             echo "::error::Compiled APK not found at $SRC_APK"
             exit 1
           fi
 
+          # Hard gate 1: verify actual APK packageName, versionCode, versionName via aapt2
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n1)
+          if [ -z "$AAPT2" ]; then
+            echo "::error::aapt2 not found in ANDROID_HOME/build-tools"
+            exit 1
+          fi
+          BADGING=$("$AAPT2" dump badging "$SRC_APK")
+          PKG_LINE=$(printf '%s\n' "$BADGING" | grep -m1 '^package:')
+          echo "$PKG_LINE"
+          ACTUAL_PKG=$(printf '%s\n' "$PKG_LINE" | sed -nE "s/.*name='([^']+)'.*/\1/p")
+          ACTUAL_CODE=$(printf '%s\n' "$PKG_LINE" | sed -nE "s/.*versionCode='([0-9]+)'.*/\1/p")
+          ACTUAL_NAME=$(printf '%s\n' "$PKG_LINE" | sed -nE "s/.*versionName='([^']+)'.*/\1/p")
+          if [ "$ACTUAL_PKG" != "com.family.babygrowth" ]; then
+            echo "::error::APK package mismatch! expected=com.family.babygrowth actual=$ACTUAL_PKG"
+            exit 1
+          fi
+          if [ "$ACTUAL_CODE" != "$VER_CODE" ] || [ "$ACTUAL_NAME" != "$VER_NAME" ]; then
+            echo "::error::APK version mismatch with build.gradle.kts! apk=${ACTUAL_NAME}(${ACTUAL_CODE}) gradle=${VER_NAME}(${VER_CODE})"
+            exit 1
+          fi
+          if [ "$TAG_NAME" != "v${ACTUAL_NAME}" ]; then
+            echo "::error::Release tag mismatch! tag=$TAG_NAME expected=v${ACTUAL_NAME}"
+            exit 1
+          fi
+
           OUT_DIR="$RUNNER_TEMP/release-artifacts"
           mkdir -p "$OUT_DIR"
-          APK_NAME="baby-growth-v${VER_NAME}-c${VER_CODE}.apk"
+          APK_NAME="baby-growth-v${ACTUAL_NAME}-c${ACTUAL_CODE}.apk"
           OUT_APK="$OUT_DIR/$APK_NAME"
           cp "$SRC_APK" "$OUT_APK"
 
-          # Verify APK signature with apksigner
+          # Hard gate 2: verify APK signature with apksigner (exact signer set match)
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
           if [ -z "$APKSIGNER" ]; then
             echo "::error::apksigner not found in ANDROID_HOME/build-tools"
@@ -109,13 +143,13 @@ jobs:
           fi
           VERIFY_OUT=$("$APKSIGNER" verify --print-certs "$OUT_APK")
           echo "$VERIFY_OUT"
-          SIGNER_SHA=$(echo "$VERIFY_OUT" | grep -i 'SHA-256 digest:' | head -n1 | awk '{print tolower($NF)}')
-          if [ -n "$EXPECTED_SHA256" ]; then
-            NORM_EXP=$(echo "$EXPECTED_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')
-            if [ "$SIGNER_SHA" != "$NORM_EXP" ]; then
-              echo "::error::APK signer SHA-256 mismatch! expected=$NORM_EXP actual=$SIGNER_SHA"
-              exit 1
-            fi
+          SIGNER_SHAS=$(printf '%s\n' "$VERIFY_OUT" | grep -i 'SHA-256 digest:' | awk '{print tolower($NF)}' | sort -u)
+          SIGNER_COUNT=$(printf '%s\n' "$SIGNER_SHAS" | grep -c .)
+          SIGNER_SHA=$(printf '%s\n' "$SIGNER_SHAS" | head -n1)
+          NORM_EXP=$(echo "$EXPECTED_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')
+          if [ "$SIGNER_COUNT" -ne 1 ] || [ "$SIGNER_SHA" != "$NORM_EXP" ]; then
+            echo "::error::APK signer SHA-256 mismatch! expected=$NORM_EXP actual=$SIGNER_SHAS (count=$SIGNER_COUNT)"
+            exit 1
           fi
 
           APK_SHA256=$(sha256sum "$OUT_APK" | awk '{print $1}')
@@ -124,10 +158,48 @@ jobs:
           APK_SIZE_MB=$(awk "BEGIN {printf \"%.2f\", $APK_SIZE_BYTES / 1048576}")
           PUBLISHED_AT_MS=$(($(date +%s) * 1000))
 
+          # Sign canonical manifest payload (including releaseNotes) with family-signing.keystore
+          SIGN_TOOL="$RUNNER_TEMP/SignManifest.java"
+          cat > "$SIGN_TOOL" <<'JEOF'
+          import java.io.File;
+          import java.nio.charset.StandardCharsets;
+          import java.security.KeyStore;
+          import java.security.PrivateKey;
+          import java.security.Signature;
+          import java.util.Base64;
+
+          public class SignManifest {
+              public static void main(String[] args) throws Exception {
+                  String storePath = System.getenv("SIGNING_STORE_FILE");
+                  String storePass = System.getenv("SIGNING_STORE_PASSWORD");
+                  String alias = System.getenv("SIGNING_KEY_ALIAS");
+                  String keyPass = System.getenv("SIGNING_KEY_PASSWORD");
+                  String notes = System.getenv("INPUT_RELEASE_NOTES");
+                  if (notes == null) notes = "";
+                  String payload = String.join("\n",
+                      "v2", args[0], args[1], args[2], args[3].toLowerCase(), args[4], args[5], args[6], notes.trim()
+                  );
+                  KeyStore ks = KeyStore.getInstance(new File(storePath), storePass.toCharArray());
+                  PrivateKey key = (PrivateKey) ks.getKey(alias, keyPass.toCharArray());
+                  String alg = switch (key.getAlgorithm().toUpperCase()) {
+                      case "EC" -> "SHA256withECDSA";
+                      case "DSA" -> "SHA256withDSA";
+                      default -> "SHA256withRSA";
+                  };
+                  Signature sig = Signature.getInstance(alg);
+                  sig.initSign(key);
+                  sig.update(payload.getBytes(StandardCharsets.UTF_8));
+                  System.out.print(Base64.getEncoder().encodeToString(sig.sign()));
+              }
+          }
+          JEOF
+          MANIFEST_SIG=$(java "$SIGN_TOOL" "$ACTUAL_CODE" "$ACTUAL_NAME" "releases/$APK_NAME" "$APK_SHA256" "$APK_SIZE_BYTES" "$TAG_NAME" "$PUBLISHED_AT_MS")
+          rm -f "$SIGN_TOOL"
+
           MANIFEST_PATH="$OUT_DIR/latest.json"
-          python3 - "$MANIFEST_PATH" "$VER_CODE" "$VER_NAME" "releases/$APK_NAME" "$APK_SHA256" "$APK_SIZE_BYTES" "$PUBLISHED_AT_MS" "$TAG_NAME" <<'PYEOF'
+          python3 - "$MANIFEST_PATH" "$ACTUAL_CODE" "$ACTUAL_NAME" "releases/$APK_NAME" "$APK_SHA256" "$APK_SIZE_BYTES" "$PUBLISHED_AT_MS" "$TAG_NAME" "$MANIFEST_SIG" <<'PYEOF'
           import json, os, sys
-          out_path, ver_code, ver_name, apk_key, sha256, size_bytes, published_at, tag_name = sys.argv[1:9]
+          out_path, ver_code, ver_name, apk_key, sha256, size_bytes, published_at, tag_name, manifest_sig = sys.argv[1:10]
           notes = os.environ.get("INPUT_RELEASE_NOTES", "").strip()
           manifest = {
               "versionCode": int(ver_code),
@@ -138,14 +210,15 @@ jobs:
               "releaseNotes": notes,
               "publishedAt": int(published_at),
               "tagName": tag_name,
+              "manifestSignature": manifest_sig,
           }
           with open(out_path, "w", encoding="utf-8") as f:
               json.dump(manifest, f, ensure_ascii=False, indent=2)
               f.write("\n")
           PYEOF
 
-          echo "version_name=$VER_NAME" >> "$GITHUB_OUTPUT"
-          echo "version_code=$VER_CODE" >> "$GITHUB_OUTPUT"
+          echo "version_name=$ACTUAL_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$ACTUAL_CODE" >> "$GITHUB_OUTPUT"
           echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
           echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
           echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"

@@ -197,6 +197,8 @@ fun DiaryScreen(
 
     var editing by remember(child.id) { mutableStateOf<Pair<DiaryEntry, List<Photo>>?>(null) }
     var showEditor by remember(child.id) { mutableStateOf(false) }
+    var prefillMilestone by remember(child.id) { mutableStateOf("") }
+    var showMilestoneGuide by remember(child.id) { mutableStateOf(false) }
     var deletingEntry by remember(child.id) { mutableStateOf<Pair<DiaryEntry, List<Photo>>?>(null) }
     var viewerSession by remember(child.id) { mutableStateOf<PhotoViewerSession?>(null) }
     var highlightedPhoto by remember(child.id) { mutableStateOf<PhotoIdentity?>(null) }
@@ -523,6 +525,7 @@ fun DiaryScreen(
                 }
             } else {
                 val isMilestoneTab = selectedTab == 1
+                val showMilestoneGuideCard = isMilestoneTab && searchQuery.isBlank()
                 val filtered = if (isMilestoneTab) displayedMilestoneEntries else displayedDiaryEntries
                 val activeListState = if (isMilestoneTab) milestoneListState else diaryListState
                 LazyColumn(
@@ -540,9 +543,21 @@ fun DiaryScreen(
                                 photoStore = container.photoStore,
                                 onOpenMemory = { mem ->
                                     editing = mem.entry to mem.photos
+                                    prefillMilestone = ""
                                     showEditor = true
                                 },
                                 onDismiss = { dismissedMemoryEpochDay = today.toEpochDay() },
+                            )
+                        }
+                    }
+
+                    if (showMilestoneGuideCard) {
+                        item(key = "milestone_reference_guide") {
+                            MilestoneReferenceEntryCard(
+                                childBirthDay = child.birthDay,
+                                entries = entries.map { it.first },
+                                todayEpochDay = today.toEpochDay(),
+                                onOpenGuide = { showMilestoneGuide = true },
                             )
                         }
                     }
@@ -626,15 +641,44 @@ fun DiaryScreen(
         )
     }
 
+    if (showMilestoneGuide) {
+        MilestoneReferenceSheet(
+            childBirthDay = child.birthDay,
+            focusEpochDay = today.toEpochDay(),
+            entries = entries.map { it.first },
+            pickerMode = false,
+            onDismiss = { showMilestoneGuide = false },
+            onSelectMilestoneTag = { ref ->
+                showMilestoneGuide = false
+                editing = null
+                prefillMilestone = ref.diaryTag
+                showEditor = true
+            },
+            onOpenAchievedEntry = { achieved ->
+                showMilestoneGuide = false
+                val pair = entries.firstOrNull { it.first.id == achieved.id }
+                if (pair != null) {
+                    editing = pair
+                    prefillMilestone = ""
+                    showEditor = true
+                }
+            },
+        )
+    }
+
     if (showEditor) {
         DiaryEditorSheet(
             childId = child.id,
+            childBirthDay = child.birthDay,
             initial = editing,
+            prefillMilestone = if (editing == null) prefillMilestone else "",
+            allChildEntries = entries.map { it.first },
             photoStore = container.photoStore,
             onCleanupDraftPhotos = container.repo::scheduleCleanupUnreferencedPhotos,
             onDismiss = {
                 showEditor = false
                 editing = null
+                prefillMilestone = ""
             },
             onSave = { entry, paths ->
                 container.repo.saveDiary(entry, paths)
@@ -642,6 +686,7 @@ fun DiaryScreen(
             onSaveSucceeded = {
                 showEditor = false
                 editing = null
+                prefillMilestone = ""
             },
         )
     }
@@ -688,8 +733,9 @@ fun DiaryScreen(
                             val idx = DiaryGalleryHelper.resolveEntryIndex(displayedMilestoneEntries, photo.entryId, photo.entrySyncId)
                             if (idx != null) {
                                 val matchedEntryId = displayedMilestoneEntries[idx].first.id
+                                val headerOffset = if (searchQuery.isBlank()) 1 else 0
                                 scope.launch {
-                                    scrollListToTargetIfNeeded(milestoneListState, idx)
+                                    scrollListToTargetIfNeeded(milestoneListState, idx + headerOffset)
                                     highlightedEntryId = matchedEntryId
                                 }
                             }
@@ -1218,7 +1264,10 @@ private fun DiaryPhotoGrid(
 @Composable
 private fun DiaryEditorSheet(
     childId: Long,
+    childBirthDay: Long,
     initial: Pair<DiaryEntry, List<Photo>>?,
+    prefillMilestone: String = "",
+    allChildEntries: List<DiaryEntry> = emptyList(),
     photoStore: PhotoStore,
     onCleanupDraftPhotos: (List<String>) -> Unit,
     onDismiss: () -> Unit,
@@ -1232,13 +1281,16 @@ private fun DiaryEditorSheet(
     }
     val initialTitle = remember(initial) { initial?.first?.title ?: "" }
     val initialContent = remember(initial) { initial?.first?.content ?: "" }
-    val initialMilestone = remember(initial) { initial?.first?.milestone ?: "" }
+    val initialMilestone = remember(initial, prefillMilestone) {
+        initial?.first?.milestone ?: prefillMilestone
+    }
     val initialPhotos = remember(initial) { initial?.second?.map { it.path } ?: emptyList() }
 
     var date by remember(initial) { mutableStateOf(initialDate) }
     var title by remember(initial) { mutableStateOf(initialTitle) }
     var content by remember(initial) { mutableStateOf(initialContent) }
-    var milestone by remember(initial) { mutableStateOf(initialMilestone) }
+    var milestone by remember(initial, prefillMilestone) { mutableStateOf(initialMilestone) }
+    var showMilestonePicker by remember(initial) { mutableStateOf(false) }
     var photoPaths by remember(initial) { mutableStateOf(initialPhotos) }
 
     val draftAdded = remember(initial) { mutableSetOf<String>() }
@@ -1423,7 +1475,38 @@ private fun DiaryEditorSheet(
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            Text("里程碑标签（可选，可点预设或手动输入）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    "里程碑标签（可选，可点预设或手动输入）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = { if (!isSaving) showMilestonePicker = true },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text("按月龄看参考", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            if (showMilestonePicker) {
+                MilestoneReferenceSheet(
+                    childBirthDay = childBirthDay,
+                    focusEpochDay = date.toEpochDay(),
+                    entries = allChildEntries,
+                    pickerMode = true,
+                    onDismiss = { showMilestonePicker = false },
+                    onSelectMilestoneTag = { ref ->
+                        milestone = ref.diaryTag
+                        saveError = null
+                        showMilestonePicker = false
+                    },
+                )
+            }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Milestones.PRESETS.forEach { tag ->
                     FilterChip(

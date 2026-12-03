@@ -8,6 +8,9 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.net.URI
+import java.security.PublicKey
+import java.security.Signature
+import java.util.Base64
 import java.util.concurrent.atomic.AtomicInteger
 
 sealed interface GitHubRoute {
@@ -44,12 +47,56 @@ data class UpdateMirrorList(
     val proxies: List<String> = emptyList(),
 )
 
+/**
+ * 发布清单数字签名校验器（纯 JVM 可单测）：
+ * CI 用同一把家族签名私钥对规范化清单载荷签名，客户端用自身已安装 APK 证书公钥验签，
+ * 防止第三方 GitHub Proxy 伪造版本弹窗或篡改清单字段。
+ */
+object ManifestSignatureVerifier {
+    fun canonicalPayload(manifest: AppReleaseManifest): String =
+        listOf(
+            "v2",
+            manifest.versionCode.toString(),
+            manifest.versionName.trim(),
+            manifest.apkKey.trim(),
+            manifest.sha256.trim().lowercase(),
+            manifest.sizeBytes.toString(),
+            manifest.tagName.trim(),
+            manifest.publishedAt.toString(),
+            manifest.releaseNotes.trim(),
+        ).joinToString("\n")
+
+    fun signatureAlgorithmFor(keyAlgorithm: String): String = when (keyAlgorithm.trim().uppercase()) {
+        "EC" -> "SHA256withECDSA"
+        "DSA" -> "SHA256withDSA"
+        else -> "SHA256withRSA"
+    }
+
+    fun verify(manifest: AppReleaseManifest, trustedPublicKeys: Collection<PublicKey>): Boolean {
+        val rawSig = manifest.manifestSignature.trim()
+        if (rawSig.isEmpty() || trustedPublicKeys.isEmpty()) return false
+        val sigBytes = runCatching { Base64.getDecoder().decode(rawSig) }.getOrNull() ?: return false
+        val payloadBytes = canonicalPayload(manifest).toByteArray(Charsets.UTF_8)
+        return trustedPublicKeys.any { key ->
+            runCatching {
+                val verifier = Signature.getInstance(signatureAlgorithmFor(key.algorithm))
+                verifier.initVerify(key)
+                verifier.update(payloadBytes)
+                verifier.verify(sigBytes)
+            }.getOrDefault(false)
+        }
+    }
+}
+
 object GitHubUpdatePolicy {
     const val DEFAULT_REPO = "bestdonger/baby-growth"
     const val DIRECT_TIMEOUT_MS = 2_500L
     const val CACHED_PROXY_TIMEOUT_MS = 3_500L
     const val PROXY_RACE_TIMEOUT_MS = 4_500L
     const val MIRROR_LIST_TIMEOUT_MS = 3_500L
+    const val MAX_MANIFEST_BYTES = 64 * 1024
+    const val MAX_REMOTE_PROXIES = 16
+    const val MAX_APK_BYTES = 120L * 1024L * 1024L
 
     val BUILT_IN_PROXIES: List<String> = listOf(
         "https://ghfast.top/",
@@ -158,7 +205,7 @@ object GitHubUpdatePolicy {
  * GitHub Releases 动态探查器（纯 JVM 可单测）：
  * 1. 直连优先（海外或科学上网秒连）；
  * 2. 上次成功 Proxy 快速复用；
- * 3. 内置 Proxy 池并发竞速（首个返回合法 Manifest 的胜出并取消其余请求）；
+ * 3. 内置 Proxy 池并发竞速（首个返回合法且验签通过 Manifest 的胜出并取消其余请求）；
  * 4. 全部失效时从 jsDelivr 拉取远端镜像表刷新后再竞速一次。
  */
 class GitHubUpdateProber(
@@ -166,17 +213,24 @@ class GitHubUpdateProber(
     private val builtInProxies: List<String> = GitHubUpdatePolicy.BUILT_IN_PROXIES,
     private val mirrorListUrls: List<String> = GitHubUpdatePolicy.mirrorListCdnUrls(repo),
     private val json: Json = Json { ignoreUnknownKeys = true },
+    private val verifyManifest: (AppReleaseManifest) -> Boolean = { true },
     private val fetchText: suspend (url: String, timeoutMs: Long) -> String?,
 ) {
     suspend fun probeManifest(
         cachedProxy: String?,
+        minAllowedVersionCode: Int = 1,
         onProxySelected: (String) -> Unit = {},
     ): GitHubProbeResult? {
         if (!GitHubUpdatePolicy.isValidRepoSlug(repo)) return null
         val targetManifestUrl = GitHubUpdatePolicy.manifestUrl(repo)
 
         // 1. GitHub 直连优先
-        tryFetchManifest(GitHubRoute.Direct, targetManifestUrl, GitHubUpdatePolicy.DIRECT_TIMEOUT_MS)?.let { manifest ->
+        tryFetchManifest(
+            route = GitHubRoute.Direct,
+            targetManifestUrl = targetManifestUrl,
+            timeoutMs = GitHubUpdatePolicy.DIRECT_TIMEOUT_MS,
+            minAllowedVersionCode = minAllowedVersionCode,
+        )?.let { manifest ->
             return GitHubProbeResult(manifest = manifest, route = GitHubRoute.Direct)
         }
 
@@ -187,7 +241,12 @@ class GitHubUpdateProber(
         if (normalizedCached != null) {
             triedProxies.add(normalizedCached)
             val cachedRoute = GitHubRoute.Proxy(normalizedCached)
-            tryFetchManifest(cachedRoute, targetManifestUrl, GitHubUpdatePolicy.CACHED_PROXY_TIMEOUT_MS)?.let { manifest ->
+            tryFetchManifest(
+                route = cachedRoute,
+                targetManifestUrl = targetManifestUrl,
+                timeoutMs = GitHubUpdatePolicy.CACHED_PROXY_TIMEOUT_MS,
+                minAllowedVersionCode = minAllowedVersionCode,
+            )?.let { manifest ->
                 return GitHubProbeResult(manifest = manifest, route = cachedRoute)
             }
         }
@@ -196,83 +255,38 @@ class GitHubUpdateProber(
         val builtInCandidates = builtInProxies
             .mapNotNull(GitHubUpdatePolicy::normalizeSafeProxyPrefix)
             .filter { triedProxies.add(it) }
-        raceProxies(builtInCandidates, targetManifestUrl, GitHubUpdatePolicy.PROXY_RACE_TIMEOUT_MS)?.let { hit ->
+        raceProxies(
+            proxyPrefixes = builtInCandidates,
+            targetManifestUrl = targetManifestUrl,
+            timeoutMs = GitHubUpdatePolicy.PROXY_RACE_TIMEOUT_MS,
+            minAllowedVersionCode = minAllowedVersionCode,
+        )?.let { hit ->
             val proxy = hit.route as GitHubRoute.Proxy
             onProxySelected(proxy.prefix)
             return hit
         }
 
-        // 4. 兜底：从 jsDelivr CDN 动态拉取最新镜像表并二次竞速
-        val remoteProxies = fetchRemoteMirrorProxies()
-            .filter { triedProxies.add(it) }
+        // 4. 兜底：从 jsDelivr CDN 动态拉取最新镜像表（排除已试过的）并二次竞速
+        val remoteProxies = fetchRemoteMirrorProxies(excludeProxies = triedProxies)
         if (remoteProxies.isEmpty()) return null
 
-        return raceProxies(remoteProxies, targetManifestUrl, GitHubUpdatePolicy.PROXY_RACE_TIMEOUT_MS)?.let { hit ->
+        return raceProxies(
+            proxyPrefixes = remoteProxies,
+            targetManifestUrl = targetManifestUrl,
+            timeoutMs = GitHubUpdatePolicy.PROXY_RACE_TIMEOUT_MS,
+            minAllowedVersionCode = minAllowedVersionCode,
+        )?.let { hit ->
             val proxy = hit.route as GitHubRoute.Proxy
             onProxySelected(proxy.prefix)
             hit.copy(discoveredProxies = remoteProxies)
         }
     }
 
-    private suspend fun tryFetchManifest(
-        route: GitHubRoute,
-        targetManifestUrl: String,
-        timeoutMs: Long,
-    ): AppReleaseManifest? {
-        val raw = try {
-            fetchText(route.buildUrl(targetManifestUrl), timeoutMs)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Throwable) {
-            null
-        } ?: return null
-        return parseValidManifest(raw)
-    }
-
-    private fun parseValidManifest(raw: String): AppReleaseManifest? {
-        val decoded = runCatching { json.decodeFromString<AppReleaseManifest>(raw) }.getOrNull() ?: return null
-        if (decoded.versionCode <= 0 || decoded.versionName.isBlank()) return null
-        if (!AppUpdatePolicy.isSafeApkKey(decoded.apkKey) || !AppUpdatePolicy.isValidSha256(decoded.sha256)) {
-            return null
-        }
-        return decoded
-    }
-
-    private suspend fun raceProxies(
-        proxyPrefixes: List<String>,
-        targetManifestUrl: String,
-        timeoutMs: Long,
-    ): GitHubProbeResult? {
-        if (proxyPrefixes.isEmpty()) return null
-        return coroutineScope {
-            val winner = CompletableDeferred<GitHubProbeResult?>()
-            val remaining = AtomicInteger(proxyPrefixes.size)
-            val jobs = mutableListOf<Job>()
-
-            for (prefix in proxyPrefixes) {
-                val route = GitHubRoute.Proxy(prefix)
-                val job = launch {
-                    try {
-                        val manifest = tryFetchManifest(route, targetManifestUrl, timeoutMs)
-                        if (manifest != null) {
-                            winner.complete(GitHubProbeResult(manifest = manifest, route = route))
-                        }
-                    } finally {
-                        if (remaining.decrementAndGet() == 0) {
-                            winner.complete(null)
-                        }
-                    }
-                }
-                jobs.add(job)
-            }
-
-            val result = winner.await()
-            jobs.forEach { it.cancel() }
-            result
-        }
-    }
-
-    private suspend fun fetchRemoteMirrorProxies(): List<String> {
+    /**
+     * 并发查询 jsDelivr CDN 镜像表，仅当去重过滤后仍有新镜像时才胜出，
+     * 避免某个返回旧缓存列表的 CDN 误取消另一路含新镜像的 CDN 请求。
+     */
+    suspend fun fetchRemoteMirrorProxies(excludeProxies: Set<String> = emptySet()): List<String> {
         if (mirrorListUrls.isEmpty()) return emptyList()
         return coroutineScope {
             val winner = CompletableDeferred<List<String>>()
@@ -291,17 +305,85 @@ class GitHubUpdateProber(
                         }
                         if (raw != null) {
                             val parsed = runCatching { json.decodeFromString<UpdateMirrorList>(raw) }.getOrNull()
-                            val safe = parsed?.proxies
+                            val fresh = parsed?.proxies
                                 ?.mapNotNull(GitHubUpdatePolicy::normalizeSafeProxyPrefix)
                                 ?.distinct()
+                                ?.filter { it !in excludeProxies }
+                                ?.take(GitHubUpdatePolicy.MAX_REMOTE_PROXIES)
                                 .orEmpty()
-                            if (safe.isNotEmpty()) {
-                                winner.complete(safe)
+                            if (fresh.isNotEmpty()) {
+                                winner.complete(fresh)
                             }
                         }
                     } finally {
                         if (remaining.decrementAndGet() == 0) {
                             winner.complete(emptyList())
+                        }
+                    }
+                }
+                jobs.add(job)
+            }
+
+            val result = winner.await()
+            jobs.forEach { it.cancel() }
+            result
+        }
+    }
+
+    private suspend fun tryFetchManifest(
+        route: GitHubRoute,
+        targetManifestUrl: String,
+        timeoutMs: Long,
+        minAllowedVersionCode: Int,
+    ): AppReleaseManifest? {
+        val raw = try {
+            fetchText(route.buildUrl(targetManifestUrl), timeoutMs)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        return parseValidManifest(raw, minAllowedVersionCode)
+    }
+
+    private fun parseValidManifest(raw: String, minAllowedVersionCode: Int): AppReleaseManifest? {
+        if (raw.length > GitHubUpdatePolicy.MAX_MANIFEST_BYTES) return null
+        val decoded = runCatching { json.decodeFromString<AppReleaseManifest>(raw) }.getOrNull() ?: return null
+        if (decoded.versionCode <= 0 || decoded.versionCode < minAllowedVersionCode) return null
+        if (decoded.versionName.isBlank()) return null
+        if (!AppUpdatePolicy.isSafeApkKey(decoded.apkKey) || !AppUpdatePolicy.isValidSha256(decoded.sha256)) {
+            return null
+        }
+        if (decoded.tagName.isNotBlank() && !GitHubUpdatePolicy.isSafeTagName(decoded.tagName)) {
+            return null
+        }
+        if (!verifyManifest(decoded)) return null
+        return decoded
+    }
+
+    private suspend fun raceProxies(
+        proxyPrefixes: List<String>,
+        targetManifestUrl: String,
+        timeoutMs: Long,
+        minAllowedVersionCode: Int,
+    ): GitHubProbeResult? {
+        if (proxyPrefixes.isEmpty()) return null
+        return coroutineScope {
+            val winner = CompletableDeferred<GitHubProbeResult?>()
+            val remaining = AtomicInteger(proxyPrefixes.size)
+            val jobs = mutableListOf<Job>()
+
+            for (prefix in proxyPrefixes) {
+                val route = GitHubRoute.Proxy(prefix)
+                val job = launch {
+                    try {
+                        val manifest = tryFetchManifest(route, targetManifestUrl, timeoutMs, minAllowedVersionCode)
+                        if (manifest != null) {
+                            winner.complete(GitHubProbeResult(manifest = manifest, route = route))
+                        }
+                    } finally {
+                        if (remaining.decrementAndGet() == 0) {
+                            winner.complete(null)
                         }
                     }
                 }

@@ -176,6 +176,14 @@ class AppPrefs(context: Context) {
         ed.apply()
     }
 
+    fun highestVerifiedUpdateVersionCode(): Int = sp.getInt(KEY_HIGHEST_VERIFIED_UPDATE_CODE, 0)
+
+    fun setHighestVerifiedUpdateVersionCode(versionCode: Int) {
+        if (versionCode > highestVerifiedUpdateVersionCode()) {
+            sp.edit().putInt(KEY_HIGHEST_VERIFIED_UPDATE_CODE, versionCode).apply()
+        }
+    }
+
     fun checkupQuestions(childKey: String): List<CheckupQuestion> {
         val raw = sp.getString("$KEY_CHECKUP_QUESTIONS_PREFIX$childKey", null) ?: return emptyList()
         return runCatching {
@@ -205,6 +213,7 @@ class AppPrefs(context: Context) {
         private const val KEY_CACHED_UPDATE_MANIFEST = "cached_update_manifest_json"
         private const val KEY_IGNORED_UPDATE_CODE = "ignored_update_version_code"
         private const val KEY_LAST_WORKING_UPDATE_PROXY = "last_working_update_proxy"
+        private const val KEY_HIGHEST_VERIFIED_UPDATE_CODE = "highest_verified_update_version_code"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_THEME_PALETTE = "theme_palette"
         private const val KEY_CHECKUP_QUESTIONS_PREFIX = "checkup_questions_v1_"

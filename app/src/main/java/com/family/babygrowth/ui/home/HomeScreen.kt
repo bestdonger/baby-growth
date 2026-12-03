@@ -503,7 +503,6 @@ fun HomeScreen(
                                 val isRecommended = hasBreastHistory && nextBreastSide == sideCode
                                 val bg = if (isRecommended) sem.accentMilk else sem.accentMilkBg
                                 val fg = if (isRecommended) sem.onAccentMilk else sem.accentMilk
-                                val borderColor = if (isRecommended) Color.Transparent else sem.accentMilk.copy(alpha = 0.28f)
                                 Surface(
                                     onClick = {
                                         val now = System.currentTimeMillis()
@@ -522,7 +521,7 @@ fun HomeScreen(
                                     color = bg,
                                     modifier = Modifier
                                         .weight(1f)
-                                        .border(1.dp, borderColor, RoundedCornerShape(14.dp)),
+                                        .sizeIn(minHeight = 48.dp),
                                 ) {
                                     Row(
                                         horizontalArrangement = Arrangement.Center,
