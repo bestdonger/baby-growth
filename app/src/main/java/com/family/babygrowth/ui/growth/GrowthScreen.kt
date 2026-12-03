@@ -36,6 +36,8 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -48,6 +50,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,9 +69,13 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.family.babygrowth.AppContainer
+import com.family.babygrowth.data.BabyRepository
 import com.family.babygrowth.data.Formatters
+import com.family.babygrowth.data.ToothCatalog
+import com.family.babygrowth.data.ToothDef
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.db.GrowthRecord
+import com.family.babygrowth.data.db.ToothRecord
 import com.family.babygrowth.data.growth.GrowthMetric
 import com.family.babygrowth.data.growth.WhoLmsTable
 import com.family.babygrowth.ui.components.ChildSwitcherChip
@@ -155,6 +162,13 @@ object GrowthChartHelper {
     }
 }
 
+private enum class GrowthTab(val label: String, val metric: GrowthMetric?) {
+    WEIGHT("体重", GrowthMetric.WEIGHT),
+    HEIGHT("身长", GrowthMetric.HEIGHT),
+    HEAD("头围", GrowthMetric.HEAD),
+    TEETH("乳牙", null),
+}
+
 private enum class AgeRangeOption(val label: String, val maxMonths: Int) {
     M6("0-6月", 6),
     M12("0-1岁", 12),
@@ -171,8 +185,13 @@ fun GrowthScreen(
     onSelectChild: (Long) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
     val records by container.repo.growth(child.id).collectAsState(initial = emptyList())
-    var metric by remember { mutableStateOf(GrowthMetric.WEIGHT) }
+    val rawTeeth by remember(child.id) { container.repo.teeth(child.id) }.collectAsState(initial = emptyList())
+    val teeth = remember(rawTeeth, child.id) { rawTeeth.filter { it.childId == child.id } }
+    var activeTabName by rememberSaveable { mutableStateOf(GrowthTab.WEIGHT.name) }
+    val activeTab = GrowthTab.entries.firstOrNull { it.name == activeTabName } ?: GrowthTab.WEIGHT
+    val metric = activeTab.metric ?: GrowthMetric.WEIGHT
 
     val childAgeMonths = remember(child.birthDay) {
         ChronoUnit.DAYS.between(LocalDate.ofEpochDay(child.birthDay), LocalDate.now()).coerceAtLeast(0) / 30
@@ -190,6 +209,8 @@ fun GrowthScreen(
 
     var editingRecord by remember(child.id) { mutableStateOf<GrowthRecord?>(null) }
     var showAddSheet by remember(child.id) { mutableStateOf(false) }
+    var editingToothPair by remember(child.id) { mutableStateOf<Pair<ToothDef, ToothRecord?>?>(null) }
+    var isSavingTooth by remember { mutableStateOf(false) }
 
     val table = remember(metric) { container.whoLms.table(metric) }
     val weightTable = remember { container.whoLms.table(GrowthMetric.WEIGHT) }
@@ -203,6 +224,7 @@ fun GrowthScreen(
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
@@ -217,15 +239,17 @@ fun GrowthScreen(
             )
         },
         floatingActionButton = {
-            FloatingActionButton(
-                onClick = {
-                    editingRecord = null
-                    showAddSheet = true
-                },
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-            ) {
-                Icon(Icons.Default.Add, contentDescription = "记一次生长")
+            if (activeTab != GrowthTab.TEETH) {
+                FloatingActionButton(
+                    onClick = {
+                        editingRecord = null
+                        showAddSheet = true
+                    },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "记一次生长")
+                }
             }
         },
     ) { innerPadding ->
@@ -238,19 +262,50 @@ fun GrowthScreen(
         ) {
             item(key = "tabs") {
                 PrimaryTabRow(
-                    selectedTabIndex = metric.ordinal,
+                    selectedTabIndex = activeTab.ordinal,
                     containerColor = MaterialTheme.colorScheme.background,
                 ) {
-                    GrowthMetric.entries.forEach { m ->
+                    GrowthTab.entries.forEach { t ->
                         Tab(
-                            selected = metric == m,
-                            onClick = { metric = m },
-                            text = { Text(m.label) },
+                            selected = activeTab == t,
+                            onClick = { activeTabName = t.name },
+                            text = { Text(t.label) },
                         )
                     }
                 }
             }
 
+            if (activeTab == GrowthTab.TEETH) {
+                item(key = "teething_arch") {
+                    TeethingArchCard(
+                        teeth = teeth,
+                        onToothClick = { def, rec -> editingToothPair = def to rec },
+                    )
+                }
+                item(key = "teething_header") {
+                    EruptedTeethListHeader(count = teeth.size)
+                }
+                if (teeth.isEmpty()) {
+                    item(key = "teething_empty") {
+                        EruptedTeethEmptyPlaceholder()
+                    }
+                } else {
+                    val ordered = teeth.sortedWith(compareBy<ToothRecord> { it.eruptedDay }.thenBy { it.toothKey })
+                    items(ordered.size, key = { idx -> "tooth_${ordered[idx].toothKey}" }) { idx ->
+                        val rec = ordered[idx]
+                        EruptedToothCard(
+                            order = idx + 1,
+                            child = child,
+                            record = rec,
+                            onClick = {
+                                ToothCatalog.byKey(rec.toothKey)?.let { def ->
+                                    editingToothPair = def to rec
+                                }
+                            },
+                        )
+                    }
+                }
+            } else {
             item(key = "chart") {
                 Card(
                     shape = RoundedCornerShape(18.dp),
@@ -387,7 +442,63 @@ fun GrowthScreen(
                     )
                 }
             }
+            }
         }
+    }
+
+    editingToothPair?.let { (def, existing) ->
+        ToothEditorSheet(
+            child = child,
+            toothDef = def,
+            existing = existing,
+            existingEruptedCount = teeth.size,
+            isSaving = isSavingTooth,
+            onDismiss = { editingToothPair = null },
+            onSave = { eruptedDay, note, alsoCreateDiary ->
+                if (isSavingTooth) return@ToothEditorSheet
+                scope.launch {
+                    isSavingTooth = true
+                    val code = try {
+                        container.repo.saveTooth(
+                            childId = child.id,
+                            toothKey = def.key,
+                            eruptedDay = eruptedDay,
+                            note = note,
+                            alsoCreateDiary = alsoCreateDiary,
+                            expectedUpdatedAt = existing?.updatedAt,
+                        )
+                    } finally {
+                        isSavingTooth = false
+                    }
+                    editingToothPair = null
+                    when (code) {
+                        BabyRepository.SAVE_OK -> {
+                            if (alsoCreateDiary && existing == null) {
+                                snackbarHostState.showSnackbar("已记录「${def.fullName}」并同步生成出牙日记")
+                            }
+                        }
+                        BabyRepository.SAVE_CONFLICT -> {
+                            snackbarHostState.showSnackbar("该乳牙记录刚被家人同步修改或撤销，请重新打开查看")
+                        }
+                        BabyRepository.SAVE_FUTURE_TIME -> {
+                            snackbarHostState.showSnackbar("萌出日期不能晚于今天")
+                        }
+                    }
+                }
+            },
+            onDelete = {
+                if (isSavingTooth) return@ToothEditorSheet
+                scope.launch {
+                    isSavingTooth = true
+                    try {
+                        container.repo.deleteTooth(child.id, def.key)
+                    } finally {
+                        isSavingTooth = false
+                    }
+                    editingToothPair = null
+                }
+            },
+        )
     }
 
     if (showAddSheet) {

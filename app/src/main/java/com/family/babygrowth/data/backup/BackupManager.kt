@@ -15,6 +15,7 @@ import com.family.babygrowth.data.db.GrowthRecord
 import com.family.babygrowth.data.db.MedicalRecord
 import com.family.babygrowth.data.db.Photo
 import com.family.babygrowth.data.db.SyncTombstone
+import com.family.babygrowth.data.db.ToothRecord
 import com.family.babygrowth.data.db.VaccinationRecord
 import com.family.babygrowth.data.sync.FamilySyncMerger
 import kotlinx.coroutines.Dispatchers
@@ -49,14 +50,18 @@ data class BackupPayload(
     val omittedPhotos: List<String> = emptyList(),
     val tombstones: List<SyncTombstone> = emptyList(),
     val mediaMode: String = MEDIA_MODE_FULL,
+    val teeth: List<ToothRecord> = emptyList(),
 ) {
+    fun hasV39OnlyData(): Boolean =
+        teeth.isNotEmpty() || medical.any { it.illnessDetails != null }
+
     companion object {
-        const val CURRENT_VERSION = 3
+        const val CURRENT_VERSION = 4
         /**
          * 云同步 state.json.gz 维持协议版本 2：
-         * v3.5 端校验 version in 1..2 且开启 ignoreUnknownKeys，可平滑读取并忽略 CareLog.solidDetails；
-         * v3.6 端读取 v2/v3 均解析 solidDetails，保障家庭混合版本无缝双向同步。
-         * 本地手动 .zip 备份使用 CURRENT_VERSION = 3（防止旧版误导入 TEXT_ONLY 备份清空本地照片）。
+         * v3.5–v3.8 端校验 version in 1..2 且开启 ignoreUnknownKeys，可平滑读取并忽略新字段；
+         * WebDAV 另存独立 v39-ext-state.json.gz 保护 v3.9 独有数据不被旧端两轮发布清理；
+         * 本地手动 .zip 备份在含 v3.9 独有数据（乳牙/病程详情）时写入版本 4，防止 v3.8 误导入丢数据。
          */
         const val CLOUD_SYNC_VERSION = 2
         const val MEDIA_MODE_FULL = "FULL"
@@ -407,6 +412,7 @@ class BackupManager(
                 medical = dao.allMedical(),
                 photos = dao.allPhotos(),
                 tombstones = dao.allTombstones(),
+                teeth = dao.allTeeth(),
             )
         }
     }
@@ -461,6 +467,13 @@ class BackupManager(
                 fixed
             } else m
         }
+        val teeth = dao.allTeeth().map { t ->
+            if (t.syncId.isBlank()) {
+                val fixed = t.copy(syncId = UUID.randomUUID().toString(), updatedAt = t.updatedAt.takeIf { it > 0 } ?: now)
+                dao.upsertTooth(fixed)
+                fixed
+            } else t
+        }
         return BackupPayload(
             version = BackupPayload.CURRENT_VERSION,
             exportedAt = now,
@@ -473,6 +486,7 @@ class BackupManager(
             medical = medical,
             photos = dao.allPhotos(),
             tombstones = dao.allTombstones(),
+            teeth = teeth,
         )
     }
 
@@ -549,6 +563,7 @@ class BackupManager(
                 dao.insertDiary(mergeRes.merged.diary)
                 dao.insertCare(mergeRes.merged.careLogs)
                 dao.insertMedical(mergeRes.merged.medical)
+                dao.insertTeeth(mergeRes.merged.teeth)
                 dao.insertPhotos(mergeRes.merged.photos)
                 dao.insertTombstones(mergeRes.merged.tombstones)
                 nextActiveId = mergeRes.merged.children.firstOrNull { it.syncId == currentActiveSyncId }?.id
@@ -577,10 +592,16 @@ class BackupManager(
 
     suspend fun recoverPendingRestoreIfNeeded(): Boolean = withContext(Dispatchers.IO) {
         if (!RestorePhotoSwapJournal.markerFile(photoStore.rootDir).exists()) {
-            return@withContext RestorePhotoSwapJournal.recoverPendingIfNeeded(photoStore.rootDir) { "" }
+            return@withContext RestorePhotoSwapJournal.recoverPendingIfNeeded(photoStore.rootDir, { "" })
         }
-        val currentSig = FamilySyncMerger.semanticSignature(buildReadOnlyPayload())
-        RestorePhotoSwapJournal.recoverPendingIfNeeded(photoStore.rootDir) { currentSig }
+        val snapshot = buildReadOnlyPayload()
+        RestorePhotoSwapJournal.recoverPendingIfNeeded(
+            rootDir = photoStore.rootDir,
+            currentDbSignatureProvider = { FamilySyncMerger.semanticSignature(snapshot) },
+            legacyDbSignatureProvider = {
+                if (!snapshot.hasV39OnlyData()) FamilySyncMerger.legacyV38SemanticSignature(snapshot) else null
+            },
+        )
     }
 
     suspend fun exportPayloadToStream(
@@ -703,6 +724,7 @@ class BackupManager(
                         dao.insertDiary(p.diary)
                         dao.insertCare(p.careLogs)
                         dao.insertMedical(p.medical)
+                        dao.insertTeeth(p.teeth)
                         dao.insertPhotos(p.photos)
                         dao.insertTombstones(p.tombstones)
                     }

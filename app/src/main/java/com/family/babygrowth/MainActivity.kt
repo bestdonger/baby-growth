@@ -276,6 +276,8 @@ private fun BabyGrowthAppRoot(
     var pendingDiaryEditor by remember { mutableStateOf(false) }
     var pendingCareDialog by remember { mutableStateOf<String?>(null) }
     var pendingBatchBackfill by remember { mutableStateOf(false) }
+    var pendingMedicalIllnessFilter by remember { mutableStateOf(false) }
+    var pendingMedicalIllnessEditor by remember { mutableStateOf(false) }
     var showShareCardSheet by remember { mutableStateOf(false) }
     var showHomeCloudSheet by remember { mutableStateOf(false) }
 
@@ -386,7 +388,16 @@ private fun BabyGrowthAppRoot(
                         onOpenSolidLedger = {
                             navController.navigate("solid_ledger") { launchSingleTop = true }
                         },
-                        onOpenMedical = { navController.navigate("medical") { launchSingleTop = true } },
+                        onOpenMedical = {
+                            pendingMedicalIllnessFilter = false
+                            pendingMedicalIllnessEditor = false
+                            navController.navigate("medical") { launchSingleTop = true }
+                        },
+                        onOpenIllness = { openEditor ->
+                            pendingMedicalIllnessFilter = true
+                            pendingMedicalIllnessEditor = openEditor
+                            navController.navigate("medical") { launchSingleTop = true }
+                        },
                         onOpenShareCard = { showShareCardSheet = true },
                     )
                 }
@@ -462,7 +473,17 @@ private fun BabyGrowthAppRoot(
                     MedicalScreen(
                         container = container,
                         child = child,
-                        onBack = { navController.popBackStack() },
+                        initialFilterIllness = pendingMedicalIllnessFilter,
+                        initialOpenIllnessEditor = pendingMedicalIllnessEditor,
+                        onInitialRequestConsumed = {
+                            pendingMedicalIllnessFilter = false
+                            pendingMedicalIllnessEditor = false
+                        },
+                        onBack = {
+                            pendingMedicalIllnessFilter = false
+                            pendingMedicalIllnessEditor = false
+                            navController.popBackStack()
+                        },
                     )
                 }
             }

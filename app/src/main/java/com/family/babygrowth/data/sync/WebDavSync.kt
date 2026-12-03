@@ -1500,6 +1500,20 @@ class WebDavSyncManager(
             return UploadCommitResult(false, "", "")
         }
 
+        if (cleanPayload.hasV39OnlyData()) {
+            // 同步落盘独立 v3.9 扩展状态边车，防止家庭内未升级的 v3.8 设备发布两轮后清理掉最后一份含乳牙/病程详情的快照
+            runCatching {
+                executeSafe(
+                    Request.Builder()
+                        .url(endpoint + WEBDAV_V39_SIDECAR)
+                        .header("Authorization", webDavAuth(cfg))
+                        .put(stateBytes.toRequestBody("application/gzip".toMediaType()))
+                        .build(),
+                    cfg.allowLanHttp,
+                ).close()
+            }
+        }
+
         val obsoleteState = previousV2Snap?.meta?.previousStateFile
         if (!obsoleteState.isNullOrBlank() &&
             obsoleteState != stateRelPath &&
@@ -1738,7 +1752,13 @@ class WebDavSyncManager(
                         ?: return InternalSyncOutcome.Failed(
                             SyncResult.Error("远端状态文件暂时不可用，已保护云端备份不覆盖，请稍后重试"),
                         )
-                    val (resolvedStateKey, remotePayload) = recoveredState
+                    val (resolvedStateKey, rawRemotePayload) = recoveredState
+                    val sidecarPayload = fetchWebDavV39Sidecar(endpoint, cfg)
+                    val remotePayload = if (sidecarPayload != null) {
+                        FamilySyncMerger.merge(rawRemotePayload, sidecarPayload).merged
+                    } else {
+                        rawRemotePayload
+                    }
 
                     ensureTokenCurrent(token)
                     val mergeRes = backupManager.reconcileAndApplyRemoteMerge(remotePayload, null)
@@ -2157,9 +2177,23 @@ class WebDavSyncManager(
         wm.enqueueUniquePeriodicWork(AUTO_WORK_NAME, ExistingPeriodicWorkPolicy.UPDATE, req)
     }
 
+    private fun fetchWebDavV39Sidecar(endpoint: String, cfg: WebDavConfig): BackupPayload? =
+        runCatching {
+            val req = Request.Builder()
+                .url(endpoint + WEBDAV_V39_SIDECAR)
+                .header("Authorization", webDavAuth(cfg))
+                .get()
+                .build()
+            executeSafe(req, cfg.allowLanHttp).use { resp ->
+                if (resp.code == 404 || !resp.isSuccessful) return@use null
+                BackupCodec.decodePayloadGzip(resp.body.byteStream())
+            }
+        }.getOrNull()
+
     companion object {
         private const val META_FILE = "sync-meta.json"
         private const val META_V2_FILE = "sync-meta-v2.json"
+        private const val WEBDAV_V39_SIDECAR = "v39-ext-state.json.gz"
         private const val LEGACY_HEADS_PREFIX = "heads"
         private const val HEADS_V2_PREFIX = "heads-v2"
         private const val AUTO_WORK_NAME = "family_cloud_auto_sync"

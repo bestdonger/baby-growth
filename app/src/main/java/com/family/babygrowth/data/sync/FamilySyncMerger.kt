@@ -1,6 +1,8 @@
 package com.family.babygrowth.data.sync
 
 import com.family.babygrowth.data.CareKind
+import com.family.babygrowth.data.IllnessCodec
+import com.family.babygrowth.data.IllnessDetails
 import com.family.babygrowth.data.SolidDetails
 import com.family.babygrowth.data.SolidFoodCodec
 import com.family.babygrowth.data.backup.BackupPayload
@@ -12,7 +14,10 @@ import com.family.babygrowth.data.db.GrowthRecord
 import com.family.babygrowth.data.db.MedicalRecord
 import com.family.babygrowth.data.db.Photo
 import com.family.babygrowth.data.db.SyncTombstone
+import com.family.babygrowth.data.db.ToothRecord
 import com.family.babygrowth.data.db.VaccinationRecord
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 data class FamilyMergeResult(
     val merged: BackupPayload,
@@ -247,7 +252,7 @@ object FamilySyncMerger {
             appendPhotos(Photo.DIARY, newId, srcPhotos, fromLocal = !pickRemote)
         }
 
-        // 8. 合并体检就医（保留本地 id）+ 照片
+        // 8. 合并体检就医与生病发烧时间线（保留本地 id；基础字段按 updatedAt 决胜并含附件路径决胜；illnessDetails 按 revisedAt 独立决胜且旧端 null 不覆盖已知结构；MEDICAL 墓碑对该 syncId 终结生效防删后复活）+ 照片
         val medMap = linkedMapOf<String, Pair<Pair<Long, MedicalRecord>?, Pair<Long, MedicalRecord>?>>()
         for (m in local.medical) {
             val (cid, ck) = localChildIdToResolved[m.childId] ?: continue
@@ -262,18 +267,69 @@ object FamilySyncMerger {
         val medIdAlloc = IdAllocator(local.medical.map { it.id })
         val mergedMedical = mutableListOf<MedicalRecord>()
         for ((k, pair) in medMap.entries.sortedBy { if (it.value.first != null) 0 else 1 }) {
+            // 体检/病程记录均使用独立 UUID syncId，一旦进入墓碑则对该 syncId 终结删除，杜绝合并顺序差异或时钟倒退引发复活
+            if (tombstonesMap.containsKey(SyncTombstone.MEDICAL to k)) continue
             val (lp, rp) = pair
-            val pickRemote = rp != null && (lp == null || rp.second.updatedAt > lp.second.updatedAt)
+            val lpPhotos = lp?.second?.let { localPhotosByOwner[Photo.MEDICAL to it.id] }.orEmpty()
+            val rpPhotos = rp?.second?.let { remotePhotosByOwner[Photo.MEDICAL to it.id] }.orEmpty()
+            val pickRemote = rp != null && (
+                lp == null || isStrictlyPreferred(
+                    candidate = rp.second to rpPhotos,
+                    current = lp.second to lpPhotos,
+                    updatedAtOf = { it.first.updatedAt },
+                    tieBreakerOf = { (rec, photos) -> medicalBaseTieBreaker(rec, photos) },
+                )
+            )
             val chosen = (if (pickRemote) rp else lp) ?: continue
-            if (isDeleted(SyncTombstone.MEDICAL, k, chosen.second.updatedAt)) continue
+            val mergedIllness = mergeIllnessDetails(lp?.second?.illnessDetails, rp?.second?.illnessDetails)
             val newId = medIdAlloc.keepOrAllocate(lp?.second?.id)
-            mergedMedical.add(chosen.second.copy(id = newId, childId = chosen.first, syncId = k))
-            val srcPhotos = if (pickRemote) {
-                remotePhotosByOwner[Photo.MEDICAL to chosen.second.id]
-            } else {
-                localPhotosByOwner[Photo.MEDICAL to chosen.second.id]
-            } ?: emptyList()
+            mergedMedical.add(
+                chosen.second.copy(
+                    id = newId,
+                    childId = chosen.first,
+                    syncId = k,
+                    illnessDetails = mergedIllness,
+                )
+            )
+            val srcPhotos = if (pickRemote) rpPhotos else lpPhotos
             appendPhotos(Photo.MEDICAL, newId, srcPhotos, fromLocal = !pickRemote)
+        }
+
+        // 9. 合并 20 颗乳牙萌出记录（天然键：canonicalChildSyncId:toothKey，删除在同时间戳时胜出，显式重新标记时以更高 updatedAt 覆盖旧墓碑）
+        val toothMap = linkedMapOf<String, Pair<Pair<Long, ToothRecord>?, Pair<Long, ToothRecord>?>>()
+        for (t in local.teeth) {
+            val (cid, ck) = localChildIdToResolved[t.childId] ?: continue
+            val k = "$ck:${t.toothKey}"
+            toothMap[k] = (cid to t) to toothMap[k]?.second
+        }
+        for (t in remote.teeth) {
+            val (cid, ck) = remoteChildIdToResolved[t.childId] ?: continue
+            val k = "$ck:${t.toothKey}"
+            toothMap[k] = toothMap[k]?.first to (cid to t)
+        }
+        val toothIdAlloc = IdAllocator(local.teeth.map { it.id })
+        val mergedTeeth = mutableListOf<ToothRecord>()
+        for ((k, pair) in toothMap.entries.sortedBy { if (it.value.first != null) 0 else 1 }) {
+            val (lp, rp) = pair
+            val pickRemote = rp != null && (
+                lp == null || isStrictlyPreferred(
+                    candidate = rp.second,
+                    current = lp.second,
+                    updatedAtOf = { it.updatedAt },
+                    tieBreakerOf = { Json.encodeToString(listOf(it.toothKey, it.eruptedDay.toString(), it.note)) },
+                )
+            )
+            val chosen = (if (pickRemote) rp else lp) ?: continue
+            val toothTombAt = tombstonesMap[SyncTombstone.TOOTH to k]
+            if (toothTombAt != null && toothTombAt >= chosen.second.updatedAt) continue
+            val newId = toothIdAlloc.keepOrAllocate(lp?.second?.id)
+            mergedTeeth.add(
+                chosen.second.copy(
+                    id = newId,
+                    childId = chosen.first,
+                    syncId = effectiveSyncId(chosen.second.syncId, k),
+                )
+            )
         }
 
         val mergedTombstones = tombstonesMap.entries
@@ -292,6 +348,7 @@ object FamilySyncMerger {
             medical = mergedMedical,
             photos = mergedPhotos,
             tombstones = mergedTombstones,
+            teeth = mergedTeeth,
         )
 
         val localSig = semanticSignature(local)
@@ -351,6 +408,34 @@ object FamilySyncMerger {
                 if (isDeleted(k, updatedAtOf(triple.first))) null
                 else rebind(triple.first, idAlloc.keepOrAllocate(triple.third), triple.second, k)
             }
+    }
+
+    private fun mergeIllnessDetails(a: IllnessDetails?, b: IllnessDetails?): IllnessDetails? {
+        if (a == null && b == null) return null
+        if (a == null) return IllnessCodec.sanitize(b!!)
+        if (b == null) return IllnessCodec.sanitize(a)
+        val sa = IllnessCodec.sanitize(a)
+        val sb = IllnessCodec.sanitize(b)
+        return when {
+            sb.revisedAt > sa.revisedAt -> sb
+            sa.revisedAt > sb.revisedAt -> sa
+            IllnessCodec.canonicalSignature(sb) > IllnessCodec.canonicalSignature(sa) -> sb
+            else -> sa
+        }
+    }
+
+    private fun medicalBaseTieBreaker(m: MedicalRecord, photos: List<Photo>): String {
+        val orderedPhotos = photos.sortedBy { it.sort }.map { it.path }
+        return Json.encodeToString(
+            listOf(
+                m.day.toString(),
+                m.kind,
+                m.hospital,
+                m.title,
+                m.note,
+                Json.encodeToString(orderedPhotos),
+            )
+        )
     }
 
     private fun mergeSolidDetails(a: SolidDetails?, b: SolidDetails?): SolidDetails? {
@@ -444,6 +529,35 @@ object FamilySyncMerger {
 
     /** 忽略本地自增 id 与 exportedAt，计算稳定的业务语义指纹（同时供同步无变更快速跳过使用） */
     fun semanticSignature(p: BackupPayload): String {
+        val childMap = p.children.associate { it.id to effectiveSyncId(it.syncId, childFingerprint(it)) }
+        fun ck(id: Long) = childMap[id] ?: id.toString()
+        val photoMap = p.photos.groupBy { it.ownerType to it.ownerId }
+            .mapValues { (_, list) -> list.sortedBy { it.sort }.map { it.path } }
+
+        return buildString {
+            p.children.map { "${effectiveSyncId(it.syncId, childFingerprint(it))}|${it.name}|${it.gender}|${it.birthDay}|${it.avatarPath}|${it.updatedAt}" }
+                .sorted().forEach { append("C:").append(it).append('\n') }
+            p.growth.map { "${ck(it.childId)}|${it.syncId}|${it.day}|${it.weightKg}|${it.heightCm}|${it.headCm}|${it.note}|${it.updatedAt}" }
+                .sorted().forEach { append("G:").append(it).append('\n') }
+            p.vaccinations.map { "${ck(it.childId)}|${it.doseKey}|${it.status}|${it.doneDay}|${it.plannedDay}|${it.location}|${it.batchNo}|${it.note}|${it.updatedAt}|${photoMap[Photo.VACCINE to it.id]}" }
+                .sorted().forEach { append("V:").append(it).append('\n') }
+            p.vaccineOptions.map { "${ck(it.childId)}|${it.optionKey}|${it.updatedAt}" }
+                .sorted().forEach { append("O:").append(it).append('\n') }
+            p.diary.map { "${ck(it.childId)}|${it.syncId}|${it.time}|${it.title}|${it.content}|${it.milestone}|${it.updatedAt}|${photoMap[Photo.DIARY to it.id]}" }
+                .sorted().forEach { append("D:").append(it).append('\n') }
+            p.careLogs.map { "${ck(it.childId)}|${it.syncId}|${it.kind}|${it.start}|${it.end}|${it.amountMl}|${it.side}|${it.diaper}|${it.note}|${SolidFoodCodec.canonicalSignature(it.solidDetails)}|${it.updatedAt}" }
+                .sorted().forEach { append("K:").append(it).append('\n') }
+            p.medical.map { "${ck(it.childId)}|${it.syncId}|${it.day}|${it.kind}|${it.hospital}|${it.title}|${it.note}|${IllnessCodec.canonicalSignature(it.illnessDetails)}|${it.updatedAt}|${photoMap[Photo.MEDICAL to it.id]}" }
+                .sorted().forEach { append("M:").append(it).append('\n') }
+            p.teeth.map { "${ck(it.childId)}|${it.toothKey}|${it.eruptedDay}|${it.note}|${it.updatedAt}" }
+                .sorted().forEach { append("E:").append(it).append('\n') }
+            p.tombstones.map { "${it.entityType}|${it.syncKey}|${it.deletedAt}" }
+                .sorted().forEach { append("T:").append(it).append('\n') }
+        }
+    }
+
+    /** 兼容 v3.8 崩溃恢复 marker 的旧格式业务签名（用于未带 v3.9 独有数据的升级首启前滚恢复） */
+    fun legacyV38SemanticSignature(p: BackupPayload): String {
         val childMap = p.children.associate { it.id to effectiveSyncId(it.syncId, childFingerprint(it)) }
         fun ck(id: Long) = childMap[id] ?: id.toString()
         val photoMap = p.photos.groupBy { it.ownerType to it.ownerId }

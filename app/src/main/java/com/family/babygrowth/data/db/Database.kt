@@ -13,6 +13,8 @@ import androidx.room.TypeConverters
 import androidx.room.Upsert
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.family.babygrowth.data.IllnessCodec
+import com.family.babygrowth.data.IllnessDetails
 import com.family.babygrowth.data.SolidDetails
 import com.family.babygrowth.data.SolidFoodCodec
 import kotlinx.coroutines.channels.awaitClose
@@ -53,20 +55,48 @@ val MIGRATION_3_4 = object : Migration(3, 4) {
     }
 }
 
+val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE medical ADD COLUMN illnessDetails TEXT")
+        db.execSQL("DROP INDEX IF EXISTS index_medical_childId")
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_medical_childId_day_id ON medical(childId, day, id)")
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS `tooth_record` (
+                `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                `childId` INTEGER NOT NULL,
+                `toothKey` TEXT NOT NULL,
+                `eruptedDay` INTEGER NOT NULL,
+                `note` TEXT NOT NULL,
+                `syncId` TEXT NOT NULL,
+                `updatedAt` INTEGER NOT NULL,
+                FOREIGN KEY(`childId`) REFERENCES `child`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+            )"""
+        )
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_tooth_record_childId_toothKey` ON `tooth_record` (`childId`, `toothKey`)")
+    }
+}
+
 class BabyTypeConverters {
     @TypeConverter
     fun fromSolidDetails(value: SolidDetails?): String? = SolidFoodCodec.encodeToJson(value)
 
     @TypeConverter
     fun toSolidDetails(raw: String?): SolidDetails? = SolidFoodCodec.decodeFromJson(raw)
+
+    @TypeConverter
+    fun fromIllnessDetails(value: IllnessDetails?): String? = IllnessCodec.encodeToJson(value)
+
+    @TypeConverter
+    fun toIllnessDetails(raw: String?): IllnessDetails? = IllnessCodec.decodeFromJson(raw)
 }
 
 @Database(
     entities = [
         Child::class, GrowthRecord::class, VaccinationRecord::class, ChildVaccineOption::class,
-        DiaryEntry::class, CareLog::class, MedicalRecord::class, Photo::class, SyncTombstone::class,
+        DiaryEntry::class, CareLog::class, MedicalRecord::class, ToothRecord::class,
+        Photo::class, SyncTombstone::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = true,
 )
 @TypeConverters(BabyTypeConverters::class)
@@ -77,7 +107,7 @@ abstract class AppDatabase : RoomDatabase() {
     fun allTableChanges(): Flow<Unit> = callbackFlow {
         val tables = arrayOf(
             "child", "growth", "vaccination", "vaccine_option",
-            "diary", "care_log", "medical", "photo", "sync_tombstone",
+            "diary", "care_log", "medical", "tooth_record", "photo", "sync_tombstone",
         )
         val observer = object : InvalidationTracker.Observer(tables) {
             override fun onInvalidated(tables: Set<String>) {
@@ -258,6 +288,19 @@ interface BabyDao {
     @Query("DELETE FROM medical WHERE id = :id")
     suspend fun deleteMedical(id: Long)
 
+    // ---- 乳牙萌出 ----
+    @Query("SELECT * FROM tooth_record WHERE childId = :childId ORDER BY eruptedDay ASC, toothKey ASC")
+    fun teeth(childId: Long): Flow<List<ToothRecord>>
+
+    @Query("SELECT * FROM tooth_record WHERE childId = :childId AND toothKey = :toothKey LIMIT 1")
+    suspend fun toothByKey(childId: Long, toothKey: String): ToothRecord?
+
+    @Upsert
+    suspend fun upsertTooth(t: ToothRecord): Long
+
+    @Query("DELETE FROM tooth_record WHERE childId = :childId AND toothKey = :toothKey")
+    suspend fun deleteTooth(childId: Long, toothKey: String)
+
     // ---- 照片 ----
     @Query("SELECT * FROM photo WHERE ownerType = :type ORDER BY ownerId, sort, id")
     fun photosOfType(type: String): Flow<List<Photo>>
@@ -311,6 +354,7 @@ interface BabyDao {
     @Query("SELECT * FROM diary") suspend fun allDiary(): List<DiaryEntry>
     @Query("SELECT * FROM care_log") suspend fun allCare(): List<CareLog>
     @Query("SELECT * FROM medical") suspend fun allMedical(): List<MedicalRecord>
+    @Query("SELECT * FROM tooth_record") suspend fun allTeeth(): List<ToothRecord>
     @Query("SELECT * FROM photo") suspend fun allPhotos(): List<Photo>
 
     @Insert suspend fun insertChildren(l: List<Child>)
@@ -320,4 +364,5 @@ interface BabyDao {
     @Insert suspend fun insertDiary(l: List<DiaryEntry>)
     @Insert suspend fun insertCare(l: List<CareLog>)
     @Insert suspend fun insertMedical(l: List<MedicalRecord>)
+    @Insert suspend fun insertTeeth(l: List<ToothRecord>)
 }
