@@ -4,6 +4,7 @@ import com.family.babygrowth.data.IllnessCodec
 import com.family.babygrowth.data.IllnessDetails
 import com.family.babygrowth.data.MeasureSite
 import com.family.babygrowth.data.ToothArch
+import com.family.babygrowth.data.ToothArchLayout
 import com.family.babygrowth.data.ToothCatalog
 import com.family.babygrowth.data.backup.BackupCodec
 import com.family.babygrowth.data.backup.BackupPayload
@@ -25,6 +26,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
+import kotlin.math.hypot
 
 class TeethingAndSyncTest {
 
@@ -40,6 +42,71 @@ class TeethingAndSyncTest {
         assertTrue(ToothCatalog.LOWER_ARCH.all { it.arch == ToothArch.LOWER })
         assertTrue(ToothCatalog.ALL.all { it.fullName.isNotBlank() && it.typicalMonths.isNotBlank() })
         assertEquals("右下乳中切牙", ToothCatalog.byKey("81")?.fullName)
+    }
+
+    @Test
+    fun toothArchLayoutIsSymmetricInwardFacingNonOverlappingAndHitsAccurately() {
+        for (w in listOf(200f, 240f, 320f, 340f)) {
+            val h = w / 0.96f
+            val slots = ToothArchLayout.layoutSlots(w, h)
+            assertEquals(20, slots.size)
+            val byKey = slots.associateBy { it.def.key }
+
+            // 1. 全部 20 颗牙严格位于安全画布边界内
+            for (s in slots) {
+                val r = hypot(s.halfWidth.toDouble(), s.halfHeight.toDouble()).toFloat()
+                assertTrue("w=$w ${s.def.key} left out of bounds", s.cx - r > 0f)
+                assertTrue("w=$w ${s.def.key} right out of bounds", s.cx + r < w)
+                assertTrue("w=$w ${s.def.key} top out of bounds", s.cy - r > 0f)
+                assertTrue("w=$w ${s.def.key} bottom out of bounds", s.cy + r < h)
+            }
+
+            // 2. 左右镜像对称 + 上下镜像对称
+            for (pair in listOf("51" to "61", "52" to "62", "53" to "63", "54" to "64", "55" to "65", "81" to "71", "85" to "75")) {
+                val l = byKey.getValue(pair.first)
+                val r = byKey.getValue(pair.second)
+                assertEquals("Mirror X for $pair", w, l.cx + r.cx, 0.05f)
+                assertEquals("Mirror Y for $pair", l.cy, r.cy, 0.05f)
+            }
+            assertEquals("Upper/Lower mirror Y", h, byKey.getValue("51").cy + byKey.getValue("81").cy, 0.05f)
+
+            // 3. 上下颌四颗尖牙尖端（局部 +Y）均严格朝向口腔中心（绝不外翻）
+            val mouthCx = w * 0.5f
+            val mouthCy = h * 0.5f
+            for (canineKey in listOf("53", "63", "83", "73")) {
+                val slot = byKey.getValue(canineKey)
+                val (tipX, tipY) = ToothArchLayout.localToWorld(slot, 0f, slot.halfHeight)
+                val centerToMouth = hypot((slot.cx - mouthCx).toDouble(), (slot.cy - mouthCy).toDouble())
+                val tipToMouth = hypot((tipX - mouthCx).toDouble(), (tipY - mouthCy).toDouble())
+                assertTrue("Canine $canineKey tip must point inward toward mouth center (w=$w)", tipToMouth < centerToMouth)
+            }
+
+            // 4. 20 颗牙旋转后轮廓（含 2.4dp 选中描边外半宽）两两保持正净距，零重叠
+            val strokeHalf = 1.2f * (w / 320f)
+            for (i in slots.indices) {
+                for (j in i + 1 until slots.size) {
+                    val a = slots[i]
+                    val b = slots[j]
+                    val (bTipX, bTipY) = ToothArchLayout.localToWorld(b, 0f, 0f)
+                    val dist = hypot((a.cx - bTipX).toDouble(), (a.cy - bTipY).toDouble()).toFloat()
+                    val conservativeHalfSum = maxOf(a.halfWidth, a.halfHeight) + maxOf(b.halfWidth, b.halfHeight) + strokeHalf * 2f
+                    assertTrue(
+                        "w=$w Teeth ${a.def.key} & ${b.def.key} clearance insufficient: dist=$dist <= $conservativeHalfSum",
+                        dist > conservativeHalfSum,
+                    )
+                }
+            }
+
+            // 5. 轮廓逆变换精准命中：每颗牙中心与轮廓内微偏均命中自身；口腔空白区域（含距 81 约 26dp 处）返回 null
+            val tol = 4f * (w / 320f)
+            for (s in slots) {
+                assertEquals(s.def.key, ToothArchLayout.hitTest(s.cx, s.cy, slots, tolerancePx = tol)?.key)
+                assertEquals(s.def.key, ToothArchLayout.hitTest(s.cx + 2f, s.cy - 1f, slots, tolerancePx = tol)?.key)
+            }
+            assertEquals(null, ToothArchLayout.hitTest(w * 0.5f, h * 0.5f, slots, tolerancePx = tol))
+            val s81 = byKey.getValue("81")
+            assertEquals(null, ToothArchLayout.hitTest(s81.cx, s81.cy - 26f * (w / 320f), slots, tolerancePx = tol))
+        }
     }
 
     @Test
