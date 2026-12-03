@@ -96,11 +96,12 @@ import java.time.LocalDate
 fun MedicalScreen(
     container: AppContainer,
     child: Child,
-    onBack: () -> Unit,
+    onBack: () -> Unit = {},
     onOpenCheckupSummary: () -> Unit = {},
     initialFilterIllness: Boolean = false,
     initialOpenIllnessEditor: Boolean = false,
     onInitialRequestConsumed: () -> Unit = {},
+    embeddedInHub: Boolean = false,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -120,6 +121,7 @@ fun MedicalScreen(
     var illnessSaveError by remember { mutableStateOf<String?>(null) }
 
     var previewPhoto by remember { mutableStateOf<String?>(null) }
+    var deletingRecord by remember(child.id) { mutableStateOf<Pair<MedicalRecord, List<Photo>>?>(null) }
 
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
@@ -187,21 +189,28 @@ fun MedicalScreen(
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) },
+        contentWindowInsets = if (embeddedInHub) {
+            androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0)
+        } else {
+            androidx.compose.material3.ScaffoldDefaults.contentWindowInsets
+        },
         topBar = {
-            TopAppBar(
-                title = { Text("${child.name}的健康与就医") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                actions = {
-                    TextButton(onClick = onOpenCheckupSummary) {
-                        Text("体检总览", fontWeight = FontWeight.SemiBold)
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-            )
+            if (!embeddedInHub) {
+                TopAppBar(
+                    title = { Text("${child.name}的健康与就医") },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                        }
+                    },
+                    actions = {
+                        TextButton(onClick = onOpenCheckupSummary) {
+                            Text("体检总览", fontWeight = FontWeight.SemiBold)
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+                )
+            }
         },
         floatingActionButton = {
             FloatingActionButton(
@@ -352,7 +361,7 @@ fun MedicalScreen(
                                         }
                                     }
                                 }
-                                IconButton(onClick = { scope.launch { container.repo.deleteMedical(rec.id) } }) {
+                                IconButton(onClick = { deletingRecord = rec to photos }) {
                                     Icon(Icons.Default.Delete, contentDescription = "删除", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
@@ -402,6 +411,35 @@ fun MedicalScreen(
                 }
             }
         }
+    }
+
+    deletingRecord?.let { (rec, photos) ->
+        val kindLabel = when {
+            IllnessHelper.isIllnessRecord(rec) -> "病程/体温用药记录"
+            rec.kind == MedicalRecord.CHECKUP -> "儿保体检记录"
+            else -> "就医记录"
+        }
+        val photoHint = if (photos.isNotEmpty()) "及其关联的 ${photos.size} 张照片" else ""
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { deletingRecord = null },
+            title = { Text("删除这条$kindLabel？") },
+            text = { Text("将删除 ${Formatters.date(rec.day)} 的$kindLabel$photoHint，删除后无法恢复（如已开启家庭云同步将一并同步）。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val id = rec.id
+                        deletingRecord = null
+                        scope.launch { container.repo.deleteMedical(id) }
+                    },
+                    colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                ) { Text("确认删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingRecord = null }) { Text("取消") }
+            },
+        )
     }
 
     if (showIllnessEditor) {

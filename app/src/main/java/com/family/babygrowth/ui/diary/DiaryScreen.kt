@@ -167,6 +167,7 @@ fun DiaryScreen(
     openEditorImmediately: Boolean = false,
     onEditorConsumed: () -> Unit = {},
     onOpenYearbook: () -> Unit = {},
+    onOpenShareCard: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val today = rememberCurrentDate()
@@ -183,10 +184,12 @@ fun DiaryScreen(
         }
     }
 
-    var selectedTab by rememberSaveable(child.id) { mutableIntStateOf(0) } // 0=全部日记, 1=里程碑, 2=照片墙
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 }) // 0=全部日记, 1=里程碑, 2=照片墙
+    val selectedTab = pagerState.currentPage
     var searchOpen by rememberSaveable(child.id) { mutableStateOf(false) }
     var searchQuery by rememberSaveable(child.id) { mutableStateOf("") }
     var pendingSearchFocus by remember { mutableStateOf(false) }
+    var showKeepsakeMenu by remember { mutableStateOf(false) }
     var dismissedMemoryEpochDay by rememberSaveable(child.id) { mutableStateOf<Long?>(null) }
     val searchFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -194,6 +197,23 @@ fun DiaryScreen(
     val diaryListState = rememberSaveable(child.id, "diary_list", saver = LazyListState.Saver) { LazyListState() }
     val milestoneListState = rememberSaveable(child.id, "milestone_list", saver = LazyListState.Saver) { LazyListState() }
     val wallListState = rememberSaveable(child.id, "wall_list", saver = LazyListState.Saver) { LazyListState() }
+
+    var lastChildId by rememberSaveable { mutableStateOf(child.id) }
+    LaunchedEffect(child.id) {
+        if (lastChildId != child.id) {
+            lastChildId = child.id
+            if (pagerState.currentPage != 0) pagerState.scrollToPage(0)
+        }
+    }
+    LaunchedEffect(pagerState.currentPage) {
+        if (pagerState.currentPage == 2 && searchOpen) {
+            searchQuery = ""
+            searchOpen = false
+            pendingSearchFocus = false
+            keyboardController?.hide()
+            focusManager.clearFocus()
+        }
+    }
 
     var editing by remember(child.id) { mutableStateOf<Pair<DiaryEntry, List<Photo>>?>(null) }
     var showEditor by remember(child.id) { mutableStateOf(false) }
@@ -309,7 +329,7 @@ fun DiaryScreen(
                             } else {
                                 searchOpen = true
                                 pendingSearchFocus = true
-                                if (selectedTab == 2) selectedTab = 0
+                                if (selectedTab == 2) scope.launch { pagerState.animateScrollToPage(0) }
                             }
                         },
                     ) {
@@ -318,8 +338,29 @@ fun DiaryScreen(
                             contentDescription = if (searchOpen) "关闭搜索" else "搜索日记",
                         )
                     }
-                    TextButton(onClick = onOpenYearbook) {
-                        Text("成长年鉴", fontWeight = FontWeight.SemiBold)
+                    Box {
+                        TextButton(onClick = { showKeepsakeMenu = true }) {
+                            Text("制作海报", fontWeight = FontWeight.SemiBold)
+                        }
+                        androidx.compose.material3.DropdownMenu(
+                            expanded = showKeepsakeMenu,
+                            onDismissRequest = { showKeepsakeMenu = false },
+                        ) {
+                            androidx.compose.material3.DropdownMenuItem(
+                                text = { Text("成长年鉴高清长图（0–12月）") },
+                                onClick = {
+                                    showKeepsakeMenu = false
+                                    onOpenYearbook()
+                                },
+                            )
+                            androidx.compose.material3.DropdownMenuItem(
+                                text = { Text("生成宝宝成长纪念卡") },
+                                onClick = {
+                                    showKeepsakeMenu = false
+                                    onOpenShareCard()
+                                },
+                            )
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
@@ -329,6 +370,7 @@ fun DiaryScreen(
             FloatingActionButton(
                 onClick = {
                     editing = null
+                    prefillMilestone = ""
                     showEditor = true
                 },
                 containerColor = MaterialTheme.colorScheme.primary,
@@ -343,8 +385,16 @@ fun DiaryScreen(
                 selectedTabIndex = selectedTab,
                 containerColor = MaterialTheme.colorScheme.background,
             ) {
-                Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("日记 (${entries.size})") })
-                Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("里程碑 (${milestoneEntries.size})") })
+                Tab(
+                    selected = selectedTab == 0,
+                    onClick = { scope.launch { pagerState.animateScrollToPage(0) } },
+                    text = { Text("日记 (${entries.size})") },
+                )
+                Tab(
+                    selected = selectedTab == 1,
+                    onClick = { scope.launch { pagerState.animateScrollToPage(1) } },
+                    text = { Text("里程碑 (${milestoneEntries.size})") },
+                )
                 Tab(
                     selected = selectedTab == 2,
                     onClick = {
@@ -355,7 +405,7 @@ fun DiaryScreen(
                             keyboardController?.hide()
                             focusManager.clearFocus()
                         }
-                        selectedTab = 2
+                        scope.launch { pagerState.animateScrollToPage(2) }
                     },
                     text = { Text("照片墙 (${wallLayout.photos.size})") },
                 )
@@ -402,17 +452,26 @@ fun DiaryScreen(
 
             if (!isLoaded) {
                 Box(modifier = Modifier.fillMaxSize())
-            } else if (selectedTab == 2) {
-                // 超过 1 个月份时，顶部提供轻量「按月直达」横向胶囊条
-                if (wallLayout.months.size > 1) {
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        items(wallLayout.months, key = { it.monthKey }) { m ->
-                            FilterChip(
-                                selected = activeWallMonth == m.monthKey,
+            } else {
+                HorizontalPager(
+                    state = pagerState,
+                    beyondViewportPageCount = 0,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .weight(1f),
+                ) { page ->
+                    if (page == 2) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            // 超过 1 个月份时，顶部提供轻量「按月直达」横向胶囊条
+                            if (wallLayout.months.size > 1) {
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    items(wallLayout.months, key = { it.monthKey }) { m ->
+                                        FilterChip(
+                                            selected = activeWallMonth == m.monthKey,
                                 onClick = {
                                     scope.launch {
                                         wallListState.animateScrollToItem(m.lazyIndex)
@@ -523,11 +582,12 @@ fun DiaryScreen(
                         }
                     }
                 }
-            } else {
-                val isMilestoneTab = selectedTab == 1
-                val showMilestoneGuideCard = isMilestoneTab && searchQuery.isBlank()
-                val filtered = if (isMilestoneTab) displayedMilestoneEntries else displayedDiaryEntries
-                val activeListState = if (isMilestoneTab) milestoneListState else diaryListState
+                        }
+                    } else {
+                        val isMilestoneTab = page == 1
+                        val showMilestoneGuideCard = isMilestoneTab && searchQuery.isBlank()
+                        val filtered = if (isMilestoneTab) displayedMilestoneEntries else displayedDiaryEntries
+                        val activeListState = if (isMilestoneTab) milestoneListState else diaryListState
                 LazyColumn(
                     state = activeListState,
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 88.dp),
@@ -606,6 +666,8 @@ fun DiaryScreen(
                                 onDelete = { deletingEntry = entry to photos },
                             )
                         }
+                    }
+                }
                     }
                 }
             }
@@ -749,7 +811,7 @@ fun DiaryScreen(
                     searchQuery = ""
                     searchOpen = false
                     pendingDiaryJump = DiaryJumpTarget(entryId = entryId, entrySyncId = entrySyncId)
-                    selectedTab = 0
+                    scope.launch { pagerState.animateScrollToPage(0) }
                 }
             } else {
                 null

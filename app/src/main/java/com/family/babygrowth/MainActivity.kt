@@ -77,20 +77,61 @@ import com.family.babygrowth.ui.settings.WebDavConfigSheet
 import com.family.babygrowth.ui.share.ShareCardSheet
 import com.family.babygrowth.ui.share.YearbookPosterSheet
 import com.family.babygrowth.ui.theme.BabyGrowthTheme
+import com.family.babygrowth.ui.health.HealthHubScreen
+import com.family.babygrowth.ui.health.HealthSubTab
 import com.family.babygrowth.ui.update.AppUpdateDialogHost
-import com.family.babygrowth.ui.vaccine.VaccineScreen
+import com.family.babygrowth.work.VaccineNotifications
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
+data class NotificationDeepLink(
+    val subTab: HealthSubTab,
+    val childId: Long?,
+)
+
+object NotificationDeepLinkParser {
+    fun parse(navTarget: String?, childId: Long): NotificationDeepLink? {
+        if (navTarget != VaccineNotifications.NAV_TARGET_HEALTH_VACCINE) return null
+        return NotificationDeepLink(
+            subTab = HealthSubTab.VACCINE,
+            childId = childId.takeIf { it > 0L },
+        )
+    }
+}
+
 class MainActivity : ComponentActivity() {
+    private val pendingDeepLinkFlow = MutableStateFlow<NotificationDeepLink?>(null)
+
+    private fun extractDeepLink(intent: android.content.Intent?) {
+        if (intent == null) return
+        val target = intent.getStringExtra(VaccineNotifications.EXTRA_NAV_TARGET)
+        val cid = intent.getLongExtra(VaccineNotifications.EXTRA_CHILD_ID, -1L)
+        val parsed = NotificationDeepLinkParser.parse(target, cid) ?: return
+        pendingDeepLinkFlow.value = parsed
+    }
+
+    private fun clearDeepLinkExtras() {
+        intent?.removeExtra(VaccineNotifications.EXTRA_NAV_TARGET)
+        intent?.removeExtra(VaccineNotifications.EXTRA_CHILD_ID)
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractDeepLink(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        extractDeepLink(intent)
         val container = (application as BabyApp).container
         setContent {
             val themeMode by container.prefs.themeMode.collectAsState()
             val themePalette by container.prefs.themePalette.collectAsState()
+            val pendingDeepLink by pendingDeepLinkFlow.collectAsState()
             val isDarkTheme = themeMode.resolveDark(isSystemInDarkTheme())
             SideEffect {
                 WindowInsetsControllerCompat(window, window.decorView).apply {
@@ -106,6 +147,11 @@ class MainActivity : ComponentActivity() {
                     BabyGrowthAppRoot(
                         container = container,
                         isDarkTheme = isDarkTheme,
+                        pendingDeepLink = pendingDeepLink,
+                        onDeepLinkConsumed = {
+                            pendingDeepLinkFlow.value = null
+                            clearDeepLinkExtras()
+                        },
                         onToggleTheme = {
                             container.prefs.setThemeMode(ThemeMode.toggledFromEffective(isDarkTheme))
                         },
@@ -118,7 +164,7 @@ class MainActivity : ComponentActivity() {
 
 private enum class TopTab(val route: String, val label: String) {
     HOME("home", "首页"),
-    VACCINE("vaccine", "疫苗"),
+    VACCINE("vaccine", "健康"),
     GROWTH("growth", "成长"),
     DIARY("diary", "日记"),
     ME("me", "我的");
@@ -136,6 +182,8 @@ private enum class TopTab(val route: String, val label: String) {
 private fun BabyGrowthAppRoot(
     container: AppContainer,
     isDarkTheme: Boolean,
+    pendingDeepLink: NotificationDeepLink?,
+    onDeepLinkConsumed: () -> Unit,
     onToggleTheme: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -279,6 +327,7 @@ private fun BabyGrowthAppRoot(
     var pendingDiaryEditor by remember { mutableStateOf(false) }
     var pendingCareDialog by remember { mutableStateOf<String?>(null) }
     var pendingBatchBackfill by remember { mutableStateOf(false) }
+    var pendingHealthSubTab by remember { mutableStateOf<HealthSubTab?>(null) }
     var pendingMedicalIllnessFilter by remember { mutableStateOf(false) }
     var pendingMedicalIllnessEditor by remember { mutableStateOf(false) }
     var showShareCardSheet by remember { mutableStateOf(false) }
@@ -291,6 +340,17 @@ private fun BabyGrowthAppRoot(
             launchSingleTop = true
             restoreState = true
         }
+    }
+
+    LaunchedEffect(pendingDeepLink, loadedChildren) {
+        val link = pendingDeepLink ?: return@LaunchedEffect
+        val targetChildId = link.childId
+        if (targetChildId != null && loadedChildren.any { it.id == targetChildId }) {
+            container.repo.selectChild(targetChildId)
+        }
+        pendingHealthSubTab = link.subTab
+        navigateToTab(TopTab.VACCINE)
+        onDeepLinkConsumed()
     }
 
     Scaffold(
@@ -378,6 +438,7 @@ private fun BabyGrowthAppRoot(
                         onSelectChild = container.repo::selectChild,
                         onOpenVaccine = { openBatch ->
                             pendingBatchBackfill = openBatch
+                            pendingHealthSubTab = HealthSubTab.VACCINE
                             navigateToTab(TopTab.VACCINE)
                         },
                         onOpenGrowth = { navigateToTab(TopTab.GROWTH) },
@@ -395,24 +456,34 @@ private fun BabyGrowthAppRoot(
                         onOpenMedical = {
                             pendingMedicalIllnessFilter = false
                             pendingMedicalIllnessEditor = false
-                            navController.navigate("medical") { launchSingleTop = true }
+                            pendingHealthSubTab = HealthSubTab.MEDICAL
+                            navigateToTab(TopTab.VACCINE)
                         },
                         onOpenIllness = { openEditor ->
                             pendingMedicalIllnessFilter = true
                             pendingMedicalIllnessEditor = openEditor
-                            navController.navigate("medical") { launchSingleTop = true }
+                            pendingHealthSubTab = HealthSubTab.MEDICAL
+                            navigateToTab(TopTab.VACCINE)
                         },
                         onOpenShareCard = { showShareCardSheet = true },
                     )
                 }
                 composable(TopTab.VACCINE.route) {
-                    VaccineScreen(
+                    HealthHubScreen(
                         container = container,
                         child = child,
                         allChildren = loadedChildren,
                         onSelectChild = container.repo::selectChild,
+                        requestedSubTab = pendingHealthSubTab,
+                        onRequestedSubTabConsumed = { pendingHealthSubTab = null },
                         openBatchBackfillImmediately = pendingBatchBackfill,
                         onBatchBackfillConsumed = { pendingBatchBackfill = false },
+                        initialFilterIllness = pendingMedicalIllnessFilter,
+                        initialOpenIllnessEditor = pendingMedicalIllnessEditor,
+                        onInitialMedicalRequestConsumed = {
+                            pendingMedicalIllnessFilter = false
+                            pendingMedicalIllnessEditor = false
+                        },
                     )
                 }
                 composable(TopTab.GROWTH.route) {
@@ -421,6 +492,10 @@ private fun BabyGrowthAppRoot(
                         child = child,
                         allChildren = loadedChildren,
                         onSelectChild = container.repo::selectChild,
+                        onOpenCheckupSummary = {
+                            pendingHealthSubTab = HealthSubTab.CHECKUP
+                            navigateToTab(TopTab.VACCINE)
+                        },
                     )
                 }
                 composable(TopTab.DIARY.route) {
@@ -432,6 +507,7 @@ private fun BabyGrowthAppRoot(
                         openEditorImmediately = pendingDiaryEditor,
                         onEditorConsumed = { pendingDiaryEditor = false },
                         onOpenYearbook = { showYearbookSheet = true },
+                        onOpenShareCard = { showShareCardSheet = true },
                     )
                 }
                 composable(TopTab.ME.route) {
@@ -441,17 +517,6 @@ private fun BabyGrowthAppRoot(
                         allChildren = loadedChildren,
                         isDarkTheme = isDarkTheme,
                         onSelectChild = container.repo::selectChild,
-                        onOpenMedical = { navController.navigate("medical") { launchSingleTop = true } },
-                        onOpenCheckupSummary = { navController.navigate("checkup_summary") { launchSingleTop = true } },
-                        onOpenCare = {
-                            pendingCareDialog = null
-                            navController.navigate("care") { launchSingleTop = true }
-                        },
-                        onOpenSolidLedger = {
-                            navController.navigate("solid_ledger") { launchSingleTop = true }
-                        },
-                        onOpenShareCard = { showShareCardSheet = true },
-                        onOpenYearbook = { showYearbookSheet = true },
                     )
                 }
                 composable("care") {
@@ -533,7 +598,6 @@ private fun BabyGrowthAppRoot(
                 container.webDavConfigStore.save(cfg).onSuccess {
                     container.webDavSync.rescheduleAutoSync(cfg)
                     showHomeCloudSheet = false
-                    scope.launch { container.webDavSync.syncNow(isBackgroundAuto = false) }
                 }
             },
             onDismiss = { showHomeCloudSheet = false },

@@ -99,18 +99,22 @@ class BabyRepository(
         return id
     }
 
-    suspend fun updateChildAvatar(child: Child, newAvatarPath: String?) {
-        val oldPath = child.avatarPath
-        val stamped = child.copy(
-            avatarPath = newAvatarPath,
-            syncId = newSyncId(child.syncId),
-            updatedAt = System.currentTimeMillis(),
-        )
-        dao.upsertChild(stamped)
-        if (oldPath != null && oldPath != newAvatarPath) {
+    suspend fun updateChildAvatar(child: Child, newAvatarPath: String?): Boolean {
+        val oldPath = db.withTransaction {
+            val latest = dao.childById(child.id) ?: return@withTransaction null
+            val stamped = latest.copy(
+                avatarPath = newAvatarPath,
+                syncId = newSyncId(latest.syncId),
+                updatedAt = System.currentTimeMillis(),
+            )
+            dao.upsertChild(stamped)
+            latest.avatarPath ?: ""
+        } ?: return false
+        if (oldPath.isNotEmpty() && oldPath != newAvatarPath) {
             photoStore.delete(oldPath)
         }
         notifyMutated()
+        return true
     }
 
     suspend fun deleteChild(childId: Long) {
