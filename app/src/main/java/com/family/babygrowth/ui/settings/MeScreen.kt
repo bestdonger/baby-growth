@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -408,7 +409,7 @@ fun MeScreen(
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("删除「${currentEditing.name}」的档案", color = MaterialTheme.colorScheme.error)
+                        Text("删除宝宝档案", color = MaterialTheme.colorScheme.error, maxLines = 1)
                     }
                 }
                 Spacer(Modifier.height(20.dp))
@@ -871,33 +872,49 @@ private fun LocalBackupSheet(
                 onClick = onExportFull,
                 enabled = !busy,
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().height(46.dp),
+                modifier = Modifier.fillMaxWidth().sizeIn(minHeight = 48.dp),
             ) {
-                Text("导出完整备份（含照片与校验和 .zip）")
+                Text(
+                    text = "导出完整备份（含照片）",
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                )
             }
             OutlinedButton(
                 onClick = onExportTextOnly,
                 enabled = !busy,
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().height(46.dp),
+                modifier = Modifier.fillMaxWidth().sizeIn(minHeight = 48.dp),
             ) {
-                Text("导出仅文字轻量备份（不含照片 .zip）")
+                Text(
+                    text = "导出文字备份（轻量）",
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                )
             }
             OutlinedButton(
                 onClick = onExportReadableArchive,
                 enabled = !busy,
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().height(46.dp),
+                modifier = Modifier.fillMaxWidth().sizeIn(minHeight = 48.dp),
             ) {
-                Text("导出永久可读档案（CSV + 按月照片 .zip）")
+                Text(
+                    text = "导出可读档案（CSV + 照片）",
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                )
             }
             OutlinedButton(
                 onClick = onImport,
                 enabled = !busy,
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().height(46.dp),
+                modifier = Modifier.fillMaxWidth().sizeIn(minHeight = 48.dp),
             ) {
-                Text("从 .zip 备份恢复（覆盖当前数据）")
+                Text(
+                    text = "从备份恢复（覆盖当前数据）",
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                )
             }
             Spacer(Modifier.height(20.dp))
         }
@@ -1050,8 +1067,14 @@ internal fun WebDavConfigSheet(
                     OutlinedTextField(
                         value = url,
                         onValueChange = { url = it },
-                        label = { Text("WebDAV 目录地址") },
-                        placeholder = { Text("https://dav.jianguoyun.com/dav/BabyGrowth/") },
+                        label = { Text("WebDAV 服务器地址", maxLines = 1) },
+                        placeholder = {
+                            Text(
+                                text = "https://dav.jianguoyun.com/dav/BabyGrowth/",
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
+                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )

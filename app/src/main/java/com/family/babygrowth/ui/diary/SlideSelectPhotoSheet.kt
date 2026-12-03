@@ -346,31 +346,37 @@ fun SlideSelectPhotoSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "选择照片（${selectedIds.size}/$maxSelection）",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "横向划过照片可直接连续多选，上下滑动浏览相册",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                Text(
+                    text = "选择照片 (${selectedIds.size}/$maxSelection)",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (isPartialAccess) {
                         TextButton(
                             onClick = { manageAccessLauncher.launch(PhotoLibraryPermissionHelper.requiredPermissions()) },
                         ) {
-                            Text("管理授权", fontWeight = FontWeight.SemiBold)
+                            Text("管理授权", fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
                     }
                     TextButton(onClick = onOpenSystemPicker) {
-                        Text("系统相册", fontWeight = FontWeight.SemiBold)
+                        Text("系统相册", fontWeight = FontWeight.SemiBold, maxLines = 1)
                     }
                 }
             }
+            Text(
+                text = "横向划过照片可连续多选，上下滑动浏览相册",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+            )
 
             Spacer(Modifier.height(8.dp))
 

@@ -850,7 +850,14 @@ internal fun ToothEditorSheet(
             OutlinedTextField(
                 value = note,
                 onValueChange = { note = it },
-                label = { Text("备注（如：爱咬牙胶、轻微流口水，可选）") },
+                label = { Text("备注（可选）", maxLines = 1) },
+                placeholder = {
+                    Text(
+                        text = "如：爱咬牙胶、轻微流口水",
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                },
                 singleLine = false,
                 minLines = 2,
                 enabled = !isSaving,

@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -197,7 +198,13 @@ fun MedicalScreen(
         topBar = {
             if (!embeddedInHub) {
                 TopAppBar(
-                    title = { Text("${child.name}的健康与就医") },
+                    title = {
+                        Text(
+                            text = "健康与就医",
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
+                    },
                     navigationIcon = {
                         IconButton(onClick = onBack) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
@@ -241,25 +248,35 @@ fun MedicalScreen(
             modifier = Modifier.fillMaxSize().padding(innerPadding),
         ) {
             item(key = "filter") {
-                FlowRow(
+                val filterOptions = listOf(
+                    null to "全部",
+                    MedicalRecord.ILLNESS to "病程",
+                    MedicalRecord.CHECKUP to "儿保体检",
+                    MedicalRecord.VISIT to "就医记录",
+                )
+                LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    listOf(
-                        null to "全部",
-                        MedicalRecord.ILLNESS to "发烧 / 病程",
-                        MedicalRecord.CHECKUP to "儿保体检",
-                        MedicalRecord.VISIT to "就医记录",
-                    ).forEach { (kindVal, label) ->
+                    items(filterOptions, key = { it.second }) { (kindVal, label) ->
                         val selected = filterKind == kindVal
                         FilterChip(
                             selected = selected,
                             onClick = { filterKind = kindVal },
                             border = chipBorder,
-                            leadingIcon = if (selected) {
-                                { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
-                            } else null,
-                            label = { Text(label) },
+                            leadingIcon = null,
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            ),
+                            label = {
+                                Text(
+                                    text = label,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                )
+                            },
                         )
                     }
                 }
@@ -646,7 +663,20 @@ private fun MedicalEditorSheet(
             OutlinedTextField(
                 value = title,
                 onValueChange = { title = it },
-                label = { Text(if (kind == MedicalRecord.CHECKUP) "项目/月龄（如：42天体检、6月龄儿保）" else "症状/诊断") },
+                label = {
+                    Text(
+                        text = if (kind == MedicalRecord.CHECKUP) "体检项目 / 月龄" else "症状 / 诊断",
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                },
+                placeholder = {
+                    Text(
+                        text = if (kind == MedicalRecord.CHECKUP) "如：42天体检、6月龄儿保" else "如：感冒咳嗽、常规复查",
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )

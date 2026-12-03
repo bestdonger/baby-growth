@@ -867,7 +867,13 @@ private fun GrowthEditSheet(
                 OutlinedTextField(
                     value = weight,
                     onValueChange = { weight = it },
-                    label = { Text("体重 (kg)") },
+                    label = {
+                        Text(
+                            text = "体重 (kg)",
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
+                    },
                     isError = wRes is MetricParseResult.Invalid,
                     supportingText = if (wRes is MetricParseResult.Invalid) ({ Text("请输入大于 0 的数字") }) else null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -877,7 +883,13 @@ private fun GrowthEditSheet(
                 OutlinedTextField(
                     value = height,
                     onValueChange = { height = it },
-                    label = { Text("身长/身高 (cm)") },
+                    label = {
+                        Text(
+                            text = "身长 (cm)",
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
+                    },
                     isError = hRes is MetricParseResult.Invalid,
                     supportingText = if (hRes is MetricParseResult.Invalid) ({ Text("请输入大于 0 的数字") }) else null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -888,7 +900,7 @@ private fun GrowthEditSheet(
             OutlinedTextField(
                 value = head,
                 onValueChange = { head = it },
-                label = { Text("头围 (cm，可选)") },
+                label = { Text("头围 (cm，可选)", maxLines = 1) },
                 isError = hcRes is MetricParseResult.Invalid,
                 supportingText = if (hcRes is MetricParseResult.Invalid) ({ Text("请输入大于 0 的数字") }) else null,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -898,7 +910,14 @@ private fun GrowthEditSheet(
             OutlinedTextField(
                 value = note,
                 onValueChange = { note = it },
-                label = { Text("备注（可选，如满月体检）") },
+                label = { Text("备注（可选）", maxLines = 1) },
+                placeholder = {
+                    Text(
+                        text = "如：满月体检",
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                },
                 modifier = Modifier.fillMaxWidth(),
             )
             Button(

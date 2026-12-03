@@ -731,7 +731,14 @@ internal fun IllnessEventEditorSheet(
             OutlinedTextField(
                 value = note,
                 onValueChange = { note = it },
-                label = { Text("补充备注（如物理降温、喝水情况等，可选）") },
+                label = { Text("补充备注（可选）", maxLines = 1) },
+                placeholder = {
+                    Text(
+                        text = "如：物理降温、精神状态、喝水情况",
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                },
                 minLines = 2,
                 enabled = !isSaving,
                 modifier = Modifier.fillMaxWidth(),

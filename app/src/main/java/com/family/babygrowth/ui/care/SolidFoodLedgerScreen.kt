@@ -3,8 +3,6 @@ package com.family.babygrowth.ui.care
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,13 +12,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -55,7 +54,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import com.family.babygrowth.AppContainer
 import com.family.babygrowth.data.BabyRepository
 import com.family.babygrowth.data.CareKind
@@ -82,7 +85,7 @@ private data class SolidLedgerEmission(
     val snapshot: SolidLedgerSnapshot,
 )
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SolidFoodLedgerScreen(
     container: AppContainer,
@@ -167,10 +170,10 @@ fun SolidFoodLedgerScreen(
         ) {
             item(key = "ledger_subtitle") {
                 val reactionSummary = if (snapshot.adverseMealCount > 0) {
-                    " · ${snapshot.adverseMealCount} 餐记录过反应"
+                    " · ${snapshot.adverseMealCount} 餐有反应"
                 } else ""
                 Text(
-                    text = "${child.name} · 已尝 ${snapshot.foods.size} 种食材 · 共 ${snapshot.totalSolidMeals} 餐$reactionSummary（客观观察记录，不作医疗诊断）",
+                    text = "${child.name} · ${snapshot.foods.size} 种食材 · 共 ${snapshot.totalSolidMeals} 餐$reactionSummary（客观记录，非医疗诊断）",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -180,12 +183,34 @@ fun SolidFoodLedgerScreen(
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
-                    label = { Text("搜索食材名或未标注旧备注（如：蛋黄、南瓜）") },
+                    label = {
+                        Text(
+                            text = "搜索食材",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    placeholder = {
+                        Text(
+                            text = "如：蛋黄、南瓜",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = null,
+                        )
+                    },
                     singleLine = true,
                     trailingIcon = if (query.isNotBlank()) {
                         {
-                            TextButton(onClick = { query = "" }) {
-                                Text("清空", style = MaterialTheme.typography.labelMedium)
+                            IconButton(onClick = { query = "" }) {
+                                Icon(
+                                    imageVector = Icons.Default.Clear,
+                                    contentDescription = "清空搜索",
+                                )
                             }
                         }
                     } else null,
@@ -194,48 +219,49 @@ fun SolidFoodLedgerScreen(
             }
 
             item(key = "ledger_filters") {
-                FlowRow(
+                val showUntaggedChip = snapshot.untaggedLegacyLogs.isNotEmpty() || filter == SolidLedgerFilter.UNTAGGED
+                val orderedFilters = remember(showUntaggedChip) {
+                    buildList {
+                        add(SolidLedgerFilter.ALL)
+                        add(SolidLedgerFilter.WITH_REACTION)
+                        add(SolidLedgerFilter.FIRST_TRY)
+                        if (showUntaggedChip) add(SolidLedgerFilter.UNTAGGED)
+                    }
+                }
+                LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    val orderedFilters = listOf(
-                        SolidLedgerFilter.ALL,
-                        SolidLedgerFilter.WITH_REACTION,
-                        SolidLedgerFilter.FIRST_TRY,
-                        SolidLedgerFilter.UNTAGGED,
-                    )
-                    orderedFilters.forEach { f ->
+                    items(orderedFilters, key = { it.name }) { f ->
                         val isSelected = filter == f
-                        val countSuffix = when (f) {
-                            SolidLedgerFilter.ALL -> " (${snapshot.foods.size})"
-                            SolidLedgerFilter.FIRST_TRY -> ""
-                            SolidLedgerFilter.WITH_REACTION -> {
-                                if (snapshot.adverseMealCount > 0) " (${snapshot.adverseMealCount}餐)" else ""
-                            }
-                            SolidLedgerFilter.UNTAGGED -> {
-                                val n = snapshot.untaggedLegacyLogs.size
-                                if (n > 0) " ($n)" else ""
-                            }
+                        val chipLabel = when (f) {
+                            SolidLedgerFilter.ALL -> "全部"
+                            SolidLedgerFilter.WITH_REACTION -> "有反应"
+                            SolidLedgerFilter.FIRST_TRY -> "首次标记"
+                            SolidLedgerFilter.UNTAGGED -> "未标注"
                         }
                         FilterChip(
                             selected = isSelected,
                             onClick = { filter = f },
-                            leadingIcon = if (isSelected) {
-                                {
-                                    Icon(
-                                        imageVector = Icons.Default.Check,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                            } else null,
+                            leadingIcon = null,
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            ),
                             border = FilterChipDefaults.filterChipBorder(
                                 enabled = true,
                                 selected = isSelected,
-                                borderColor = MaterialTheme.colorScheme.outline,
+                                borderColor = MaterialTheme.colorScheme.outlineVariant,
                             ),
-                            label = { Text("${f.label}$countSuffix", style = MaterialTheme.typography.labelMedium) },
+                            label = {
+                                Text(
+                                    text = chipLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
                         )
                     }
                 }
@@ -334,9 +360,11 @@ fun SolidFoodLedgerScreen(
                 if (searchRes.untaggedLegacyLogs.isNotEmpty()) {
                     item(key = "untagged_header") {
                         Text(
-                            text = "未标注旧记录（${searchRes.untaggedLegacyLogs.size} 条，点此补标食材）",
+                            text = "未标注旧记录 · ${searchRes.untaggedLegacyLogs.size} 条（点击补标）",
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(top = 6.dp),
                         )
                     }
@@ -491,6 +519,8 @@ private fun SolidFoodSummaryHeaderCard(
     onToggleExpand: () -> Unit,
 ) {
     val sem = AppTheme.colors
+    val firstDate = remember(summary.firstTriedAt) { formatCompactSolidDate(summary.firstTriedAt) }
+    val lastDate = remember(summary.lastTriedAt) { formatCompactSolidDate(summary.lastTriedAt) }
     Card(
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -510,42 +540,23 @@ private fun SolidFoodSummaryHeaderCard(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                Text(
+                    text = summary.displayName,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
-                ) {
-                    Text(
-                        text = summary.displayName,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    StatusBadge(
-                        text = "吃过 ${summary.mealCount} 次",
-                        fg = sem.accentSolid,
-                        bg = sem.accentSolidBg,
-                    )
-                }
+                )
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    when {
-                        summary.directReactions.isNotEmpty() -> {
-                            val labels = summary.directReactions.map { SolidReaction.label(it.reaction) }.distinct().joinToString("/")
-                            StatusBadge(text = "餐次记录：$labels", fg = sem.statusOverdue, bg = sem.statusOverdueBg)
-                        }
-                        summary.sharedMealReactions.isNotEmpty() -> {
-                            StatusBadge(text = "同餐记录过反应", fg = sem.statusSoon, bg = sem.statusSoonBg)
-                        }
-                        summary.explicitNoneMealCount > 0 -> {
-                            StatusBadge(
-                                text = "${summary.explicitNoneMealCount} 餐未观察到反应",
-                                fg = sem.statusDone,
-                                bg = sem.statusDoneBg,
-                            )
-                        }
-                    }
+                    StatusBadge(
+                        text = "${summary.mealCount} 餐",
+                        fg = sem.accentSolid,
+                        bg = sem.accentSolidBg,
+                    )
                     Text(
                         text = if (expanded) "▴" else "▾",
                         style = MaterialTheme.typography.titleSmall,
@@ -554,12 +565,38 @@ private fun SolidFoodSummaryHeaderCard(
                 }
             }
 
+            when {
+                summary.directReactions.isNotEmpty() -> {
+                    val labels = summary.directReactions.map { SolidReaction.label(it.reaction) }.distinct().joinToString("/")
+                    StatusBadge(text = "餐次记录：$labels", fg = sem.statusOverdue, bg = sem.statusOverdueBg)
+                }
+                summary.sharedMealReactions.isNotEmpty() -> {
+                    StatusBadge(text = "同餐记录过反应", fg = sem.statusSoon, bg = sem.statusSoonBg)
+                }
+                summary.explicitNoneMealCount > 0 -> {
+                    StatusBadge(
+                        text = "${summary.explicitNoneMealCount} 餐未观察到反应",
+                        fg = sem.statusDone,
+                        bg = sem.statusDoneBg,
+                    )
+                }
+            }
+
             Text(
-                text = "首次记录 ${Formatters.dateTime(summary.firstTriedAt)} · 最近 ${Formatters.dateTime(summary.lastTriedAt)}",
+                text = if (firstDate == lastDate) "首次记录 $firstDate" else "首次 $firstDate · 最近 $lastDate",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+    }
+}
+
+private fun formatCompactSolidDate(epochMillis: Long): String {
+    val date = Instant.ofEpochMilli(epochMillis).atZone(ZoneId.systemDefault()).toLocalDate()
+    return if (date.year == LocalDate.now().year) {
+        Formatters.dateShort(date)
+    } else {
+        Formatters.date(date)
     }
 }
 

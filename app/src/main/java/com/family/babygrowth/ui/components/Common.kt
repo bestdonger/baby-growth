@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -61,6 +62,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -74,7 +76,13 @@ import java.time.LocalDate
 import java.time.ZoneOffset
 
 @Composable
-fun StatusBadge(text: String, fg: Color, bg: Color, modifier: Modifier = Modifier) {
+fun StatusBadge(
+    text: String,
+    fg: Color,
+    bg: Color,
+    modifier: Modifier = Modifier,
+    singleLine: Boolean = true,
+) {
     Surface(
         color = bg,
         contentColor = fg,
@@ -85,6 +93,8 @@ fun StatusBadge(text: String, fg: Color, bg: Color, modifier: Modifier = Modifie
             text = text,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.SemiBold,
+            maxLines = if (singleLine) 1 else Int.MAX_VALUE,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
     }
@@ -173,16 +183,20 @@ fun ChildSwitcherChip(
             ) {
                 BabyAvatar(child = activeChild, photoStore = photoStore, sizeDp = 28)
                 Spacer(Modifier.width(8.dp))
-                Column {
+                Column(modifier = Modifier.widthIn(max = 160.dp)) {
                     Text(
                         text = activeChild.name,
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = Formatters.ageText(activeChild.birthDay),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 if (allChildren.size > 1 || onAddChild != null) {
