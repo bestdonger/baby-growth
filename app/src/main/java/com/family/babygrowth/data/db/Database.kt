@@ -242,6 +242,31 @@ interface BabyDao {
         limitPlusOne: Int,
     ): Flow<List<CareLog>>
 
+    @Query(
+        """SELECT * FROM care_log
+           WHERE childId = :childId AND start >= :startInclusive AND start < :endExclusive
+           ORDER BY start DESC, id DESC LIMIT :limitPlusOne"""
+    )
+    fun carePageInRange(
+        childId: Long,
+        startInclusive: Long,
+        endExclusive: Long,
+        limitPlusOne: Int,
+    ): Flow<List<CareLog>>
+
+    @Query(
+        """SELECT * FROM care_log
+           WHERE childId = :childId AND kind IN (:kinds) AND start >= :startInclusive AND start < :endExclusive
+           ORDER BY start DESC, id DESC LIMIT :limitPlusOne"""
+    )
+    fun carePageByKindsInRange(
+        childId: Long,
+        kinds: List<String>,
+        startInclusive: Long,
+        endExclusive: Long,
+        limitPlusOne: Int,
+    ): Flow<List<CareLog>>
+
     @Query("SELECT MIN(start) FROM care_log WHERE childId = :childId")
     fun earliestCareStart(childId: Long): Flow<Long?>
 

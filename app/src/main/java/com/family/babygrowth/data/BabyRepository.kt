@@ -448,13 +448,23 @@ class BabyRepository(
     fun careLogsPage(
         childId: Long,
         kinds: List<String>?,
+        startInclusive: Long? = null,
         beforeExclusive: Long?,
         limitPlusOne: Int,
-    ): Flow<List<CareLog>> = when {
-        kinds.isNullOrEmpty() && beforeExclusive == null -> dao.carePageLatest(childId, limitPlusOne)
-        kinds.isNullOrEmpty() -> dao.carePageBefore(childId, beforeExclusive!!, limitPlusOne)
-        beforeExclusive == null -> dao.carePageByKindsLatest(childId, kinds, limitPlusOne)
-        else -> dao.carePageByKindsBefore(childId, kinds, beforeExclusive, limitPlusOne)
+    ): Flow<List<CareLog>> {
+        require(startInclusive == null || beforeExclusive != null) {
+            "startInclusive requires beforeExclusive to be non-null"
+        }
+        return when {
+            startInclusive != null && beforeExclusive != null -> {
+                if (kinds.isNullOrEmpty()) dao.carePageInRange(childId, startInclusive, beforeExclusive, limitPlusOne)
+                else dao.carePageByKindsInRange(childId, kinds, startInclusive, beforeExclusive, limitPlusOne)
+            }
+            kinds.isNullOrEmpty() && beforeExclusive == null -> dao.carePageLatest(childId, limitPlusOne)
+            kinds.isNullOrEmpty() -> dao.carePageBefore(childId, beforeExclusive!!, limitPlusOne)
+            beforeExclusive == null -> dao.carePageByKindsLatest(childId, kinds, limitPlusOne)
+            else -> dao.carePageByKindsBefore(childId, kinds, beforeExclusive, limitPlusOne)
+        }
     }
 
     fun earliestCareStart(childId: Long, kinds: List<String>?): Flow<Long?> =

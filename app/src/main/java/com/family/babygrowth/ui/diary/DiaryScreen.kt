@@ -90,6 +90,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
@@ -1150,49 +1151,71 @@ private fun DiaryEditorSheet(
         }
     }
 
+    val editorContext = LocalContext.current
+    var showSlidePhotoSheet by remember(initial) { mutableStateOf(false) }
+
+    fun importSelectedUris(uris: List<android.net.Uri>) {
+        if (uris.isEmpty()) return
+        val maxPerBatch = 9
+        val skippedExtra = (uris.size - maxPerBatch).coerceAtLeast(0)
+        val cappedUris = if (skippedExtra > 0) uris.take(maxPerBatch) else uris
+        editorScope.launch {
+            importingPhotos = true
+            importNotice = null
+            saveError = null
+            val imported = mutableListOf<String>()
+            var failedCount = 0
+            var committedBatch = false
+            try {
+                for (uri in cappedUris) {
+                    val path = photoStore.importFromUri(uri)
+                    if (path == null) {
+                        failedCount++
+                    } else {
+                        imported.add(path)
+                    }
+                }
+                if (isActive) {
+                    draftAdded.addAll(imported)
+                    photoPaths = photoPaths + imported
+                    committedBatch = true
+                    val extraNote = if (skippedExtra > 0) "（单次最多导入 $maxPerBatch 张，已忽略多余 $skippedExtra 张）" else ""
+                    importNotice = when {
+                        failedCount > 0 && imported.isNotEmpty() ->
+                            "已添加 ${imported.size} 张，${failedCount} 张导入失败（文件可能损坏或过大）$extraNote"
+                        failedCount > 0 ->
+                            "所选 ${failedCount} 张照片导入失败，请重试$extraNote"
+                        skippedExtra > 0 ->
+                            "已添加 ${imported.size} 张$extraNote"
+                        else -> null
+                    }
+                }
+            } finally {
+                if (!committedBatch && imported.isNotEmpty()) {
+                    val leftover = imported.toList()
+                    imported.clear()
+                    withContext(NonCancellable) {
+                        onCleanupDraftPhotos(leftover)
+                    }
+                }
+                importingPhotos = false
+            }
+        }
+    }
+
     val picker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 9),
     ) { uris ->
-        if (uris.isNotEmpty()) {
-            editorScope.launch {
-                importingPhotos = true
-                importNotice = null
-                saveError = null
-                val imported = mutableListOf<String>()
-                var failedCount = 0
-                var committedBatch = false
-                try {
-                    for (uri in uris) {
-                        val path = photoStore.importFromUri(uri)
-                        if (path == null) {
-                            failedCount++
-                        } else {
-                            imported.add(path)
-                        }
-                    }
-                    if (isActive) {
-                        draftAdded.addAll(imported)
-                        photoPaths = photoPaths + imported
-                        committedBatch = true
-                        importNotice = when {
-                            failedCount > 0 && imported.isNotEmpty() ->
-                                "已添加 ${imported.size} 张，${failedCount} 张导入失败（文件可能损坏或过大）"
-                            failedCount > 0 ->
-                                "所选 ${failedCount} 张照片导入失败，请重试"
-                            else -> null
-                        }
-                    }
-                } finally {
-                    if (!committedBatch && imported.isNotEmpty()) {
-                        val leftover = imported.toList()
-                        imported.clear()
-                        withContext(NonCancellable) {
-                            onCleanupDraftPhotos(leftover)
-                        }
-                    }
-                    importingPhotos = false
-                }
-            }
+        importSelectedUris(uris)
+    }
+
+    val photoPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        if (PhotoLibraryPermissionHelper.hasAnyReadAccess(editorContext)) {
+            showSlidePhotoSheet = true
+        } else {
+            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
         }
     }
 
@@ -1273,7 +1296,13 @@ private fun DiaryEditorSheet(
                     if (draftAdded.remove(p)) onCleanupDraftPhotos(listOf(p))
                 },
                 onAddClick = if (isSaving || importingPhotos) null else {
-                    { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+                    {
+                        if (PhotoLibraryPermissionHelper.hasAnyReadAccess(editorContext)) {
+                            showSlidePhotoSheet = true
+                        } else {
+                            photoPermLauncher.launch(PhotoLibraryPermissionHelper.requiredPermissions())
+                        }
+                    }
                 },
             )
 
@@ -1374,6 +1403,21 @@ private fun DiaryEditorSheet(
                     },
                 ) { Text("继续编辑") }
             },
+        )
+    }
+
+    if (showSlidePhotoSheet) {
+        SlideSelectPhotoSheet(
+            maxSelection = 9,
+            onConfirm = { uris ->
+                showSlidePhotoSheet = false
+                importSelectedUris(uris)
+            },
+            onOpenSystemPicker = {
+                showSlidePhotoSheet = false
+                picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            },
+            onDismiss = { showSlidePhotoSheet = false },
         )
     }
 }
