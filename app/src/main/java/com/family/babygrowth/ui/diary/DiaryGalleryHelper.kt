@@ -243,3 +243,77 @@ object DiaryGalleryHelper {
         initialMilestone != currentMilestone ||
         initialPhotos != currentPhotos
 }
+
+data class DiaryMemoryItem(
+    val label: String,
+    val entry: DiaryEntry,
+    val photos: List<Photo>,
+    val date: LocalDate,
+)
+
+/**
+ * 日记全文关键词过滤（支持空格分词 AND 匹配标题/正文/里程碑/日期）。
+ */
+object DiarySearchHelper {
+    fun filter(
+        entries: List<Pair<DiaryEntry, List<Photo>>>,
+        rawQuery: String,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): List<Pair<DiaryEntry, List<Photo>>> {
+        val tokens = rawQuery.trim()
+            .split(Regex("\\s+"))
+            .map { it.lowercase() }
+            .filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return entries
+        return entries.filter { (entry, _) ->
+            val date = Instant.ofEpochMilli(entry.time).atZone(zone).toLocalDate()
+            val haystack = buildString {
+                append(entry.title).append('\n')
+                append(entry.content).append('\n')
+                append(entry.milestone.orEmpty()).append('\n')
+                append(Formatters.date(date)).append('\n')
+                append("${date.monthValue}月${date.dayOfMonth}日")
+            }.lowercase()
+            tokens.all { token -> haystack.contains(token) }
+        }
+    }
+}
+
+/**
+ * 「那年今日 / 整月回顾」纯逻辑：
+ * 匹配 1 个月前、3 个月前、半年前、以及 1..5 年前的同日日记（仅当实际存在记录时浮现，零打扰）。
+ */
+object DiaryMemoryHelper {
+    fun findMemories(
+        entries: List<Pair<DiaryEntry, List<Photo>>>,
+        today: LocalDate = LocalDate.now(),
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): List<DiaryMemoryItem> {
+        if (entries.isEmpty()) return emptyList()
+        val milestones: List<Pair<LocalDate, String>> = buildList {
+            add(today.minusMonths(1) to "1 个月前的今天")
+            add(today.minusMonths(3) to "3 个月前的今天")
+            add(today.minusMonths(6) to "半年前的今天")
+            for (y in 1..5) {
+                add(today.minusYears(y.toLong()) to "${y} 年前的今天")
+            }
+        }
+        val labelByDate = LinkedHashMap<LocalDate, String>()
+        for ((d, label) in milestones) {
+            if (d.isBefore(today) && !labelByDate.containsKey(d)) {
+                labelByDate[d] = label
+            }
+        }
+
+        val results = mutableListOf<DiaryMemoryItem>()
+        val seenIds = HashSet<Long>()
+        for ((entry, photos) in entries) {
+            val date = Instant.ofEpochMilli(entry.time).atZone(zone).toLocalDate()
+            val label = labelByDate[date] ?: continue
+            if (seenIds.add(entry.id)) {
+                results.add(DiaryMemoryItem(label = label, entry = entry, photos = photos, date = date))
+            }
+        }
+        return results.sortedByDescending { it.entry.time }
+    }
+}

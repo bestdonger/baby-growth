@@ -87,8 +87,13 @@ import com.family.babygrowth.ui.components.FullscreenPhotoDialog
 import com.family.babygrowth.ui.components.PhotoStrip
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.components.rememberCurrentDate
+import com.family.babygrowth.ui.diary.PhotoLibraryPermissionHelper
+import com.family.babygrowth.ui.diary.SlideSelectPhotoSheet
 import com.family.babygrowth.ui.theme.AppTheme
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.LocalDate
 
 private enum class VaccineFilter(val label: String) {
@@ -338,6 +343,7 @@ fun VaccineScreen(
             plan = plan,
             initialPhotos = photosByDoseKey[plan.key] ?: emptyList(),
             photoStore = container.photoStore,
+            onCleanupDraftPhotos = container.repo::scheduleCleanupUnreferencedPhotos,
             onDismiss = { selectedPlan = null },
             onMarkDone = { doneDay, loc, batch, note, photos ->
                 scope.launch {
@@ -781,6 +787,7 @@ private fun DoseActionSheet(
     plan: DosePlan,
     initialPhotos: List<Photo>,
     photoStore: PhotoStore,
+    onCleanupDraftPhotos: (Collection<String>) -> Unit,
     onDismiss: () -> Unit,
     onMarkDone: (doneDay: Long, location: String, batchNo: String, note: String, photoPaths: List<String>) -> Unit,
     onReschedule: (plannedDay: Long, note: String) -> Unit,
@@ -801,25 +808,91 @@ private fun DoseActionSheet(
 
     val draftAdded = remember(plan) { mutableSetOf<String>() }
     val editorScope = rememberCoroutineScope()
-    var importingPhotos by remember { mutableStateOf(false) }
+    var importingPhotos by remember(plan) { mutableStateOf(false) }
+    var committedAction by remember(plan) { mutableStateOf(false) }
+    var importNotice by remember(plan) { mutableStateOf<String?>(null) }
+
+    fun scheduleDraftCleanup() {
+        val snapshot = draftAdded.toList()
+        draftAdded.clear()
+        if (snapshot.isNotEmpty()) {
+            onCleanupDraftPhotos(snapshot)
+        }
+    }
 
     fun cleanupAndDismiss() {
-        draftAdded.toList().forEach { photoStore.delete(it) }
-        draftAdded.clear()
+        scheduleDraftCleanup()
         onDismiss()
+    }
+
+    androidx.compose.runtime.DisposableEffect(plan) {
+        onDispose {
+            if (!committedAction) {
+                scheduleDraftCleanup()
+            }
+        }
+    }
+
+    val editorContext = androidx.compose.ui.platform.LocalContext.current
+    var showSlidePhotoSheet by remember(plan) { mutableStateOf(false) }
+
+    fun importVaccineUris(uris: List<android.net.Uri>) {
+        if (uris.isEmpty()) return
+        val maxBatch = 6
+        val skippedExtra = (uris.size - maxBatch).coerceAtLeast(0)
+        val capped = if (skippedExtra > 0) uris.take(maxBatch) else uris
+        editorScope.launch {
+            importingPhotos = true
+            importNotice = null
+            val imported = mutableListOf<String>()
+            var failedCount = 0
+            var committedBatch = false
+            try {
+                for (uri in capped) {
+                    val path = photoStore.importFromUri(uri)
+                    if (path == null) failedCount++ else imported.add(path)
+                }
+                if (isActive) {
+                    draftAdded.addAll(imported)
+                    photoPaths = photoPaths + imported
+                    committedBatch = true
+                    val extraNote = if (skippedExtra > 0) "（单次最多导入 $maxBatch 张，已忽略多余 $skippedExtra 张）" else ""
+                    importNotice = when {
+                        failedCount > 0 && imported.isNotEmpty() ->
+                            "已添加 ${imported.size} 张，${failedCount} 张读取失败$extraNote"
+                        failedCount > 0 ->
+                            "所选 ${failedCount} 张照片无法读取，可改用系统相册重试$extraNote"
+                        skippedExtra > 0 ->
+                            "已添加 ${imported.size} 张$extraNote"
+                        else -> null
+                    }
+                }
+            } finally {
+                if (!committedBatch && imported.isNotEmpty()) {
+                    val leftover = imported.toList()
+                    imported.clear()
+                    withContext(NonCancellable) {
+                        onCleanupDraftPhotos(leftover)
+                    }
+                }
+                importingPhotos = false
+            }
+        }
     }
 
     val picker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 6),
     ) { uris ->
-        if (uris.isNotEmpty()) {
-            editorScope.launch {
-                importingPhotos = true
-                val imported = uris.mapNotNull { photoStore.importFromUri(it) }
-                draftAdded.addAll(imported)
-                photoPaths = photoPaths + imported
-                importingPhotos = false
-            }
+        importVaccineUris(uris)
+    }
+
+    val photoPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        if (PhotoLibraryPermissionHelper.hasAnyReadAccess(editorContext)) {
+            showSlidePhotoSheet = true
+        } else {
+            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
         }
     }
 
@@ -924,15 +997,24 @@ private fun DoseActionSheet(
                     },
                     onAddClick = {
                         if (!importingPhotos) {
-                            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            if (PhotoLibraryPermissionHelper.hasAnyReadAccess(editorContext)) {
+                                showSlidePhotoSheet = true
+                            } else {
+                                photoPermLauncher.launch(PhotoLibraryPermissionHelper.requiredPermissions())
+                            }
                         }
                     },
                     onPhotoClick = onPhotoClick,
                 )
 
+                importNotice?.let { notice ->
+                    Text(notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+
                 Button(
                     onClick = {
                         if (isFutureDoneDate) return@Button
+                        committedAction = true
                         draftAdded.clear()
                         onMarkDone(doneDate.toEpochDay(), location, batchNo, note, photoPaths)
                     },
@@ -988,6 +1070,21 @@ private fun DoseActionSheet(
             }
             Spacer(Modifier.height(20.dp))
         }
+    }
+
+    if (showSlidePhotoSheet) {
+        SlideSelectPhotoSheet(
+            maxSelection = 6,
+            onConfirm = { uris ->
+                showSlidePhotoSheet = false
+                importVaccineUris(uris)
+            },
+            onOpenSystemPicker = {
+                showSlidePhotoSheet = false
+                picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            },
+            onDismiss = { showSlidePhotoSheet = false },
+        )
     }
 }
 
