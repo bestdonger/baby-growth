@@ -531,7 +531,7 @@ private fun DayRhythmBar(rhythm: DayRhythm, modifier: Modifier = Modifier) {
     val sem = AppTheme.colors
     val trackBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
     val nightTint = sem.accentSleep.copy(alpha = 0.14f)
-    val sleepBarColor = sem.accentSleep.copy(alpha = 0.78f)
+    val sleepBarColor = sem.accentSleep
     val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
     val pointHalo = sem.chartPointHalo
 
@@ -676,7 +676,7 @@ private fun SevenDaySleepPatternChart(
     val sem = AppTheme.colors
     val trackBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
     val nightTint = sem.accentSleep.copy(alpha = 0.14f)
-    val completedFill = sem.accentSleep.copy(alpha = 0.80f)
+    val completedFill = sem.accentSleep
     val activeFill = sem.accentSleep.copy(alpha = 0.35f)
     val activeStroke = sem.accentSleep
     val axisColor = MaterialTheme.colorScheme.onSurfaceVariant

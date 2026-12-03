@@ -44,20 +44,31 @@ enum class ThemeMode(val label: String) {
 enum class ThemePalette(
     val id: String,
     val label: String,
+    val subtitle: String,
     val description: String,
 ) {
-    CORAL("coral", "暖珊瑚", "经典暖桃奶油"),
-    SAGE("sage", "鼠尾草绿", "清新植物森系"),
-    SEA_MIST("sea_mist", "海雾蓝", "柔和通透北欧蓝"),
-    DUSK_PLUM("dusk_plum", "暮梅紫", "静谧温柔晚安紫"),
-    OAT_LATTE("oat_latte", "燕麦奶咖", "温润极简奶茶");
+    PEACH("peach", "暖阳蜜桃", "Peach", "明快温暖的蜜桃奶油画布"),
+    ROSE_PINE("rose_pine", "复古手账", "Rosé Pine", "羊皮纸玫瑰与午夜紫蓝"),
+    NORD("nord", "北欧冰川", "Nord", "清冷霜蓝与极夜极光"),
+    CATPPUCCIN("catppuccin", "糖果粉彩", "Catppuccin", "柔和薰衣草紫与糖果多巴胺"),
+    MATCHA("matcha", "森系抹茶", "Matcha", "清新奶绿画布与深林松针");
 
     companion object {
         fun fromStoredId(raw: String?): ThemePalette {
             val cleaned = raw?.trim().orEmpty()
-            if (cleaned.isEmpty()) return CORAL
-            return entries.firstOrNull { it.id.equals(cleaned, ignoreCase = true) || it.name.equals(cleaned, ignoreCase = true) }
-                ?: CORAL
+            if (cleaned.isEmpty()) return PEACH
+            entries.firstOrNull {
+                it.id.equals(cleaned, ignoreCase = true) || it.name.equals(cleaned, ignoreCase = true)
+            }?.let { return it }
+            // 兼容 v3.7 旧版配色 ID，无损升级到对应高辨识度主题
+            return when (cleaned.lowercase()) {
+                "coral" -> PEACH
+                "oat_latte" -> ROSE_PINE
+                "sea_mist" -> NORD
+                "dusk_plum" -> CATPPUCCIN
+                "sage" -> MATCHA
+                else -> PEACH
+            }
         }
     }
 }
