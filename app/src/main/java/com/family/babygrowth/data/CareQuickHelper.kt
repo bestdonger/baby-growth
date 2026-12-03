@@ -118,6 +118,113 @@ object CareQuickHelper {
     fun formatSleepCaption(sessionCount: Int): String =
         if (sessionCount > 0) "共 ${sessionCount} 次" else "今日累计"
 
+    data class HomeHandoverSnapshot(
+        val milkElapsed: String,
+        val milkDetail: String,
+        val wakeLabel: String,
+        val wakeElapsed: String,
+        val wakeDetail: String,
+        val diaperElapsed: String,
+        val diaperDetail: String,
+    )
+
+    fun formatRelativeAgo(eventMillis: Long, nowMillis: Long): String {
+        val diffMin = ((nowMillis - eventMillis).coerceAtLeast(0L)) / 60_000L
+        return when {
+            diffMin < 1L -> "刚刚"
+            diffMin < 60L -> "${diffMin}分前"
+            diffMin < 24 * 60L -> {
+                val h = diffMin / 60
+                val m = diffMin % 60
+                if (m == 0L) "${h}小时前" else "${h}h${m}m前"
+            }
+            else -> "${diffMin / (24 * 60)}天前"
+        }
+    }
+
+    fun formatSpanCompact(spanMillis: Long, zeroLabel: String = "刚刚"): String {
+        val mins = (spanMillis.coerceAtLeast(0L)) / 60_000L
+        return when {
+            mins < 1L -> zeroLabel
+            mins < 60L -> "${mins}分钟"
+            mins < 24 * 60L -> {
+                val h = mins / 60
+                val m = mins % 60
+                if (m == 0L) "${h}小时" else "${h}h${m}m"
+            }
+            else -> "${mins / (24 * 60)}天+"
+        }
+    }
+
+    /**
+     * 首页全天候（跨午夜、熟睡期不遮挡）交接快照：
+     * 始终展示「上次喂奶 · 当前睡眠/已清醒时长 · 上次换尿布」。
+     */
+    fun buildHomeHandover(
+        latestMilk: CareLog?,
+        activeSleeps: List<CareLog>,
+        latestCompletedSleep: CareLog?,
+        latestDiaper: CareLog?,
+        nowMillis: Long,
+    ): HomeHandoverSnapshot {
+        val milkElapsed: String
+        val milkDetail: String
+        if (latestMilk == null) {
+            milkElapsed = "未记录"
+            milkDetail = "点此记喂奶"
+        } else {
+            val milkAnchor = latestMilk.end ?: latestMilk.start
+            milkElapsed = formatRelativeAgo(milkAnchor, nowMillis)
+            milkDetail = when (latestMilk.kind) {
+                CareKind.BREAST -> "母乳${CareKind.sideLabel(latestMilk.side).take(1)} · ${Formatters.time(milkAnchor)}"
+                else -> "${latestMilk.amountMl ?: 0}ml · ${Formatters.time(milkAnchor)}"
+            }
+        }
+
+        val wakeLabel: String
+        val wakeElapsed: String
+        val wakeDetail: String
+        val activeLatest = activeSleeps.filter { it.end == null }.maxByOrNull { it.start }
+        when {
+            activeLatest != null -> {
+                wakeLabel = "正在睡觉"
+                wakeElapsed = formatSpanCompact(nowMillis - activeLatest.start, zeroLabel = "刚入睡")
+                wakeDetail = "${Formatters.time(activeLatest.start)} 入睡"
+            }
+            latestCompletedSleep?.end != null -> {
+                val endMs = latestCompletedSleep.end
+                wakeLabel = "已清醒"
+                wakeElapsed = formatSpanCompact(nowMillis - endMs, zeroLabel = "刚醒")
+                wakeDetail = "${Formatters.time(endMs)} 醒来"
+            }
+            else -> {
+                wakeLabel = "睡眠状态"
+                wakeElapsed = "未记录"
+                wakeDetail = "点此记睡眠"
+            }
+        }
+
+        val diaperElapsed: String
+        val diaperDetail: String
+        if (latestDiaper == null) {
+            diaperElapsed = "未记录"
+            diaperDetail = "点此记尿布"
+        } else {
+            diaperElapsed = formatRelativeAgo(latestDiaper.start, nowMillis)
+            diaperDetail = "${CareKind.diaperLabel(latestDiaper.diaper)} · ${Formatters.time(latestDiaper.start)}"
+        }
+
+        return HomeHandoverSnapshot(
+            milkElapsed = milkElapsed,
+            milkDetail = milkDetail,
+            wakeLabel = wakeLabel,
+            wakeElapsed = wakeElapsed,
+            wakeDetail = wakeDetail,
+            diaperElapsed = diaperElapsed,
+            diaperDetail = diaperDetail,
+        )
+    }
+
     fun formatRhythmMilkSummary(milkCount: Int, breastCount: Int, milkMl: Int): String {
         val details = buildList {
             if (breastCount > 0) add("母乳${breastCount}次")

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -30,11 +31,13 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -804,6 +807,37 @@ fun CareScreen(
                     saveErrorText = null
                 }
             },
+            onQuickSave = { log, label ->
+                if (isSaving) return@CareAddSheet
+                scope.launch {
+                    isSaving = true
+                    saveErrorText = null
+                    val savedId = try {
+                        container.repo.saveCare(log)
+                    } catch (e: CancellationException) {
+                        isSaving = false
+                        throw e
+                    } catch (t: Throwable) {
+                        isSaving = false
+                        saveErrorText = "保存失败，请重试：${t.message ?: "未知错误"}"
+                        return@launch
+                    }
+                    isSaving = false
+                    sheetKind = null
+                    editingLogId = null
+                    editingLog = null
+                    val persisted = log.copy(id = if (savedId > 0L) savedId else log.id)
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                    val res = snackbarHostState.showSnackbar(
+                        message = "已记录：$label",
+                        actionLabel = "撤销",
+                        duration = SnackbarDuration.Short,
+                    )
+                    if (res == SnackbarResult.ActionPerformed && persisted.id > 0L) {
+                        container.repo.deleteCare(persisted)
+                    }
+                }
+            },
             onSave = { log ->
                 if (isSaving) return@CareAddSheet
                 val wasHistoryAnchored = hasDateRange && resolvedEditingLog == null
@@ -1022,6 +1056,7 @@ internal fun CareAddSheet(
     isSaving: Boolean = false,
     saveErrorText: String? = null,
     onDismiss: () -> Unit,
+    onQuickSave: ((CareLog, String) -> Unit)? = null,
     onSave: (CareLog) -> Unit,
     onSaveSolid: ((
         log: CareLog,
@@ -1105,6 +1140,8 @@ internal fun CareAddSheet(
     var recordHour by rememberSaveable(draftKey) { mutableIntStateOf(initialRecordTime.hour) }
     var recordMinute by rememberSaveable(draftKey) { mutableIntStateOf(initialRecordTime.minute) }
     var recordTimeModified by rememberSaveable(draftKey) { mutableStateOf(false) }
+    var selectedQuickMinutesAgo by rememberSaveable(draftKey) { mutableStateOf<Int?>(if (isEditing) null else 0) }
+    var quickExactMillis by rememberSaveable(draftKey) { mutableStateOf<Long?>(null) }
     var sheetNowMillis by remember(draftKey) { mutableLongStateOf(System.currentTimeMillis()) }
 
     val onRecordDateChange: (LocalDate) -> Unit = { newDate ->
@@ -1112,6 +1149,8 @@ internal fun CareAddSheet(
         if (newDate != recordDate) {
             recordDateEpochDay = newDate.toEpochDay()
             recordTimeModified = true
+            selectedQuickMinutesAgo = null
+            quickExactMillis = null
         }
     }
     val onRecordTimeChange: (Int, Int) -> Unit = { h, m ->
@@ -1120,13 +1159,28 @@ internal fun CareAddSheet(
             recordHour = h
             recordMinute = m
             recordTimeModified = true
+            selectedQuickMinutesAgo = null
+            quickExactMillis = null
         }
     }
+    val onSelectQuickMinutesAgo: (Int) -> Unit = { minsAgo ->
+        val now = System.currentTimeMillis()
+        sheetNowMillis = now
+        val targetMs = now - minsAgo * 60_000L
+        val parts = CareTimeHelper.fromEpochMillis(targetMs)
+        recordDateEpochDay = parts.date.toEpochDay()
+        recordHour = parts.hour
+        recordMinute = parts.minute
+        selectedQuickMinutesAgo = minsAgo
+        quickExactMillis = targetMs
+        recordTimeModified = minsAgo > 0
+    }
 
-    fun resolveRecordSaveMillis(): Long = if (recordTimeModified) {
-        CareTimeHelper.toEpochMillis(recordDate, recordHour, recordMinute)
-    } else {
-        initialOpenedMillis
+    fun resolveRecordSaveMillis(useLiveNowIfSelected: Boolean = false): Long = when {
+        useLiveNowIfSelected && !isEditing && selectedQuickMinutesAgo == 0 -> System.currentTimeMillis()
+        quickExactMillis != null -> quickExactMillis!!
+        recordTimeModified -> CareTimeHelper.toEpochMillis(recordDate, recordHour, recordMinute)
+        else -> initialOpenedMillis
     }
 
     val selectedRecordMillis = resolveRecordSaveMillis()
@@ -1220,6 +1274,12 @@ internal fun CareAddSheet(
                         onTimeChange = onRecordTimeChange,
                         errorText = if (isFutureRecordTime) "喂奶时间不能晚于当前时间" else null,
                     )
+                    if (!isEditing) {
+                        QuickTimeOffsetRow(
+                            selectedMinutesAgo = selectedQuickMinutesAgo,
+                            onSelectMinutesAgo = onSelectQuickMinutesAgo,
+                        )
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         listOf("L" to "左侧", "R" to "右侧").forEach { (code, label) ->
                             FilterChip(selected = side == code, onClick = { side = code }, label = { Text(label) })
@@ -1260,6 +1320,43 @@ internal fun CareAddSheet(
                 CareKind.FORMULA, CareKind.BOTTLE -> {
                     Text(if (isEditing) "修改奶粉记录" else "记录奶粉", style = MaterialTheme.typography.titleLarge)
 
+                    if (!isEditing && onQuickSave != null) {
+                        val quickMl = amountText.toIntOrNull()?.takeIf { it > 0 } ?: suggestedMilkAmounts.lastOrNull() ?: 120
+                        val timeTag = when (selectedQuickMinutesAgo) {
+                            0 -> "现在"
+                            10 -> "10分前"
+                            30 -> "30分前"
+                            else -> Formatters.time(selectedRecordMillis)
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                val ts = resolveRecordSaveMillis(useLiveNowIfSelected = true)
+                                if (CareTimeHelper.isFutureTime(ts, System.currentTimeMillis())) return@FilledTonalButton
+                                onQuickSave(
+                                    CareLog(
+                                        childId = childId,
+                                        kind = CareKind.FORMULA,
+                                        start = ts,
+                                        end = ts,
+                                        amountMl = quickMl,
+                                        note = note.trim(),
+                                    ),
+                                    "奶粉 ${quickMl}ml",
+                                )
+                            },
+                            enabled = !isFutureRecordTime && !isSaving,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().sizeIn(minHeight = 48.dp),
+                        ) {
+                            Text(
+                                text = "一键记奶粉 ${quickMl}ml（$timeTag）",
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
                     DateTimePickerField(
                         label = "喂奶时间",
                         date = recordDate,
@@ -1269,6 +1366,12 @@ internal fun CareAddSheet(
                         onTimeChange = onRecordTimeChange,
                         errorText = if (isFutureRecordTime) "喂奶时间不能晚于当前时间" else null,
                     )
+                    if (!isEditing) {
+                        QuickTimeOffsetRow(
+                            selectedMinutesAgo = selectedQuickMinutesAgo,
+                            onSelectMinutesAgo = onSelectQuickMinutesAgo,
+                        )
+                    }
 
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1375,6 +1478,12 @@ internal fun CareAddSheet(
                         onTimeChange = onRecordTimeChange,
                         errorText = sleepTimeError,
                     )
+                    if (!isEditing) {
+                        QuickTimeOffsetRow(
+                            selectedMinutesAgo = selectedQuickMinutesAgo,
+                            onSelectMinutesAgo = onSelectQuickMinutesAgo,
+                        )
+                    }
 
                     if (editing == null || editing.end != null) {
                         OutlinedTextField(
@@ -1448,6 +1557,43 @@ internal fun CareAddSheet(
 
                 CareKind.DIAPER -> {
                     Text(if (isEditing) "修改尿布记录" else "记录换尿布", style = MaterialTheme.typography.titleLarge)
+                    if (!isEditing && onQuickSave != null) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            listOf("WET" to "嘘嘘", "DIRTY" to "便便", "BOTH" to "嘘+便").forEach { (code, shortLabel) ->
+                                FilledTonalButton(
+                                    onClick = {
+                                        val ts = resolveRecordSaveMillis(useLiveNowIfSelected = true)
+                                        if (CareTimeHelper.isFutureTime(ts, System.currentTimeMillis())) return@FilledTonalButton
+                                        onQuickSave(
+                                            CareLog(
+                                                childId = childId,
+                                                kind = CareKind.DIAPER,
+                                                start = ts,
+                                                end = ts,
+                                                diaper = code,
+                                                note = note.trim(),
+                                            ),
+                                            "换尿布·${CareKind.diaperLabel(code)}",
+                                        )
+                                    },
+                                    enabled = !isFutureRecordTime && !isSaving,
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                                    modifier = Modifier.weight(1f).sizeIn(minHeight = 48.dp),
+                                ) {
+                                    Text(
+                                        text = "记$shortLabel",
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
                     DateTimePickerField(
                         label = "换尿布时间",
                         date = recordDate,
@@ -1457,6 +1603,12 @@ internal fun CareAddSheet(
                         onTimeChange = onRecordTimeChange,
                         errorText = if (isFutureRecordTime) "记录时间不能晚于当前时间" else null,
                     )
+                    if (!isEditing) {
+                        QuickTimeOffsetRow(
+                            selectedMinutesAgo = selectedQuickMinutesAgo,
+                            onSelectMinutesAgo = onSelectQuickMinutesAgo,
+                        )
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("WET" to "嘘嘘", "DIRTY" to "便便", "BOTH" to "嘘嘘+便便").forEach { (code, label) ->
                             FilterChip(selected = diaperType == code, onClick = { diaperType = code }, label = { Text(label) })
@@ -1545,6 +1697,41 @@ internal fun CareAddSheet(
                         onTimeChange = onRecordTimeChange,
                         errorText = if (isFutureRecordTime) "记录时间不能晚于当前时间" else null,
                     )
+                    if (!isEditing) {
+                        QuickTimeOffsetRow(
+                            selectedMinutesAgo = selectedQuickMinutesAgo,
+                            onSelectMinutesAgo = onSelectQuickMinutesAgo,
+                        )
+                        val lastMealItems = remember(existingSolidLogs) {
+                            SolidFoodLedger.latestTaggedMealItems(existingSolidLogs)
+                        }
+                        if (solidHistoryLoaded && lastMealItems.isNotEmpty()) {
+                            val reuseLabel = lastMealItems.joinToString("+") { it.name }
+                            AssistChip(
+                                onClick = {
+                                    solidStructureEdited = true
+                                    userToggledFirstTryKeys = emptyList()
+                                    updateSolidItems(
+                                        lastMealItems.map { item ->
+                                            val disp = SolidFoodCodec.normalizeDisplayName(item.name)
+                                            SolidFoodItem(
+                                                name = disp,
+                                                firstTry = suggestFirstTry(disp, selectedRecordMillis),
+                                            )
+                                        }
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = "复用上餐：$reuseLabel",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                    )
+                                },
+                            )
+                        }
+                    }
 
                     if (solidItems.isNotEmpty()) {
                         Text(
@@ -1819,6 +2006,43 @@ internal fun CareAddSheet(
                 }
             }
             Spacer(Modifier.height(20.dp))
+        }
+    }
+}
+
+@Composable
+private fun QuickTimeOffsetRow(
+    selectedMinutesAgo: Int?,
+    onSelectMinutesAgo: (Int) -> Unit,
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        listOf(0 to "现在", 10 to "10分钟前", 30 to "30分钟前").forEach { (minsAgo, label) ->
+            val selected = selectedMinutesAgo == minsAgo
+            FilterChip(
+                selected = selected,
+                onClick = { onSelectMinutesAgo(minsAgo) },
+                leadingIcon = null,
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                ),
+                border = FilterChipDefaults.filterChipBorder(
+                    enabled = true,
+                    selected = selected,
+                    borderColor = MaterialTheme.colorScheme.outlineVariant,
+                ),
+                label = {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                },
+            )
         }
     }
 }

@@ -1,5 +1,13 @@
 package com.family.babygrowth.ui.care
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -55,6 +63,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import java.time.Instant
 import java.time.LocalDate
@@ -79,6 +88,26 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
+private val LedgerExpandEnter = expandVertically(
+    expandFrom = Alignment.Top,
+    clip = true,
+    animationSpec = spring(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = Spring.StiffnessMediumLow,
+        visibilityThreshold = IntSize(1, 1),
+    ),
+) + fadeIn(animationSpec = tween(durationMillis = 140))
+
+private val LedgerCollapseExit = shrinkVertically(
+    shrinkTowards = Alignment.Top,
+    clip = true,
+    animationSpec = spring(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = Spring.StiffnessMediumLow,
+        visibilityThreshold = IntSize(1, 1),
+    ),
+) + fadeOut(animationSpec = tween(durationMillis = 100))
+
 private data class SolidLedgerEmission(
     val childId: Long,
     val rawLogs: List<CareLog>,
@@ -99,6 +128,7 @@ fun SolidFoodLedgerScreen(
     var query by rememberSaveable(child.id) { mutableStateOf("") }
     var filter by rememberSaveable(child.id) { mutableStateOf(SolidLedgerFilter.ALL) }
     var expandedFoodKey by rememberSaveable(child.id) { mutableStateOf<String?>(null) }
+    var showAllMealsForKey by rememberSaveable(child.id) { mutableStateOf<String?>(null) }
     var showEditor by rememberSaveable(child.id) { mutableStateOf(false) }
     var editingMealId by rememberSaveable(child.id) { mutableStateOf<Long?>(null) }
     var editingSnapshot by remember(child.id) { mutableStateOf<CareLog?>(null) }
@@ -328,31 +358,63 @@ fun SolidFoodLedgerScreen(
                     }
                 }
 
-                searchRes.foods.forEach { summary ->
+                items(searchRes.foods, key = { "food_${it.key}" }) { summary ->
                     val isExpanded = expandedFoodKey == summary.key
-                    item(key = "food_${summary.key}") {
+                    val showAllMeals = showAllMealsForKey == summary.key
+                    Column(modifier = Modifier.fillMaxWidth()) {
                         SolidFoodSummaryHeaderCard(
                             summary = summary,
                             expanded = isExpanded,
                             onToggleExpand = {
-                                expandedFoodKey = if (isExpanded) null else summary.key
+                                if (isExpanded) {
+                                    // 收起时保留当前展示行数，避免退出动画中途内容跳变
+                                    expandedFoodKey = null
+                                } else {
+                                    showAllMealsForKey = null
+                                    expandedFoodKey = summary.key
+                                }
                             },
                         )
-                    }
-                    if (isExpanded) {
-                        items(
-                            items = summary.meals,
-                            key = { meal -> "meal_${summary.key}_${meal.id}" },
-                        ) { meal ->
-                            SolidFoodExpandedMealRow(
-                                meal = meal,
-                                onEdit = {
-                                    editingMealId = meal.id
-                                    editingSnapshot = meal
-                                    saveErrorText = null
-                                    showEditor = true
-                                },
-                            )
+                        AnimatedVisibility(
+                            visible = isExpanded,
+                            enter = LedgerExpandEnter,
+                            exit = LedgerCollapseExit,
+                        ) {
+                            val visibleMeals = if (showAllMeals || summary.meals.size <= 5) {
+                                summary.meals
+                            } else {
+                                summary.meals.take(5)
+                            }
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 6.dp),
+                            ) {
+                                visibleMeals.forEach { meal ->
+                                    SolidFoodExpandedMealRow(
+                                        meal = meal,
+                                        onEdit = {
+                                            editingMealId = meal.id
+                                            editingSnapshot = meal
+                                            saveErrorText = null
+                                            showEditor = true
+                                        },
+                                    )
+                                }
+                                if (summary.meals.size > 5 && !showAllMeals) {
+                                    TextButton(
+                                        onClick = { showAllMealsForKey = summary.key },
+                                        modifier = Modifier.align(Alignment.End),
+                                    ) {
+                                        Text(
+                                            text = "查看全部 ${summary.meals.size} 餐记录",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

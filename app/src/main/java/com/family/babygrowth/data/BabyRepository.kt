@@ -477,6 +477,8 @@ class BabyRepository(
 
     fun allSolidLogs(childId: Long): Flow<List<CareLog>> = dao.allSolidLogs(childId)
     fun activeSleepLogs(childId: Long): Flow<List<CareLog>> = dao.activeSleep(childId)
+    fun latestCompletedSleep(childId: Long): Flow<CareLog?> = dao.latestCompletedSleep(childId)
+    fun latestDiaper(childId: Long): Flow<CareLog?> = dao.latestDiaper(childId)
     fun careSince(childId: Long, fromMillis: Long): Flow<List<CareLog>> = dao.careSince(childId, fromMillis)
     fun careInRange(childId: Long, fromMillis: Long, toMillis: Long): Flow<List<CareLog>> = dao.careInRange(childId, fromMillis, toMillis)
     fun latestMilk(childId: Long): Flow<CareLog?> = dao.latestMilk(childId)

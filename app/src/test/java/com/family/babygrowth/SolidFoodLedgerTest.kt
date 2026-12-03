@@ -213,5 +213,35 @@ class SolidFoodLedgerTest {
         assertEquals(2L, res.untaggedLegacyLogs.single().id)
     }
 
+    @Test
+    fun latestTaggedMealItems_skipsUntaggedAndReturnsNewestMealFoods() {
+        val olderTagged = CareLog(
+            id = 1L,
+            childId = 1L,
+            kind = CareKind.SOLID,
+            start = 1_000L,
+            end = 1_000L,
+            solidDetails = SolidDetails(items = listOf(SolidFoodItem("高铁米粉", true))),
+        )
+        val newestTagged = CareLog(
+            id = 2L,
+            childId = 1L,
+            kind = CareKind.SOLID,
+            start = 2_000L,
+            end = 2_000L,
+            solidDetails = SolidDetails(items = listOf(SolidFoodItem("高铁米粉", false), SolidFoodItem("南瓜", true))),
+        )
+        val newerUntagged = CareLog(
+            id = 3L,
+            childId = 1L,
+            kind = CareKind.SOLID,
+            start = 3_000L,
+            end = 3_000L,
+            note = "老版本未标注辅食",
+        )
+        val reused = SolidFoodLedger.latestTaggedMealItems(listOf(olderTagged, newerUntagged, newestTagged))
+        assertEquals(listOf("高铁米粉", "南瓜"), reused.map { it.name })
+    }
+
     private val CareKind.MILK_UNUSED_FILTER_TEST: String get() = CareKind.FORMULA
 }
