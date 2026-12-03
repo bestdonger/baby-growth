@@ -1,9 +1,11 @@
 package com.family.babygrowth.ui.care
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -66,6 +68,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -113,6 +116,7 @@ private enum class CareFilter(val label: String, val kinds: List<String>?) {
 private data class CarePageEmission(
     val childId: Long,
     val filter: CareFilter,
+    val startInclusive: Long?,
     val beforeExclusive: Long?,
     val requestedLimit: Int,
     val rows: List<CareLog>,
@@ -135,7 +139,8 @@ fun CareScreen(
     val zone = ZoneId.systemDefault()
     val listState = rememberLazyListState()
     var filter by rememberSaveable(child.id) { mutableStateOf(CareFilter.ALL) }
-    var jumpDateEpochDay by rememberSaveable(child.id) { mutableStateOf<Long?>(null) }
+    var rangeStartEpochDay by rememberSaveable(child.id) { mutableStateOf<Long?>(null) }
+    var rangeEndEpochDay by rememberSaveable(child.id) { mutableStateOf<Long?>(null) }
     var visibleLimit by rememberSaveable(child.id) { mutableIntStateOf(CareHistoryHelper.DEFAULT_PAGE_SIZE) }
     var showJumpDatePicker by remember { mutableStateOf(false) }
     var sheetKind by rememberSaveable(child.id) { mutableStateOf<String?>(null) }
@@ -156,20 +161,26 @@ fun CareScreen(
         }
     }
 
-    val jumpDate = jumpDateEpochDay?.let(LocalDate::ofEpochDay)
-    val beforeExclusive = remember(jumpDate, zone) { CareHistoryHelper.beforeExclusiveMillis(jumpDate, zone) }
-    val pageQueryKey = remember(child.id, filter, beforeExclusive) { Triple(child.id, filter, beforeExclusive) }
+    val rangeStartDate = rangeStartEpochDay?.let(LocalDate::ofEpochDay)
+    val rangeEndDate = (rangeEndEpochDay ?: rangeStartEpochDay)?.let(LocalDate::ofEpochDay)
+    val hasDateRange = rangeStartDate != null && rangeEndDate != null
+    val startInclusive = remember(rangeStartDate, zone) { CareHistoryHelper.rangeStartMillis(rangeStartDate, zone) }
+    val beforeExclusive = remember(rangeEndDate, zone) { CareHistoryHelper.beforeExclusiveMillis(rangeEndDate, zone) }
+    val pageQueryKey = remember(child.id, filter, startInclusive, beforeExclusive) {
+        listOf(child.id, filter, startInclusive, beforeExclusive)
+    }
     val earliestQueryKey = remember(child.id, filter) { child.id to filter }
     val needSolidHistory = filter == CareFilter.SOLID || sheetKind == CareKind.SOLID
 
     val activeSleepFlow = remember(child.id) { container.repo.activeSleepLogs(child.id) }
-    val pageLogsFlow = remember(child.id, filter, beforeExclusive, visibleLimit) {
+    val pageLogsFlow = remember(child.id, filter, startInclusive, beforeExclusive, visibleLimit) {
         container.repo.careLogsPage(
             childId = child.id,
             kinds = filter.kinds,
+            startInclusive = startInclusive,
             beforeExclusive = beforeExclusive,
             limitPlusOne = visibleLimit + 1,
-        ).map { CarePageEmission(child.id, filter, beforeExclusive, visibleLimit, it) }
+        ).map { CarePageEmission(child.id, filter, startInclusive, beforeExclusive, visibleLimit, it) }
     }
     val earliestStartFlow = remember(child.id, filter) {
         container.repo.earliestCareStart(child.id, filter.kinds).map { earliestQueryKey to it }
@@ -186,20 +197,23 @@ fun CareScreen(
     val rawSolidEmission by allSolidFlow.collectAsState(initial = null)
     val rawRecentMilk by recentMilkFlow.collectAsState(initial = emptyList())
 
-    // 同一查询键下加载更多时保留当前前缀避免闪烁；切换宝宝/分类/日期直达时严格隔离旧数据
+    // 同一查询键下加载更多时保留当前前缀；切换分类/日期区间时保留上一帧切片占位（不塌陷为 0 高度），彻底消除上下跳动
     var stablePageRows by remember(pageQueryKey) { mutableStateOf<List<CareLog>?>(null) }
     var loadedLimitForKey by remember(pageQueryKey) { mutableIntStateOf(0) }
+    var lastRenderedSlice by remember(child.id) { mutableStateOf<CarePageSlice?>(null) }
     if (
         rawPageEmission != null &&
         rawPageEmission!!.childId == child.id &&
         rawPageEmission!!.filter == filter &&
+        rawPageEmission!!.startInclusive == startInclusive &&
         rawPageEmission!!.beforeExclusive == beforeExclusive
     ) {
         stablePageRows = rawPageEmission!!.rows
         loadedLimitForKey = rawPageEmission!!.requestedLimit
     }
-    val isPageLoading = stablePageRows == null
-    val isLoadingMore = !isPageLoading && loadedLimitForKey < visibleLimit
+    val isInitialLoading = stablePageRows == null && lastRenderedSlice == null
+    val isSwitchingQuery = stablePageRows == null && lastRenderedSlice != null
+    val isLoadingMore = stablePageRows != null && loadedLimitForKey < visibleLimit
     val earliestStart = if (rawEarliestEmission?.first == earliestQueryKey) rawEarliestEmission!!.second else null
     val earliestDate = remember(earliestStart, zone) {
         CareHistoryHelper.earliestRecordDate(earliestStart, zone)
@@ -218,17 +232,23 @@ fun CareScreen(
     }
     // 使用本次发射对应的已加载上限切片，避免点击「加载更早记录」在查询返回前把哨兵行误算为最后一条
     val effectiveSliceLimit = loadedLimitForKey.coerceAtLeast(1)
-    val pageSlice = remember(stablePageRows, child.id, filter, effectiveSliceLimit, jumpDate, beforeExclusive, zone) {
-        CareHistoryHelper.slicePage(
-            rawRows = stablePageRows.orEmpty(),
-            expectedChildId = child.id,
-            kinds = filter.kinds,
-            visibleLimit = effectiveSliceLimit,
-            jumpDate = jumpDate,
-            zone = zone,
-            beforeExclusive = beforeExclusive,
-        )
+    val freshSlice = remember(stablePageRows, child.id, filter, effectiveSliceLimit, startInclusive, beforeExclusive, zone) {
+        stablePageRows?.let { rows ->
+            CareHistoryHelper.slicePage(
+                rawRows = rows,
+                expectedChildId = child.id,
+                kinds = filter.kinds,
+                visibleLimit = effectiveSliceLimit,
+                zone = zone,
+                startInclusive = startInclusive,
+                beforeExclusive = beforeExclusive,
+            )
+        }
     }
+    if (freshSlice != null) {
+        lastRenderedSlice = freshSlice
+    }
+    val pageSlice = freshSlice ?: lastRenderedSlice ?: CarePageSlice(emptyList(), hasMore = false, jumpDateHasRecords = true)
     val resolvedEditingLog: CareLog? = editingLog ?: editingLogId?.let { id ->
         pageSlice.items.firstOrNull { it.id == id } ?: allSolidLogs.firstOrNull { it.id == id }
     }
@@ -237,13 +257,15 @@ fun CareScreen(
     val topMilkAmounts = remember(recentMilk) { CareQuickHelper.topThreeMilkAmounts(recentMilk) }
     val nextBreastSide = remember(recentMilk) { CareQuickHelper.nextBreastSide(recentMilk) }
 
-    // 仅在新查询页渲染完成后再滚动至 history_header，避免命中短暂加载占位列表或被计时器数量变化偏移
-    LaunchedEffect(pendingScrollToHistory, isPageLoading, pageQueryKey, activeSleepTimers.size) {
-        if (pendingScrollToHistory && !isPageLoading) {
+    // 仅在用户从日历确认日期区间且表头不在视口内时温和滚动至 history_header
+    LaunchedEffect(pendingScrollToHistory, isSwitchingQuery, isInitialLoading, pageQueryKey) {
+        if (pendingScrollToHistory && !isSwitchingQuery && !isInitialLoading) {
             val headerIdx = listState.layoutInfo.visibleItemsInfo
                 .firstOrNull { it.key == "history_header" }?.index
                 ?: (activeSleepTimers.size + 2)
-            listState.animateScrollToItem(headerIdx)
+            if (listState.firstVisibleItemIndex > headerIdx) {
+                listState.animateScrollToItem(headerIdx)
+            }
             pendingScrollToHistory = false
         }
     }
@@ -428,14 +450,14 @@ fun CareScreen(
                 }
             }
 
-            // 吸顶记录明细区段头：日期定位仅作用于下方时间线，作用域清晰
+            // 吸顶记录明细区段头：整合分类筛选栏与日期区间筛选，切换分类零跳动
             stickyHeader(key = "history_header") {
                 Column(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(MaterialTheme.colorScheme.background)
-                        .padding(top = 4.dp, bottom = 4.dp),
+                        .padding(top = 4.dp, bottom = 6.dp),
                 ) {
                     Row(
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -455,14 +477,49 @@ fun CareScreen(
                             )
                             Spacer(Modifier.width(4.dp))
                             Text(
-                                text = "选择日期",
+                                text = if (hasDateRange) "修改区间" else "选择日期",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
                     }
 
-                    if (jumpDate != null) {
+                    // 单行稳定横向分类条：去掉会引起宽度抖动的动态勾选图标，点击时不强制滚动
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        CareFilter.entries.forEach { f ->
+                            val isSelected = filter == f
+                            Surface(
+                                onClick = {
+                                    if (filter != f) {
+                                        filter = f
+                                        visibleLimit = CareHistoryHelper.DEFAULT_PAGE_SIZE
+                                    }
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.2.dp else 0.8.dp,
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    text = f.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(vertical = 8.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    if (rangeStartDate != null && rangeEndDate != null) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant,
@@ -473,63 +530,26 @@ fun CareScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                    .padding(start = 12.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
                             ) {
                                 Text(
-                                    text = "截至 ${Formatters.date(jumpDate)} 及更早",
+                                    text = "区间：${CareHistoryHelper.formatRangeLabel(rangeStartDate, rangeEndDate)}",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
                                 )
                                 TextButton(
                                     onClick = {
-                                        jumpDateEpochDay = null
+                                        rangeStartEpochDay = null
+                                        rangeEndEpochDay = null
                                         visibleLimit = CareHistoryHelper.DEFAULT_PAGE_SIZE
-                                        pendingScrollToHistory = true
                                     },
                                 ) {
-                                    Text("回到最新")
+                                    Text("清除")
                                 }
                             }
                         }
-                    }
-                }
-            }
-
-            // 分类筛选栏（全部 / 喂奶 / 睡眠 / 尿布 / 辅食）
-            item(key = "filter") {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    CareFilter.entries.forEach { f ->
-                        val isSelected = filter == f
-                        FilterChip(
-                            selected = isSelected,
-                            onClick = {
-                                if (filter != f) {
-                                    filter = f
-                                    visibleLimit = CareHistoryHelper.DEFAULT_PAGE_SIZE
-                                    pendingScrollToHistory = true
-                                }
-                            },
-                            leadingIcon = if (isSelected) {
-                                {
-                                    Icon(
-                                        imageVector = Icons.Default.Check,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                            } else null,
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = isSelected,
-                                borderColor = MaterialTheme.colorScheme.outline,
-                            ),
-                            label = { Text(f.label, style = MaterialTheme.typography.labelMedium) },
-                        )
                     }
                 }
             }
@@ -582,18 +602,7 @@ fun CareScreen(
                 }
             }
 
-            if (jumpDate != null && !isPageLoading && !pageSlice.jumpDateHasRecords && pageSlice.items.isNotEmpty()) {
-                item(key = "jump_empty_day_hint") {
-                    Text(
-                        text = "当天无${if (filter == CareFilter.ALL) "" else filter.label}记录，以下为更早记录",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 2.dp),
-                    )
-                }
-            }
-
-            if (isPageLoading) {
+            if (isInitialLoading) {
                 item(key = "loading") {
                     Text(
                         text = "正在加载记录…",
@@ -608,33 +617,37 @@ fun CareScreen(
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .fillParentMaxHeight(0.68f)
+                            .alpha(if (isSwitchingQuery) 0.55f else 1f),
                     ) {
                         EmptyPlaceholder(
                             title = when {
-                                jumpDate != null -> "截至 ${Formatters.date(jumpDate)} 暂无${if (filter == CareFilter.ALL) "" else filter.label}记录"
+                                rangeStartDate != null && rangeEndDate != null ->
+                                    "${CareHistoryHelper.formatRangeLabel(rangeStartDate, rangeEndDate)} 暂无${if (filter == CareFilter.ALL) "" else filter.label}记录"
                                 filter == CareFilter.ALL -> "还没有日常记录"
                                 else -> "暂无「${filter.label}」记录"
                             },
                             subtitle = when {
-                                jumpDate != null -> "可改选其他日期，或点下方按钮回到最新记录。"
+                                hasDateRange -> "可调整日期区间，或点下方按钮查看全部最新记录。"
                                 filter == CareFilter.ALL -> "点上方按钮可以快速记录母乳、奶粉、睡眠、辅食和换尿布。"
                                 else -> "切换到「全部」或点上方按钮新增一条${filter.label}记录。"
                             },
                         )
-                        if (jumpDate != null) {
+                        if (hasDateRange) {
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 OutlinedButton(onClick = { showJumpDatePicker = true }) {
-                                    Text("选择日期")
+                                    Text("修改区间")
                                 }
                                 Button(
                                     onClick = {
-                                        jumpDateEpochDay = null
+                                        rangeStartEpochDay = null
+                                        rangeEndEpochDay = null
                                         visibleLimit = CareHistoryHelper.DEFAULT_PAGE_SIZE
-                                        pendingScrollToHistory = true
                                     },
                                 ) {
-                                    Text("回到最新")
+                                    Text("查看全部")
                                 }
                             }
                         }
@@ -647,20 +660,30 @@ fun CareScreen(
                             "${Formatters.date(date)}（点记录可修改）",
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 6.dp),
+                            modifier = Modifier
+                                .padding(top = 6.dp)
+                                .alpha(if (isSwitchingQuery) 0.55f else 1f),
                         )
                     }
                     items(dayLogs, key = { it.id }) { log ->
-                        CareLogCard(
-                            log = log,
-                            onClick = {
-                                editingLogId = log.id
-                                editingLog = log
-                                saveErrorText = null
-                                sheetKind = if (log.kind == CareKind.BOTTLE) CareKind.FORMULA else log.kind
-                            },
-                            onDelete = { scope.launch { container.repo.deleteCare(log) } },
-                        )
+                        Box(modifier = Modifier.alpha(if (isSwitchingQuery) 0.55f else 1f)) {
+                            CareLogCard(
+                                log = log,
+                                onClick = {
+                                    if (!isSwitchingQuery) {
+                                        editingLogId = log.id
+                                        editingLog = log
+                                        saveErrorText = null
+                                        sheetKind = if (log.kind == CareKind.BOTTLE) CareKind.FORMULA else log.kind
+                                    }
+                                },
+                                onDelete = {
+                                    if (!isSwitchingQuery) {
+                                        scope.launch { container.repo.deleteCare(log) }
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
 
@@ -668,9 +691,9 @@ fun CareScreen(
                     if (pageSlice.hasMore || isLoadingMore) {
                         OutlinedButton(
                             onClick = {
-                                if (!isLoadingMore) visibleLimit += CareHistoryHelper.DEFAULT_PAGE_SIZE
+                                if (!isLoadingMore && !isSwitchingQuery) visibleLimit += CareHistoryHelper.DEFAULT_PAGE_SIZE
                             },
-                            enabled = !isLoadingMore,
+                            enabled = !isLoadingMore && !isSwitchingQuery,
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                         ) {
@@ -681,8 +704,8 @@ fun CareScreen(
                         }
                     } else {
                         Text(
-                            text = if (jumpDate != null) {
-                                "已显示 ${Formatters.date(jumpDate)} 及之前全部 ${pageSlice.items.size} 条记录"
+                            text = if (hasDateRange) {
+                                "已显示该区间内全部 ${pageSlice.items.size} 条记录"
                             } else {
                                 "已显示全部 ${pageSlice.items.size} 条记录"
                             },
@@ -693,21 +716,35 @@ fun CareScreen(
                         )
                     }
                 }
+                // 短结果列表时补充底部留白，防止吸顶表头在切到少量记录分类时被反向拉离顶部造成跳动
+                if (pageSlice.items.size < 6) {
+                    item(key = "history_short_pad") {
+                        Spacer(Modifier.fillParentMaxHeight(0.55f))
+                    }
+                }
             }
         }
     }
 
     if (showJumpDatePicker) {
-        CareHistoryDatePicker(
-            initialDate = jumpDate ?: today,
+        CareHistoryDateRangePicker(
+            initialStart = rangeStartDate,
+            initialEnd = rangeEndDate,
             today = today,
             earliestDate = earliestDate,
             onDismiss = { showJumpDatePicker = false },
-            onConfirm = { selected ->
-                jumpDateEpochDay = selected.toEpochDay()
-                visibleLimit = CareHistoryHelper.DEFAULT_PAGE_SIZE
+            onConfirm = { start, end ->
+                val (s, e) = CareHistoryHelper.normalizeRange(start, end)
+                val nextStart = s.toEpochDay()
+                val nextEnd = e.toEpochDay()
+                val unchanged = nextStart == rangeStartEpochDay && nextEnd == rangeEndEpochDay
                 showJumpDatePicker = false
-                pendingScrollToHistory = true
+                if (!unchanged) {
+                    rangeStartEpochDay = nextStart
+                    rangeEndEpochDay = nextEnd
+                    visibleLimit = CareHistoryHelper.DEFAULT_PAGE_SIZE
+                    pendingScrollToHistory = true
+                }
             },
         )
     }
@@ -734,7 +771,7 @@ fun CareScreen(
             },
             onSave = { log ->
                 if (isSaving) return@CareAddSheet
-                val wasHistoryAnchored = jumpDate != null && resolvedEditingLog == null
+                val wasHistoryAnchored = hasDateRange && resolvedEditingLog == null
                 scope.launch {
                     isSaving = true
                     saveErrorText = null
@@ -763,7 +800,8 @@ fun CareScreen(
                                 duration = SnackbarDuration.Short,
                             )
                             if (res == SnackbarResult.ActionPerformed) {
-                                jumpDateEpochDay = null
+                                rangeStartEpochDay = null
+                                rangeEndEpochDay = null
                                 visibleLimit = CareHistoryHelper.DEFAULT_PAGE_SIZE
                                 pendingScrollToHistory = true
                             }
@@ -773,7 +811,7 @@ fun CareScreen(
             },
             onSaveSolid = { log, structureEdited, expectedSolidRevisedAt, baseFieldsEdited, expectedBaseUpdatedAt ->
                 if (isSaving) return@CareAddSheet
-                val wasHistoryAnchored = jumpDate != null && resolvedEditingLog == null
+                val wasHistoryAnchored = hasDateRange && resolvedEditingLog == null
                 scope.launch {
                     isSaving = true
                     saveErrorText = null
@@ -811,7 +849,8 @@ fun CareScreen(
                                 duration = SnackbarDuration.Short,
                             )
                             if (res == SnackbarResult.ActionPerformed) {
-                                jumpDateEpochDay = null
+                                rangeStartEpochDay = null
+                                rangeEndEpochDay = null
                                 visibleLimit = CareHistoryHelper.DEFAULT_PAGE_SIZE
                                 pendingScrollToHistory = true
                             }
