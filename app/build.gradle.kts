@@ -59,6 +59,12 @@ val updateDefaultPrefix = (
         ?: localProps.getProperty("prefix")
         ?: "baby-growth"
 ).trim().trim('/')
+val updateGithubRepo = (
+    project.findProperty("update.githubRepo")?.toString()
+        ?: System.getenv("UPDATE_GITHUB_REPO")
+        ?: localProps.getProperty("update.githubRepo")
+        ?: "bestdonger/baby-growth"
+).trim().trim('/')
 
 extra["appVersionCode"] = appVersionCode
 extra["appVersionName"] = appVersionName
@@ -93,6 +99,7 @@ android {
         versionName = appVersionName
         buildConfigField("String", "UPDATE_PUBLIC_BASE_URL", "\"${updatePublicBaseUrl.replace("\"", "\\\"")}\"")
         buildConfigField("String", "UPDATE_DEFAULT_PREFIX", "\"${updateDefaultPrefix.replace("\"", "\\\"")}\"")
+        buildConfigField("String", "UPDATE_GITHUB_REPO", "\"${updateGithubRepo.replace("\"", "\\\"")}\"")
     }
 
     buildTypes {
