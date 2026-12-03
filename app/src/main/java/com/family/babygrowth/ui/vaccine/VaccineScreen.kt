@@ -112,6 +112,8 @@ fun VaccineScreen(
     onSelectChild: (Long) -> Unit,
     openBatchBackfillImmediately: Boolean = false,
     onBatchBackfillConsumed: () -> Unit = {},
+    embeddedInHub: Boolean = false,
+    onOpenReminderSettings: (() -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
@@ -158,7 +160,8 @@ fun VaccineScreen(
         if (filter == VaccineFilter.ALL && nextDue != null) {
             val targetIdx = grouped.indexOfFirst { it.key == nextDue.dose.ageMonths }
             if (targetIdx > 0) {
-                listState.scrollToItem((targetIdx + 1).coerceAtLeast(0))
+                val headerItems = if (embeddedInHub) 2 else 1
+                listState.scrollToItem((targetIdx + headerItems).coerceAtLeast(0))
             }
         }
     }
@@ -166,35 +169,42 @@ fun VaccineScreen(
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) },
+        contentWindowInsets = if (embeddedInHub) {
+            androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0)
+        } else {
+            androidx.compose.material3.ScaffoldDefaults.contentWindowInsets
+        },
         topBar = {
-            TopAppBar(
-                title = {
-                    ChildSwitcherChip(
-                        activeChild = child,
-                        allChildren = allChildren,
-                        onSelect = onSelectChild,
-                        photoStore = container.photoStore,
-                    )
-                },
-                actions = {
-                    if (backfillCandidates.isNotEmpty()) {
-                        TextButton(onClick = { showBatchSheet = true }) {
-                            Text("批量补录")
+            if (!embeddedInHub) {
+                TopAppBar(
+                    title = {
+                        ChildSwitcherChip(
+                            activeChild = child,
+                            allChildren = allChildren,
+                            onSelect = onSelectChild,
+                            photoStore = container.photoStore,
+                        )
+                    },
+                    actions = {
+                        if (backfillCandidates.isNotEmpty()) {
+                            TextButton(onClick = { showBatchSheet = true }) {
+                                Text("批量补录")
+                            }
                         }
-                    }
-                    TextButton(onClick = { showOptionsSheet = true }) {
-                        Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(17.dp))
-                        Spacer(Modifier.width(3.dp))
-                        Text("自费疫苗")
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-            )
+                        TextButton(onClick = { showOptionsSheet = true }) {
+                            Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("自费疫苗")
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+                )
+            }
         },
     ) { innerPadding ->
         LazyColumn(
             state = listState,
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 28.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = if (embeddedInHub) 12.dp else 0.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.fillMaxSize().padding(innerPadding),
         ) {
@@ -207,6 +217,40 @@ fun VaccineScreen(
                     onTapNext = { if (nextDue != null) selectedPlan = nextDue },
                     onOpenBatch = { showBatchSheet = true },
                 )
+            }
+
+            if (embeddedInHub) {
+                item(key = "vaccine_config_strip") {
+                    val reminderEnabled by container.prefs.reminderEnabled.collectAsState()
+                    val reminderDays by container.prefs.reminderDaysBefore.collectAsState()
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        androidx.compose.material3.AssistChip(
+                            onClick = { showOptionsSheet = true },
+                            label = { Text("自费方案（当前宝宝 · ${enabledOptions.size}项）", style = MaterialTheme.typography.labelMedium) },
+                        )
+                        if (onOpenReminderSettings != null) {
+                            androidx.compose.material3.AssistChip(
+                                onClick = onOpenReminderSettings,
+                                label = {
+                                    Text(
+                                        if (reminderEnabled) "到期提醒（本机 · 提前${reminderDays}天）" else "到期提醒（本机 · 已关闭）",
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                },
+                            )
+                        }
+                        if (backfillCandidates.isNotEmpty()) {
+                            androidx.compose.material3.AssistChip(
+                                onClick = { showBatchSheet = true },
+                                label = { Text("批量补录（${backfillCandidates.size}针）", style = MaterialTheme.typography.labelMedium) },
+                            )
+                        }
+                    }
+                }
             }
 
             item(key = "filter") {
@@ -701,7 +745,7 @@ private fun BatchBackfillSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var selectedKeys by remember(candidates) {
-        mutableStateOf(candidates.filter { it.status == DoseStatus.OVERDUE }.map { it.key }.toSet())
+        mutableStateOf(emptySet<String>())
     }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {

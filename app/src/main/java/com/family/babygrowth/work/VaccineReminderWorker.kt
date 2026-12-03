@@ -159,8 +159,18 @@ object VaccineNotifications {
         return NotificationManagerCompat.from(context).areNotificationsEnabled()
     }
 
+    const val EXTRA_NAV_TARGET = "extra_nav_target"
+    const val EXTRA_CHILD_ID = "extra_child_id"
+    const val NAV_TARGET_HEALTH_VACCINE = "health_vaccine"
+
     /** 返回是否实际发出了通知（无权限或系统关闭通知时返回 false） */
-    fun notifyUser(context: Context, id: Int, title: String, content: String): Boolean {
+    fun notifyUser(
+        context: Context,
+        id: Int,
+        title: String,
+        content: String,
+        childId: Long = -1L,
+    ): Boolean {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) return false
@@ -168,7 +178,9 @@ object VaccineNotifications {
 
         ensureChannel(context)
         val intent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(EXTRA_NAV_TARGET, NAV_TARGET_HEALTH_VACCINE)
+            if (childId > 0L) putExtra(EXTRA_CHILD_ID, childId)
         }
         val pendingIntent = PendingIntent.getActivity(
             context, id, intent,
@@ -231,7 +243,7 @@ class VaccineReminderWorker(
                 alreadySentKeys = sent,
             )
             alerts.forEach { alert ->
-                if (VaccineNotifications.notifyUser(applicationContext, alert.id, alert.title, alert.content)) {
+                if (VaccineNotifications.notifyUser(applicationContext, alert.id, alert.title, alert.content, childId = child.id)) {
                     newlySent.addAll(alert.dedupeKeys)
                 }
             }

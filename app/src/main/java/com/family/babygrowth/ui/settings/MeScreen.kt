@@ -118,41 +118,55 @@ fun MeScreen(
     allChildren: List<Child>,
     isDarkTheme: Boolean,
     onSelectChild: (Long) -> Unit,
-    onOpenMedical: () -> Unit,
-    onOpenCheckupSummary: () -> Unit,
-    onOpenCare: () -> Unit,
-    onOpenSolidLedger: () -> Unit,
-    onOpenShareCard: () -> Unit,
-    onOpenYearbook: () -> Unit,
 ) {
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
 
-    val reminderEnabled by container.prefs.reminderEnabled.collectAsState()
-    val reminderDays by container.prefs.reminderDaysBefore.collectAsState()
     val themeMode by container.prefs.themeMode.collectAsState()
     val themePalette by container.prefs.themePalette.collectAsState()
-    val enabledOptions by container.repo.vaccineOptions(activeChild.id).collectAsState(initial = emptySet())
-    val rawSolidLogs by remember(activeChild.id) { container.repo.allSolidLogs(activeChild.id) }.collectAsState(initial = emptyList())
-    val solidSnapshot = remember(rawSolidLogs, activeChild.id) {
-        SolidFoodLedger.build(rawSolidLogs.filter { it.childId == activeChild.id && it.kind == CareKind.SOLID })
-    }
     val webDavConfig by container.webDavConfigStore.configFlow.collectAsState()
     val isSyncing by container.webDavSync.isSyncing.collectAsState()
     val updateState by container.appUpdateManager.state.collectAsState()
     val latestAvailableUpdate by container.appUpdateManager.latestAvailable.collectAsState()
 
     var editingChild by remember { mutableStateOf<Child?>(null) }
+    var editingAvatarPath by remember { mutableStateOf<String?>(null) }
     var showChildSheet by remember { mutableStateOf(false) }
     var deletingChild by remember { mutableStateOf<Child?>(null) }
-    var showVaccineOptions by remember { mutableStateOf(false) }
+    var avatarPickingChildId by rememberSaveable { mutableStateOf<Long?>(null) }
     var showWebDavSheet by remember { mutableStateOf(false) }
-    var showReminderSheet by remember { mutableStateOf(false) }
+    var showAppearanceSheet by remember { mutableStateOf(false) }
     var showLocalBackupSheet by remember { mutableStateOf(false) }
     var pendingExportIncludePhotos by rememberSaveable { mutableStateOf(true) }
     var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
     var busy by remember { mutableStateOf(false) }
+
+    val avatarPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        val targetId = avatarPickingChildId
+        avatarPickingChildId = null
+        val target = targetId?.let { id -> allChildren.firstOrNull { it.id == id } }
+        if (uri != null && target != null) {
+            scope.launch {
+                val path = container.photoStore.importFromUri(uri)
+                if (path != null) {
+                    val ok = container.repo.updateChildAvatar(target, path)
+                    if (ok) {
+                        if (editingChild?.id == target.id) {
+                            editingAvatarPath = path
+                        }
+                        snackbar.showSnackbar("已更新「${target.name}」的头像")
+                    } else {
+                        container.photoStore.delete(path)
+                        snackbar.showSnackbar("该宝宝档案已被删除，无法更新头像")
+                    }
+                } else {
+                    snackbar.showSnackbar("读取图片失败，请换一张重试")
+                }
+            }
+        }
+    }
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/zip"),
@@ -202,29 +216,9 @@ fun MeScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.fillMaxSize().padding(innerPadding),
         ) {
-            // 顶部紧凑家庭云同步状态条
-            item(key = "sync_strip") {
-                FamilySyncStatusStrip(
-                    config = webDavConfig,
-                    isSyncing = isSyncing,
-                    enabled = !busy,
-                    onOpenSettings = { showWebDavSheet = true },
-                    onSyncNow = {
-                        scope.launch {
-                            val msg = when (val res = container.webDavSync.syncNow(isBackgroundAuto = false)) {
-                                is SyncResult.Success -> res.message
-                                is SyncResult.Skipped -> res.reason
-                                is SyncResult.Error -> "同步失败：${res.message}"
-                            }
-                            snackbar.showSnackbar(msg)
-                        }
-                    },
-                )
-            }
-
-            // 1. 宝宝档案
+            // 1. 宝宝管理
             item(key = "children") {
-                SectionCard(title = "宝宝档案") {
+                SectionCard(title = "宝宝管理") {
                     allChildren.forEachIndexed { idx, c ->
                         if (idx > 0) HorizontalDivider()
                         Row(
@@ -251,14 +245,10 @@ fun MeScreen(
                             }
                             IconButton(onClick = {
                                 editingChild = c
+                                editingAvatarPath = c.avatarPath
                                 showChildSheet = true
                             }) {
-                                Icon(Icons.Default.Edit, contentDescription = "编辑")
-                            }
-                            if (allChildren.size > 1) {
-                                IconButton(onClick = { deletingChild = c }) {
-                                    Icon(Icons.Default.Delete, contentDescription = "删除")
-                                }
+                                Icon(Icons.Default.Edit, contentDescription = "编辑宝宝档案")
                             }
                         }
                     }
@@ -266,6 +256,7 @@ fun MeScreen(
                     TextButton(
                         onClick = {
                             editingChild = null
+                            editingAvatarPath = null
                             showChildSheet = true
                         },
                         modifier = Modifier.fillMaxWidth(),
@@ -276,117 +267,58 @@ fun MeScreen(
                 }
             }
 
-            // 2. 成长与健康
-            item(key = "tools") {
-                SectionCard(title = "成长与健康") {
-                    MenuRow(
-                        title = "成长年鉴高清长图",
-                        subtitle = "按月拼出宝宝 0–12 月照片墙与年度里程碑长图",
-                        onClick = onOpenYearbook,
+            // 2. 家庭与数据（云同步、本地备份与永久可读档案）
+            item(key = "family_and_data") {
+                SectionCard(title = "家庭与数据") {
+                    FamilySyncStatusStrip(
+                        config = webDavConfig,
+                        isSyncing = isSyncing,
+                        enabled = !busy,
+                        onOpenSettings = { showWebDavSheet = true },
+                        onSyncNow = {
+                            scope.launch {
+                                val msg = when (val res = container.webDavSync.syncNow(isBackgroundAuto = false)) {
+                                    is SyncResult.Success -> res.message
+                                    is SyncResult.Skipped -> res.reason
+                                    is SyncResult.Error -> "同步失败：${res.message}"
+                                }
+                                snackbar.showSnackbar(msg)
+                            }
+                        },
                     )
                     HorizontalDivider()
                     MenuRow(
-                        title = "生成宝宝成长纪念卡",
-                        subtitle = "一键生成月龄/体重/照片精美海报，发微信给家人",
-                        onClick = onOpenShareCard,
+                        title = "本地备份与恢复",
+                        subtitle = "完整备份（含照片）/ 轻量文字备份，或从备份 ZIP 覆盖恢复全家庭数据",
+                        onClick = { showLocalBackupSheet = true },
                     )
                     HorizontalDivider()
                     MenuRow(
-                        title = "儿保体检一页总览",
-                        subtitle = "汇总 WHO 生长趋势、疫苗、乳牙、辅食排敏与待问医生清单",
-                        onClick = onOpenCheckupSummary,
-                    )
-                    HorizontalDivider()
-                    MenuRow(
-                        title = "体检与就医记录",
-                        subtitle = "儿保体检报告、医院就诊与医嘱拍照归档",
-                        onClick = onOpenMedical,
-                    )
-                    HorizontalDivider()
-                    val solidSubtitle = if (solidSnapshot.foods.isEmpty() && solidSnapshot.untaggedLegacyLogs.isEmpty()) {
-                        "查食材首次尝试与餐次反应观察"
-                    } else {
-                        buildString {
-                            append("已尝 ${solidSnapshot.foods.size} 种食材 · 共 ${solidSnapshot.totalSolidMeals} 餐")
-                            if (solidSnapshot.adverseMealCount > 0) append("（${solidSnapshot.adverseMealCount} 餐记录过反应）")
-                        }
-                    }
-                    MenuRow(
-                        title = "辅食台账",
-                        subtitle = solidSubtitle,
-                        onClick = onOpenSolidLedger,
-                    )
-                    HorizontalDivider()
-                    MenuRow(
-                        title = "日常照护记录",
-                        subtitle = "喂养、睡眠、尿布、辅食明细与 24h 节律趋势",
-                        onClick = onOpenCare,
-                    )
-                    HorizontalDivider()
-                    MenuRow(
-                        title = "自费疫苗与替代方案（已选 ${enabledOptions.size} 项）",
-                        subtitle = "勾选五联、13价肺炎、轮状、EV71、水痘、流感等",
-                        onClick = { showVaccineOptions = true },
+                        title = "导出永久可读档案（CSV + 照片）",
+                        subtitle = "全家庭数据按表与月份打包，离开本 App 也能用 Excel 和相册永久查看",
+                        onClick = {
+                            if (!busy) {
+                                readableArchiveLauncher.launch("baby-growth-readable-${LocalDate.now()}.zip")
+                            }
+                        },
                     )
                 }
             }
 
-            // 3. 设置与数据（外观、提醒、本地备份与软件更新）
-            item(key = "settings_and_data") {
-                SectionCard(title = "设置与数据") {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(vertical = 6.dp)) {
-                        Text("外观与配色", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
-                        Text(
-                            "仅对当前手机生效，夜间喂奶推荐护眼深色模式",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            ThemeMode.entries.forEach { mode ->
-                                FilterChip(
-                                    selected = themeMode == mode,
-                                    onClick = { container.prefs.setThemeMode(mode) },
-                                    label = { Text(mode.label, style = MaterialTheme.typography.labelMedium) },
-                                )
-                            }
-                        }
-                        Text(
-                            "主题配色",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        LazyRow(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .selectableGroup(),
-                        ) {
-                            items(ThemePalette.entries, key = { it.id }) { palette ->
-                                ThemePaletteSwatchCard(
-                                    palette = palette,
-                                    isDarkTheme = isDarkTheme,
-                                    selected = themePalette == palette,
-                                    onClick = { container.prefs.setThemePalette(palette) },
-                                )
-                            }
-                        }
-                    }
-                    HorizontalDivider()
+            // 3. 本机设置
+            item(key = "device_settings") {
+                SectionCard(title = "本机设置") {
                     MenuRow(
-                        title = "疫苗到期提醒设置",
-                        subtitle = if (reminderEnabled) "已开启 · 每日约 9:00 检查，提前 ${reminderDays} 天提醒" else "已关闭 · 点此开启每日提醒",
-                        onClick = { showReminderSheet = true },
+                        title = "外观与配色",
+                        subtitle = "${themeMode.label} · ${themePalette.label}（仅对当前手机生效）",
+                        onClick = { showAppearanceSheet = true },
                     )
-                    HorizontalDivider()
-                    MenuRow(
-                        title = "本地文件备份与恢复",
-                        subtitle = "支持完整备份（含照片）或仅文字轻量备份，自动突破 512MB 限制",
-                        onClick = { showLocalBackupSheet = true },
-                    )
-                    HorizontalDivider()
+                }
+            }
+
+            // 4. 关于与更新
+            item(key = "about_and_update") {
+                SectionCard(title = "关于") {
                     val updateSubtitle = when {
                         updateState is AppUpdateState.Checking -> "正在检查最新版本…"
                         latestAvailableUpdate != null -> "发现新版本 v${latestAvailableUpdate!!.versionName}，点此立即更新"
@@ -414,10 +346,9 @@ fun MeScreen(
                 }
             }
 
-            // 关于
-            item(key = "about") {
+            item(key = "about_footer") {
                 Text(
-                    text = "宝宝成长记 v${BuildConfig.VERSION_NAME} · 疫苗目录版本 ${container.vaccineCatalog.version}（国家免疫规划 2026 版）· WHO 2006 生长标准",
+                    text = "宝宝成长记 v${BuildConfig.VERSION_NAME} · 纯本地优先存储 · 开源透明",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 4.dp),
@@ -428,18 +359,110 @@ fun MeScreen(
 
     if (showChildSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val currentEditing = editingChild
         ModalBottomSheet(onDismissRequest = { showChildSheet = false }, sheetState = sheetState) {
-            Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+            ) {
+                if (currentEditing != null) {
+                    val displayChild = currentEditing.copy(avatarPath = editingAvatarPath ?: currentEditing.avatarPath)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        BabyAvatar(child = displayChild, photoStore = container.photoStore, sizeDp = 52)
+                        OutlinedButton(
+                            onClick = {
+                                avatarPickingChildId = currentEditing.id
+                                avatarPickerLauncher.launch(
+                                    androidx.activity.result.PickVisualMediaRequest(
+                                        ActivityResultContracts.PickVisualMedia.ImageOnly,
+                                    )
+                                )
+                            },
+                        ) {
+                            Text("更换头像")
+                        }
+                    }
+                }
                 ChildFormDialogContent(
-                    initial = editingChild,
+                    initial = currentEditing,
                     onDismiss = { showChildSheet = false },
                     onSave = { child, w, h ->
+                        val isNewChild = currentEditing == null
+                        val merged = if (isNewChild) child else child.copy(avatarPath = editingAvatarPath ?: child.avatarPath)
                         scope.launch {
-                            container.repo.saveChild(child, w, h, selectAfterSave = true)
+                            container.repo.saveChild(merged, w, h, selectAfterSave = isNewChild)
                             showChildSheet = false
                         }
                     },
                 )
+                if (currentEditing != null && allChildren.size > 1) {
+                    HorizontalDivider()
+                    TextButton(
+                        onClick = {
+                            showChildSheet = false
+                            deletingChild = currentEditing
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("删除「${currentEditing.name}」的档案", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                Spacer(Modifier.height(20.dp))
+            }
+        }
+    }
+
+    if (showAppearanceSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(onDismissRequest = { showAppearanceSheet = false }, sheetState = sheetState) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+            ) {
+                Text("外观与配色", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "仅对当前手机生效，夜间喂奶推荐护眼深色模式",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    ThemeMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = themeMode == mode,
+                            onClick = { container.prefs.setThemeMode(mode) },
+                            label = { Text(mode.label, style = MaterialTheme.typography.labelMedium) },
+                        )
+                    }
+                }
+                Text(
+                    "主题配色",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .selectableGroup(),
+                ) {
+                    items(ThemePalette.entries, key = { it.id }) { palette ->
+                        ThemePaletteSwatchCard(
+                            palette = palette,
+                            isDarkTheme = isDarkTheme,
+                            selected = themePalette == palette,
+                            onClick = { container.prefs.setThemePalette(palette) },
+                        )
+                    }
+                }
                 Spacer(Modifier.height(20.dp))
             }
         }
@@ -454,7 +477,12 @@ fun MeScreen(
                     container.webDavSync.rescheduleAutoSync(cfg)
                     showWebDavSheet = false
                     scope.launch {
-                        snackbar.showSnackbar("云同步配置已加密保存（每 ${cfg.syncIntervalMinutes} 分钟自动双向同步）")
+                        val hint = if (cfg.autoSyncEnabled) {
+                            "云同步配置已加密保存（每 ${cfg.syncIntervalMinutes} 分钟自动双向同步）"
+                        } else {
+                            "云同步配置已加密保存（自动同步已关闭，可随时点击立即同步）"
+                        }
+                        snackbar.showSnackbar(hint)
                     }
                 }
             },
@@ -505,41 +533,6 @@ fun MeScreen(
             dismissButton = {
                 TextButton(onClick = { pendingImportUri = null }) { Text("取消") }
             },
-        )
-    }
-
-    if (showVaccineOptions) {
-        VaccineOptionsSheet(
-            catalog = container.vaccineCatalog,
-            enabledOptions = enabledOptions,
-            onToggle = { key, enabled ->
-                scope.launch { container.repo.setVaccineOption(activeChild.id, key, enabled) }
-            },
-            onDismiss = { showVaccineOptions = false },
-        )
-    }
-
-    if (showReminderSheet) {
-        ReminderSettingsSheet(
-            enabled = reminderEnabled,
-            daysBefore = reminderDays,
-            onToggleEnabled = { container.prefs.setReminderEnabled(it) },
-            onSelectDays = { container.prefs.setReminderDaysBefore(it) },
-            onTestNotification = {
-                val sent = VaccineNotifications.notifyUser(
-                    context = context,
-                    id = 999,
-                    title = "疫苗提醒测试",
-                    content = "${activeChild.name}的疫苗到期提醒功能工作正常。",
-                )
-                scope.launch {
-                    snackbar.showSnackbar(
-                        if (sent) "已发送测试通知，请查看通知栏"
-                        else "未发送：请先在系统设置中允许本应用的通知权限"
-                    )
-                }
-            },
-            onDismiss = { showReminderSheet = false },
         )
     }
 
@@ -799,7 +792,7 @@ private fun FamilySyncStatusStrip(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ReminderSettingsSheet(
+fun ReminderSettingsSheet(
     enabled: Boolean,
     daysBefore: Int,
     onToggleEnabled: (Boolean) -> Unit,

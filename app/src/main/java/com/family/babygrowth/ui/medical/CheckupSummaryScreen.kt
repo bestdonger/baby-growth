@@ -83,7 +83,8 @@ import java.util.UUID
 fun CheckupSummaryScreen(
     container: AppContainer,
     child: Child,
-    onBack: () -> Unit,
+    onBack: () -> Unit = {},
+    embeddedInHub: Boolean = false,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -178,23 +179,30 @@ fun CheckupSummaryScreen(
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) },
+        contentWindowInsets = if (embeddedInHub) {
+            androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0)
+        } else {
+            androidx.compose.material3.ScaffoldDefaults.contentWindowInsets
+        },
         topBar = {
-            TopAppBar(
-                title = { Text("儿保体检一页总览", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                actions = {
-                    TextButton(onClick = ::copySummaryText, enabled = summary != null) {
-                        Text("复制摘要", fontWeight = FontWeight.SemiBold)
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                ),
-            )
+            if (!embeddedInHub) {
+                TopAppBar(
+                    title = { Text("儿保体检一页总览", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                        }
+                    },
+                    actions = {
+                        TextButton(onClick = ::copySummaryText, enabled = summary != null) {
+                            Text("复制摘要", fontWeight = FontWeight.SemiBold)
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background,
+                    ),
+                )
+            }
         },
     ) { padding ->
         val readySummary = summary
@@ -217,6 +225,24 @@ fun CheckupSummaryScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (embeddedInHub) {
+                item(key = "hub_copy_bar") {
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "儿保体检一页总览（待问清单保存在本机）",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        TextButton(onClick = ::copySummaryText) {
+                            Text("复制摘要", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
             // 1. 顶部总览 Hero 卡
             item(key = "hero") {
                 Box(

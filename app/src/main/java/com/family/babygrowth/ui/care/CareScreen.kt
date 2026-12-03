@@ -105,7 +105,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 
-private enum class CareFilter(val label: String, val kinds: List<String>?) {
+enum class CareFilter(val label: String, val kinds: List<String>?) {
     ALL("全部", null),
     MILK("喂奶", listOf(CareKind.BREAST, CareKind.BOTTLE, CareKind.FORMULA)),
     SLEEP("睡眠", listOf(CareKind.SLEEP)),
@@ -121,6 +121,22 @@ private data class CarePageEmission(
     val requestedLimit: Int,
     val rows: List<CareLog>,
 )
+
+const val CARE_ACTION_FILTER_SLEEP = "FILTER_SLEEP"
+
+sealed interface CareOpenAction {
+    data class OpenSheet(val kind: String) : CareOpenAction
+    data class FocusFilter(val filter: CareFilter) : CareOpenAction
+}
+
+object CareEntryActionPolicy {
+    fun resolve(raw: String?): CareOpenAction? = when (raw) {
+        null -> null
+        CARE_ACTION_FILTER_SLEEP -> CareOpenAction.FocusFilter(CareFilter.SLEEP)
+        CareKind.FORMULA, CareKind.BOTTLE, CareKind.SLEEP, CareKind.DIAPER, CareKind.SOLID, CareKind.BREAST -> CareOpenAction.OpenSheet(raw)
+        else -> null
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -150,14 +166,22 @@ fun CareScreen(
     var saveErrorText by remember(child.id) { mutableStateOf<String?>(null) }
     var pendingScrollToHistory by remember(child.id) { mutableStateOf(false) }
 
-    // 一次性消费外部预开弹窗请求（避免从辅食台账返回或系统返回时再次弹出已关闭的旧弹窗）
+    // 一次性消费外部预开弹窗或定位筛选请求（避免从辅食台账返回或系统返回时再次触发）
     LaunchedEffect(initialDialog) {
-        if (initialDialog != null) {
-            editingLogId = null
-            editingLog = null
-            saveErrorText = null
-            sheetKind = initialDialog
-            onInitialDialogConsumed()
+        when (val action = CareEntryActionPolicy.resolve(initialDialog)) {
+            is CareOpenAction.OpenSheet -> {
+                editingLogId = null
+                editingLog = null
+                saveErrorText = null
+                sheetKind = action.kind
+                onInitialDialogConsumed()
+            }
+            is CareOpenAction.FocusFilter -> {
+                filter = action.filter
+                pendingScrollToHistory = true
+                onInitialDialogConsumed()
+            }
+            null -> Unit
         }
     }
 
@@ -317,6 +341,11 @@ fun CareScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                actions = {
+                    TextButton(onClick = onOpenSolidLedger) {
+                        Text("辅食台账", fontWeight = FontWeight.SemiBold)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),

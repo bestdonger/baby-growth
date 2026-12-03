@@ -17,7 +17,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -184,15 +187,16 @@ fun GrowthScreen(
     child: Child,
     allChildren: List<Child>,
     onSelectChild: (Long) -> Unit,
+    onOpenCheckupSummary: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
-    val records by container.repo.growth(child.id).collectAsState(initial = emptyList())
+    val rawRecords by remember(child.id) { container.repo.growth(child.id) }.collectAsState(initial = emptyList())
+    val records = remember(rawRecords, child.id) { rawRecords.filter { it.childId == child.id } }
     val rawTeeth by remember(child.id) { container.repo.teeth(child.id) }.collectAsState(initial = emptyList())
     val teeth = remember(rawTeeth, child.id) { rawTeeth.filter { it.childId == child.id } }
-    var activeTabName by rememberSaveable { mutableStateOf(GrowthTab.WEIGHT.name) }
-    val activeTab = GrowthTab.entries.firstOrNull { it.name == activeTabName } ?: GrowthTab.WEIGHT
-    val metric = activeTab.metric ?: GrowthMetric.WEIGHT
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { GrowthTab.entries.size })
+    val activeTab = GrowthTab.entries[pagerState.currentPage]
 
     val childAgeMonths = remember(child.birthDay) {
         ChronoUnit.DAYS.between(LocalDate.ofEpochDay(child.birthDay), LocalDate.now()).coerceAtLeast(0) / 30
@@ -213,15 +217,14 @@ fun GrowthScreen(
     var editingToothPair by remember(child.id) { mutableStateOf<Pair<ToothDef, ToothRecord?>?>(null) }
     var isSavingTooth by remember { mutableStateOf(false) }
 
-    val table = remember(metric) { container.whoLms.table(metric) }
     val weightTable = remember { container.whoLms.table(GrowthMetric.WEIGHT) }
     val heightTable = remember { container.whoLms.table(GrowthMetric.HEIGHT) }
     val headTable = remember { container.whoLms.table(GrowthMetric.HEAD) }
 
-    val dataPoints = remember(records, metric, child.birthDay) {
-        GrowthChartHelper.buildPoints(records, child.birthDay, metric)
-    }
-    var selectedPoint by remember(child.id, metric, range) { mutableStateOf<GrowthPoint?>(null) }
+    val weightListState = rememberSaveable(child.id, "growth_weight", saver = LazyListState.Saver) { LazyListState() }
+    val heightListState = rememberSaveable(child.id, "growth_height", saver = LazyListState.Saver) { LazyListState() }
+    val headListState = rememberSaveable(child.id, "growth_head", saver = LazyListState.Saver) { LazyListState() }
+    val teethListState = rememberSaveable(child.id, "growth_teeth", saver = LazyListState.Saver) { LazyListState() }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -235,6 +238,11 @@ fun GrowthScreen(
                         onSelect = onSelectChild,
                         photoStore = container.photoStore,
                     )
+                },
+                actions = {
+                    androidx.compose.material3.TextButton(onClick = onOpenCheckupSummary) {
+                        Text("儿保总览", fontWeight = FontWeight.SemiBold)
+                    }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
@@ -254,29 +262,56 @@ fun GrowthScreen(
             }
         },
     ) { innerPadding ->
-        LazyColumn(
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 88.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            item(key = "tabs") {
-                PrimaryTabRow(
-                    selectedTabIndex = activeTab.ordinal,
-                    containerColor = MaterialTheme.colorScheme.background,
-                ) {
-                    GrowthTab.entries.forEach { t ->
-                        Tab(
-                            selected = activeTab == t,
-                            onClick = { activeTabName = t.name },
-                            text = { Text(t.label) },
-                        )
-                    }
+            PrimaryTabRow(
+                selectedTabIndex = pagerState.currentPage,
+                containerColor = MaterialTheme.colorScheme.background,
+            ) {
+                GrowthTab.entries.forEachIndexed { idx, t ->
+                    Tab(
+                        selected = pagerState.currentPage == idx,
+                        onClick = { scope.launch { pagerState.animateScrollToPage(idx) } },
+                        text = { Text(t.label) },
+                    )
                 }
             }
 
-            if (activeTab == GrowthTab.TEETH) {
+            HorizontalPager(
+                state = pagerState,
+                beyondViewportPageCount = 0,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .weight(1f),
+            ) { page ->
+                val pageTab = GrowthTab.entries[page]
+                val pageListState = when (pageTab) {
+                    GrowthTab.WEIGHT -> weightListState
+                    GrowthTab.HEIGHT -> heightListState
+                    GrowthTab.HEAD -> headListState
+                    GrowthTab.TEETH -> teethListState
+                }
+                val metric = pageTab.metric ?: GrowthMetric.WEIGHT
+                val table = when (metric) {
+                    GrowthMetric.WEIGHT -> weightTable
+                    GrowthMetric.HEIGHT -> heightTable
+                    GrowthMetric.HEAD -> headTable
+                }
+                val dataPoints = remember(records, metric, child.birthDay) {
+                    GrowthChartHelper.buildPoints(records, child.birthDay, metric)
+                }
+                var selectedPoint by remember(child.id, metric, range) { mutableStateOf<GrowthPoint?>(null) }
+
+                LazyColumn(
+                    state = pageListState,
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 88.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    if (pageTab == GrowthTab.TEETH) {
                 item(key = "teething_arch_${child.id}") {
                     key(child.id) {
                         TeethingArchCard(
@@ -446,6 +481,8 @@ fun GrowthScreen(
                     )
                 }
             }
+                    }
+                }
             }
         }
     }
