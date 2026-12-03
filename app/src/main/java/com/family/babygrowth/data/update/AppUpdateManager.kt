@@ -11,10 +11,6 @@ import androidx.core.content.FileProvider
 import com.family.babygrowth.BuildConfig
 import com.family.babygrowth.data.AppPrefs
 import com.family.babygrowth.data.sync.S3SigV4
-import com.family.babygrowth.data.sync.SyncProvider
-import com.family.babygrowth.data.sync.WebDavConfig
-import com.family.babygrowth.data.sync.WebDavConfigStore
-import com.family.babygrowth.data.sync.WebDavSyncPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,9 +31,13 @@ import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.security.PublicKey
+import java.security.cert.CertificateFactory
 import java.time.LocalDate
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -56,6 +56,7 @@ data class AppReleaseManifest(
     val releaseNotes: String = "",
     val publishedAt: Long = 0L,
     val tagName: String = "",
+    val manifestSignature: String = "",
 )
 
 sealed interface AppUpdateState {
@@ -177,6 +178,29 @@ class AndroidApkMetadataReader(private val context: Context) : ApkMetadataReader
             signerSha256Digests = digests,
         )
     }
+
+    fun readInstalledSigningPublicKeys(): List<PublicKey> = runCatching {
+        val pm = context.packageManager
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+        }
+        val signers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.signingInfo?.apkContentsSigners
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures
+        } ?: return emptyList()
+        val cf = CertificateFactory.getInstance("X.509")
+        signers.mapNotNull { sig ->
+            runCatching {
+                cf.generateCertificate(ByteArrayInputStream(sig.toByteArray())).publicKey
+            }.getOrNull()
+        }
+    }.getOrDefault(emptyList())
 }
 
 sealed interface ApkGateOutcome {
@@ -426,13 +450,16 @@ object AppUpdatePolicy {
 
 class AppUpdateManager(
     private val context: Context,
-    private val configStore: WebDavConfigStore,
     private val prefs: AppPrefs,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val metadataReader by lazy { AndroidApkMetadataReader(context) }
+    private val trustedPublicKeys: List<PublicKey> by lazy { metadataReader.readInstalledSigningPublicKeys() }
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .callTimeout(3, TimeUnit.MINUTES)
         .followSslRedirects(false)
         .build()
 
@@ -443,55 +470,39 @@ class AppUpdateManager(
     val latestAvailable: StateFlow<AppReleaseManifest?> = _latestAvailable.asStateFlow()
 
     private val checkMutex = Mutex()
+    private val stateLock = Any()
     private val activeCall = AtomicReference<Call?>(null)
     @Volatile
     private var activeDownloadJob: Job? = null
     @Volatile
-    private var activeChannel: UpdateChannel? = null
+    private var activeRoute: GitHubRoute? = null
     @Volatile
     private var lastDiscoveredProxies: List<String> = emptyList()
+
+    private fun verifySignedManifest(manifest: AppReleaseManifest): Boolean {
+        if (trustedPublicKeys.isEmpty()) return false
+        return ManifestSignatureVerifier.verify(manifest, trustedPublicKeys)
+    }
 
     private fun loadCachedAvailableManifest(currentVersionCode: Int = BuildConfig.VERSION_CODE): AppReleaseManifest? {
         val raw = prefs.cachedUpdateManifestJson()
         if (raw.isBlank()) return null
         val m = runCatching { json.decodeFromString<AppReleaseManifest>(raw) }.getOrNull() ?: return null
         if (!AppUpdatePolicy.isSafeApkKey(m.apkKey) || !AppUpdatePolicy.isValidSha256(m.sha256)) return null
+        if (!verifySignedManifest(m)) return null
         return m.takeIf { AppUpdatePolicy.hasUpdate(currentVersionCode, it) }
-    }
-
-    private sealed interface UpdateChannel {
-        val displayLabel: String
-
-        data class GitHub(val repo: String, val route: GitHubRoute) : UpdateChannel {
-            override val displayLabel: String get() = route.label
-        }
-
-        data class S3(val endpoint: String, val cfg: WebDavConfig) : UpdateChannel {
-            override val displayLabel: String = "七牛云"
-        }
-
-        data class PublicHttps(val baseUrl: String, val prefix: String) : UpdateChannel {
-            override val displayLabel: String = "官方镜像"
-        }
     }
 
     private fun configuredGithubRepo(): String? =
         BuildConfig.UPDATE_GITHUB_REPO.trim().takeIf(GitHubUpdatePolicy::isValidRepoSlug)
 
-    private fun resolveFallbackChannels(): List<UpdateChannel> = buildList {
-        val cfg = configStore.load()
-        if ((cfg.provider == SyncProvider.QINIU_S3 || cfg.provider == SyncProvider.CUSTOM_S3) && cfg.isConfigured) {
-            val ep = WebDavSyncPolicy.validateUrl(cfg.effectiveEndpoint, cfg.allowLanHttp).getOrNull()
-            if (ep != null) add(UpdateChannel.S3(ep, cfg))
-        }
-        val publicBase = BuildConfig.UPDATE_PUBLIC_BASE_URL.trim()
-        if (publicBase.isNotEmpty()) {
-            val validated = WebDavSyncPolicy.validateUrl(publicBase, allowLanHttp = false).getOrNull()
-            if (validated != null) {
-                add(UpdateChannel.PublicHttps(validated.trimEnd('/'), BuildConfig.UPDATE_DEFAULT_PREFIX))
-            }
-        }
-    }
+    private fun createProber(repo: String): GitHubUpdateProber =
+        GitHubUpdateProber(
+            repo = repo,
+            json = json,
+            verifyManifest = ::verifySignedManifest,
+            fetchText = ::fetchAnonymousText,
+        )
 
     private suspend fun fetchAnonymousText(url: String, timeoutMs: Long): String? {
         val probeClient = client.newBuilder()
@@ -516,7 +527,11 @@ class AppUpdateManager(
                 override fun onResponse(call: Call, response: Response) {
                     try {
                         response.use { resp ->
-                            val text = if (resp.code == 200) resp.body.string() else null
+                            if (resp.code != 200) {
+                                if (cont.isActive) cont.resume(null)
+                                return
+                            }
+                            val text = readBoundedUtf8(resp.body.byteStream(), GitHubUpdatePolicy.MAX_MANIFEST_BYTES)
                             if (cont.isActive) cont.resume(text)
                         }
                     } catch (t: Throwable) {
@@ -527,41 +542,20 @@ class AppUpdateManager(
         }
     }
 
-    private fun buildGetRequest(
-        channel: UpdateChannel,
-        relKey: String,
-        manifest: AppReleaseManifest? = null,
-    ): Request = when (channel) {
-        is UpdateChannel.GitHub -> {
-            val targetUrl = if (manifest != null) {
-                GitHubUpdatePolicy.apkUrl(channel.repo, manifest)
-            } else {
-                GitHubUpdatePolicy.manifestUrl(channel.repo)
+    private fun readBoundedUtf8(input: java.io.InputStream, maxBytes: Int): String? {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(4096)
+        var total = 0
+        input.use { ins ->
+            while (true) {
+                val n = ins.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) return null
+                out.write(buf, 0, n)
             }
-            Request.Builder()
-                .url(channel.route.buildUrl(targetUrl))
-                .get()
-                .build()
         }
-
-        is UpdateChannel.S3 -> {
-            val url = S3SigV4.buildObjectUrl(channel.endpoint, channel.cfg.s3Bucket, channel.cfg.s3Prefix, relKey)
-            val headers = S3SigV4.signHeaders(
-                method = "GET",
-                url = url,
-                region = channel.cfg.s3Region.trim(),
-                accessKey = channel.cfg.username.trim(),
-                secretKey = channel.cfg.password,
-            )
-            Request.Builder().url(url).apply {
-                headers.forEach { (k, v) -> header(k, v) }
-            }.get().build()
-        }
-
-        is UpdateChannel.PublicHttps -> {
-            val url = AppUpdatePolicy.buildPublicObjectUrl(channel.baseUrl, channel.prefix, relKey)
-            Request.Builder().url(url).get().build()
-        }
+        return out.toString(Charsets.UTF_8.name())
     }
 
     private fun isDownloadOrInstallActive(): Boolean =
@@ -611,80 +605,25 @@ class AppUpdateManager(
             }
 
             val githubRepo = configuredGithubRepo()
-            val fallbackChannels = resolveFallbackChannels()
-            if (githubRepo == null && fallbackChannels.isEmpty()) {
-                return@withContext AppUpdateCheckOutcome.NotConfigured
-            }
+                ?: return@withContext AppUpdateCheckOutcome.NotConfigured
             if (manual && !isDownloadOrInstallActive()) _state.value = AppUpdateState.Checking
 
             try {
-                var manifest: AppReleaseManifest? = null
-                var matchedChannel: UpdateChannel? = null
-                var lastChannelError: Throwable? = null
+                val minAllowedVersion = maxOf(currentVersionCode, prefs.highestVerifiedUpdateVersionCode())
+                val prober = createProber(githubRepo)
+                val probeResult = prober.probeManifest(
+                    cachedProxy = prefs.lastWorkingUpdateProxy(),
+                    minAllowedVersionCode = minAllowedVersion,
+                    onProxySelected = { proxyPrefix -> prefs.setLastWorkingUpdateProxy(proxyPrefix) },
+                ) ?: throw IllegalStateException("无法连接 GitHub 及国内加速镜像，请检查网络后重试")
 
-                // 1. 优先通过 GitHub Releases（直连优先 → 国内动态 Proxy 竞速 → jsDelivr 刷新镜像池）
-                if (githubRepo != null) {
-                    val prober = GitHubUpdateProber(
-                        repo = githubRepo,
-                        json = json,
-                        fetchText = ::fetchAnonymousText,
-                    )
-                    val probeResult = prober.probeManifest(
-                        cachedProxy = prefs.lastWorkingUpdateProxy(),
-                        onProxySelected = { proxyPrefix -> prefs.setLastWorkingUpdateProxy(proxyPrefix) },
-                    )
-                    if (probeResult != null) {
-                        manifest = probeResult.manifest
-                        matchedChannel = UpdateChannel.GitHub(githubRepo, probeResult.route)
-                        if (probeResult.discoveredProxies.isNotEmpty()) {
-                            lastDiscoveredProxies = probeResult.discoveredProxies
-                        }
-                    } else {
-                        lastChannelError = IllegalStateException("无法连接 GitHub 及国内加速镜像，请检查网络后重试")
-                    }
-                }
-
-                // 2. 若 GitHub 与全部镜像均不可达，再回退到已配置的七牛云 S3 / 自定义静态源
-                if (manifest == null) {
-                    for (ch in fallbackChannels) {
-                        try {
-                            val req = buildGetRequest(ch, AppUpdatePolicy.MANIFEST_KEY)
-                            val found = client.newCall(req).execute().use { resp ->
-                                when (resp.code) {
-                                    200 -> json.decodeFromString<AppReleaseManifest>(resp.body.string())
-                                    404 -> null
-                                    401, 403 -> throw IllegalStateException("七牛云鉴权失败（HTTP ${resp.code}），请核对同步配置")
-                                    else -> throw IllegalStateException("检查更新失败（HTTP ${resp.code}）")
-                                }
-                            }
-                            if (found != null) {
-                                manifest = found
-                                matchedChannel = ch
-                                lastChannelError = null
-                                break
-                            }
-                            lastChannelError = null
-                        } catch (t: Throwable) {
-                            if (t is CancellationException) throw t
-                            lastChannelError = t
-                        }
-                    }
-                }
-                if (manifest == null && lastChannelError != null) {
-                    throw lastChannelError
-                }
+                val manifest = probeResult.manifest
                 prefs.setLastUpdateCheckAt(now)
                 prefs.setLastUpdateCheckDay(todayEpochDay)
-                activeChannel = matchedChannel
-
-                if (manifest == null) {
-                    _latestAvailable.value = null
-                    prefs.setCachedUpdateManifestJson(null)
-                    if (manual && !isDownloadOrInstallActive()) _state.value = AppUpdateState.Idle
-                    return@withContext AppUpdateCheckOutcome.UpToDate
-                }
-                if (!AppUpdatePolicy.isSafeApkKey(manifest.apkKey) || !AppUpdatePolicy.isValidSha256(manifest.sha256)) {
-                    throw IllegalStateException("云端版本清单格式异常，已拒绝下载")
+                prefs.setHighestVerifiedUpdateVersionCode(manifest.versionCode)
+                activeRoute = probeResult.route
+                if (probeResult.discoveredProxies.isNotEmpty()) {
+                    lastDiscoveredProxies = probeResult.discoveredProxies
                 }
 
                 if (AppUpdatePolicy.hasUpdate(currentVersionCode, manifest)) {
@@ -707,33 +646,34 @@ class AppUpdateManager(
                         }
                         prefs.setLastUpdatePrompt(todayEpochDay, manifest.versionCode)
                         _state.value = AppUpdateState.Available(manifest)
-                    } else if (manual) {
+                    } else if (manual && _state.value is AppUpdateState.Checking) {
                         _state.value = AppUpdateState.Idle
                     }
                     AppUpdateCheckOutcome.UpdateAvailable(manifest)
                 } else {
                     _latestAvailable.value = null
                     prefs.setCachedUpdateManifestJson(null)
-                    if (manual && !isDownloadOrInstallActive()) _state.value = AppUpdateState.Idle
+                    if (manual && _state.value is AppUpdateState.Checking) _state.value = AppUpdateState.Idle
                     AppUpdateCheckOutcome.UpToDate
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 val msg = t.message ?: "网络异常，检查更新失败"
-                if (manual && !isDownloadOrInstallActive()) _state.value = AppUpdateState.Idle
+                if (manual && _state.value is AppUpdateState.Checking) _state.value = AppUpdateState.Idle
                 AppUpdateCheckOutcome.Error(msg)
             }
         } finally {
+            if (manual && _state.value is AppUpdateState.Checking) {
+                _state.value = AppUpdateState.Idle
+            }
             checkMutex.unlock()
         }
     }
 
-    private class StaleApkNotFoundException : Exception()
-
     private val installGate by lazy {
         ApkInstallGate(
             updatesDir = File(context.cacheDir, "updates"),
-            metadataReader = AndroidApkMetadataReader(context),
+            metadataReader = metadataReader,
         )
     }
 
@@ -743,49 +683,93 @@ class AppUpdateManager(
     private fun isAttemptCurrentAndUncancelled(attemptId: Long): Boolean =
         attemptId == downloadAttemptSeq.get() && attemptId > cancelledAttemptWatermark.get()
 
-    private fun resolveDownloadCandidates(): List<UpdateChannel> = buildList {
-        val current = activeChannel
-        val githubRepo = configuredGithubRepo()
-        val fallbacks = resolveFallbackChannels()
+    private suspend fun tryDownloadRoute(
+        repo: String,
+        route: GitHubRoute,
+        manifest: AppReleaseManifest,
+        stagingApk: File,
+        myAttempt: Long,
+    ) {
+        if (!isAttemptCurrentAndUncancelled(myAttempt)) throw CancellationException("下载已取消")
+        stagingApk.delete()
+        _state.value = AppUpdateState.Downloading(manifest, 0L, manifest.sizeBytes, route.label)
+        val url = route.buildUrl(GitHubUpdatePolicy.apkUrl(repo, manifest))
+        val req = Request.Builder().url(url).get().build()
+        val call = client.newCall(req)
+        activeCall.set(call)
+        try {
+            val resp = suspendCancellableCoroutine<Response> { cont ->
+                cont.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                    }
 
-        when (current) {
-            is UpdateChannel.GitHub -> {
-                val routes = GitHubUpdatePolicy.buildDownloadRouteOrder(
-                    preferred = current.route,
-                    cachedProxy = prefs.lastWorkingUpdateProxy(),
-                    extraProxies = lastDiscoveredProxies,
-                )
-                routes.forEach { add(UpdateChannel.GitHub(current.repo, it)) }
-                addAll(fallbacks)
+                    override fun onResponse(call: Call, response: Response) {
+                        if (cont.isActive) cont.resume(response) else response.close()
+                    }
+                })
             }
-            is UpdateChannel.S3, is UpdateChannel.PublicHttps -> {
-                add(current)
-                if (githubRepo != null) {
-                    GitHubUpdatePolicy.buildDownloadRouteOrder(
-                        preferred = null,
-                        cachedProxy = prefs.lastWorkingUpdateProxy(),
-                        extraProxies = lastDiscoveredProxies,
-                    ).forEach { add(UpdateChannel.GitHub(githubRepo, it)) }
+            resp.use { response ->
+                if (!response.isSuccessful) {
+                    throw IOException("下载安装包失败（HTTP ${response.code}）")
                 }
-                fallbacks.filter { it != current }.forEach { add(it) }
-            }
-            null -> {
-                if (githubRepo != null) {
-                    GitHubUpdatePolicy.buildDownloadRouteOrder(
-                        preferred = null,
-                        cachedProxy = prefs.lastWorkingUpdateProxy(),
-                        extraProxies = lastDiscoveredProxies,
-                    ).forEach { add(UpdateChannel.GitHub(githubRepo, it)) }
+                val body = response.body
+                val declaredLen = body.contentLength()
+                if (declaredLen > GitHubUpdatePolicy.MAX_APK_BYTES) {
+                    throw IOException("安装包体积异常，已拒绝下载")
                 }
-                addAll(fallbacks)
+                val total = declaredLen.takeIf { it > 0L } ?: manifest.sizeBytes
+                var downloaded = 0L
+                var lastEmit = 0L
+                val buf = ByteArray(16 * 1024)
+
+                body.byteStream().use { ins ->
+                    FileOutputStream(stagingApk).use { out ->
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            if (!isAttemptCurrentAndUncancelled(myAttempt)) {
+                                throw CancellationException("下载已取消")
+                            }
+                            val n = ins.read(buf)
+                            if (n <= 0) break
+                            downloaded += n
+                            if (downloaded > GitHubUpdatePolicy.MAX_APK_BYTES) {
+                                throw IOException("安装包体积超出安全上限，已中止下载")
+                            }
+                            out.write(buf, 0, n)
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmit >= 120L || (total > 0L && downloaded >= total)) {
+                                lastEmit = now
+                                synchronized(stateLock) {
+                                    if (isAttemptCurrentAndUncancelled(myAttempt)) {
+                                        _state.value = AppUpdateState.Downloading(
+                                            manifest = manifest,
+                                            downloadedBytes = downloaded,
+                                            totalBytes = total,
+                                            routeLabel = route.label,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        out.flush()
+                    }
+                }
             }
+            val actualSha = runCatching { S3SigV4.sha256Hex(stagingApk) }.getOrDefault("")
+            if (!actualSha.equals(manifest.sha256.trim(), ignoreCase = true)) {
+                throw IOException("当前线路返回安装包校验不匹配，切换下一线路")
+            }
+        } finally {
+            activeCall.compareAndSet(call, null)
         }
     }
 
     suspend fun downloadAndVerify(manifest: AppReleaseManifest) = withContext(Dispatchers.IO) {
-        val candidates = resolveDownloadCandidates()
-        if (candidates.isEmpty()) {
-            _state.value = AppUpdateState.Error("未找到可用的更新下载源", manifest)
+        val githubRepo = configuredGithubRepo()
+        if (githubRepo == null) {
+            _state.value = AppUpdateState.Error("未找到可用的 GitHub 更新源", manifest)
             return@withContext
         }
         if (!AppUpdatePolicy.isSafeApkKey(manifest.apkKey) || !AppUpdatePolicy.isValidSha256(manifest.sha256)) {
@@ -797,111 +781,88 @@ class AppUpdateManager(
         activeDownloadJob = coroutineContext[Job]
         try {
             val outcome = installGate.acquireVerifiedApk(manifest) { stagingApk ->
+                val initialRoutes = GitHubUpdatePolicy.buildDownloadRouteOrder(
+                    preferred = activeRoute,
+                    cachedProxy = prefs.lastWorkingUpdateProxy(),
+                    extraProxies = lastDiscoveredProxies,
+                )
                 var lastDownloadError: Throwable? = null
                 var downloadedOk = false
-                for (candidate in candidates) {
-                    if (!isAttemptCurrentAndUncancelled(myAttempt)) throw CancellationException("下载已取消")
-                    stagingApk.delete()
-                    _state.value = AppUpdateState.Downloading(manifest, 0L, manifest.sizeBytes, candidate.displayLabel)
-                    try {
-                        val req = buildGetRequest(candidate, manifest.apkKey, manifest)
-                        val call = client.newCall(req)
-                        activeCall.set(call)
-                        call.execute().use { resp ->
-                            if (resp.code == 404) {
-                                // 直连 GitHub 或私有 S3 返回 404 说明该版本包确已下线；第三方镜像 404 则切换下一镜像重试
-                                if (candidate is UpdateChannel.GitHub && candidate.route is GitHubRoute.Proxy) {
-                                    throw IOException("镜像未同步该安装包（HTTP 404）")
-                                }
-                                throw StaleApkNotFoundException()
-                            }
-                            if (!resp.isSuccessful) {
-                                throw IOException("下载安装包失败（HTTP ${resp.code}）")
-                            }
-                            val body = resp.body
-                            val total = body.contentLength().takeIf { it > 0L } ?: manifest.sizeBytes
-                            var downloaded = 0L
-                            var lastEmit = 0L
-                            val buf = ByteArray(16 * 1024)
+                val triedProxyPrefixes = LinkedHashSet<String>()
 
-                            body.byteStream().use { ins ->
-                                FileOutputStream(stagingApk).use { out ->
-                                    while (true) {
-                                        coroutineContext.ensureActive()
-                                        if (!isAttemptCurrentAndUncancelled(myAttempt)) {
-                                            throw CancellationException("下载已取消")
-                                        }
-                                        val n = ins.read(buf)
-                                        if (n <= 0) break
-                                        out.write(buf, 0, n)
-                                        downloaded += n
-                                        val now = System.currentTimeMillis()
-                                        if (now - lastEmit >= 120L || (total > 0L && downloaded >= total)) {
-                                            lastEmit = now
-                                            if (isAttemptCurrentAndUncancelled(myAttempt)) {
-                                                _state.value = AppUpdateState.Downloading(
-                                                    manifest = manifest,
-                                                    downloadedBytes = downloaded,
-                                                    totalBytes = total,
-                                                    routeLabel = candidate.displayLabel,
-                                                )
-                                            }
-                                        }
-                                    }
-                                    out.flush()
-                                }
-                            }
+                for (route in initialRoutes) {
+                    if (route is GitHubRoute.Proxy) triedProxyPrefixes.add(route.prefix)
+                    try {
+                        tryDownloadRoute(githubRepo, route, manifest, stagingApk, myAttempt)
+                        activeRoute = route
+                        if (route is GitHubRoute.Proxy) {
+                            prefs.setLastWorkingUpdateProxy(route.prefix)
                         }
-                        if (candidate is UpdateChannel.GitHub && candidate.route is GitHubRoute.Proxy) {
-                            val actualSha = runCatching { S3SigV4.sha256Hex(stagingApk) }.getOrDefault("")
-                            if (!actualSha.equals(manifest.sha256.trim(), ignoreCase = true)) {
-                                throw IOException("镜像返回安装包校验不匹配，切换下一线路")
-                            }
-                            prefs.setLastWorkingUpdateProxy(candidate.route.prefix)
-                        }
-                        activeChannel = candidate
                         downloadedOk = true
                         break
                     } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: StaleApkNotFoundException) {
                         throw e
                     } catch (t: Throwable) {
                         stagingApk.delete()
                         lastDownloadError = t
                     }
                 }
+
+                // 已知线路全失败时，通过 jsDelivr 刷新一次远端镜像表并尝试新增线路
+                if (!downloadedOk && isAttemptCurrentAndUncancelled(myAttempt)) {
+                    val freshProxies = createProber(githubRepo).fetchRemoteMirrorProxies(excludeProxies = triedProxyPrefixes)
+                    if (freshProxies.isNotEmpty()) {
+                        lastDiscoveredProxies = (freshProxies + lastDiscoveredProxies).distinct()
+                            .take(GitHubUpdatePolicy.MAX_REMOTE_PROXIES)
+                        for (prefix in freshProxies) {
+                            val route = GitHubRoute.Proxy(prefix)
+                            try {
+                                tryDownloadRoute(githubRepo, route, manifest, stagingApk, myAttempt)
+                                activeRoute = route
+                                prefs.setLastWorkingUpdateProxy(prefix)
+                                downloadedOk = true
+                                break
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (t: Throwable) {
+                                stagingApk.delete()
+                                lastDownloadError = t
+                            }
+                        }
+                    }
+                }
+
                 if (!downloadedOk) {
-                    throw lastDownloadError ?: IOException("下载失败，请检查网络后重试")
+                    throw lastDownloadError ?: IOException("所有下载线路均失败，请检查网络后重试")
                 }
             }
             coroutineContext.ensureActive()
-            if (!isAttemptCurrentAndUncancelled(myAttempt)) {
-                _state.value = AppUpdateState.Idle
-                return@withContext
-            }
-            when (outcome) {
-                is ApkGateOutcome.Ready -> _state.value = AppUpdateState.ReadyToInstall(manifest, outcome.apkFile)
-                is ApkGateOutcome.Rejected -> _state.value = AppUpdateState.Error(outcome.message, manifest)
-            }
-        } catch (_: StaleApkNotFoundException) {
-            if (!isAttemptCurrentAndUncancelled(myAttempt)) {
-                _state.value = AppUpdateState.Idle
-                return@withContext
-            }
-            _state.value = AppUpdateState.Idle
-            val refreshed = checkForUpdate(manual = true)
-            if (refreshed !is AppUpdateCheckOutcome.UpdateAvailable && isAttemptCurrentAndUncancelled(myAttempt)) {
-                _state.value = AppUpdateState.Error("该版本安装包已过期清理，请稍后重新检查更新", manifest)
+            synchronized(stateLock) {
+                if (!isAttemptCurrentAndUncancelled(myAttempt)) {
+                    if (myAttempt == downloadAttemptSeq.get()) {
+                        _state.value = AppUpdateState.Idle
+                    }
+                    return@withContext
+                }
+                when (outcome) {
+                    is ApkGateOutcome.Ready -> _state.value = AppUpdateState.ReadyToInstall(manifest, outcome.apkFile)
+                    is ApkGateOutcome.Rejected -> _state.value = AppUpdateState.Error(outcome.message, manifest)
+                }
             }
         } catch (t: CancellationException) {
-            _state.value = AppUpdateState.Idle
+            synchronized(stateLock) {
+                if (myAttempt == downloadAttemptSeq.get()) {
+                    _state.value = AppUpdateState.Idle
+                }
+            }
             throw t
         } catch (t: Throwable) {
-            if (isAttemptCurrentAndUncancelled(myAttempt)) {
-                _state.value = AppUpdateState.Error(t.message ?: "下载失败，请检查网络后重试", manifest)
-            } else {
-                _state.value = AppUpdateState.Idle
+            synchronized(stateLock) {
+                if (isAttemptCurrentAndUncancelled(myAttempt)) {
+                    _state.value = AppUpdateState.Error(t.message ?: "下载失败，请检查网络后重试", manifest)
+                } else if (myAttempt == downloadAttemptSeq.get()) {
+                    _state.value = AppUpdateState.Idle
+                }
             }
         } finally {
             if (activeDownloadJob == coroutineContext[Job]) {
@@ -912,10 +873,12 @@ class AppUpdateManager(
     }
 
     fun cancelDownload() {
-        cancelledAttemptWatermark.set(downloadAttemptSeq.get())
-        activeCall.getAndSet(null)?.cancel()
-        activeDownloadJob?.cancel()
-        _state.value = AppUpdateState.Idle
+        synchronized(stateLock) {
+            cancelledAttemptWatermark.set(downloadAttemptSeq.get())
+            activeCall.getAndSet(null)?.cancel()
+            activeDownloadJob?.cancel()
+            _state.value = AppUpdateState.Idle
+        }
     }
 
     fun ignoreVersion(versionCode: Int) {

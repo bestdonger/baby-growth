@@ -32,7 +32,7 @@ class AppContainer(context: Context) {
     val backupManager = BackupManager(context, db, photoStore, prefs)
     val webDavConfigStore = WebDavConfigStore(context)
     val webDavSync = WebDavSyncManager(context, webDavConfigStore, backupManager)
-    val appUpdateManager = AppUpdateManager(context, webDavConfigStore, prefs)
+    val appUpdateManager = AppUpdateManager(context, prefs)
 }
 
 class BabyApp : Application() {

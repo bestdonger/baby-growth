@@ -4,6 +4,7 @@ import com.family.babygrowth.data.update.AppReleaseManifest
 import com.family.babygrowth.data.update.GitHubRoute
 import com.family.babygrowth.data.update.GitHubUpdatePolicy
 import com.family.babygrowth.data.update.GitHubUpdateProber
+import com.family.babygrowth.data.update.ManifestSignatureVerifier
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -13,6 +14,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 
 class GitHubUpdateRouterTest {
@@ -195,5 +199,68 @@ class GitHubUpdateRouterTest {
             ),
             routes,
         )
+    }
+
+    @Test
+    fun manifestSignatureVerifier_acceptsValidSignatureAndRejectsTampering() {
+        val kpg = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }
+        val trustedPair = kpg.generateKeyPair()
+        val otherPair = kpg.generateKeyPair()
+
+        val unsigned = AppReleaseManifest(
+            versionCode = 27,
+            versionName = "4.4",
+            apkKey = "releases/baby-growth-v4.4-c27.apk",
+            sha256 = validSha,
+            sizeBytes = 17_000_000L,
+            releaseNotes = "测试签名",
+            publishedAt = 1796300000000L,
+            tagName = "v4.4",
+        )
+        val sig = Signature.getInstance("SHA256withRSA").apply {
+            initSign(trustedPair.private)
+            update(ManifestSignatureVerifier.canonicalPayload(unsigned).toByteArray(Charsets.UTF_8))
+        }.sign()
+        val signed = unsigned.copy(manifestSignature = Base64.getEncoder().encodeToString(sig))
+
+        assertTrue(ManifestSignatureVerifier.verify(signed, listOf(trustedPair.public)))
+        assertFalse(ManifestSignatureVerifier.verify(unsigned, listOf(trustedPair.public)))
+        assertFalse(ManifestSignatureVerifier.verify(signed, listOf(otherPair.public)))
+        assertFalse(ManifestSignatureVerifier.verify(signed.copy(versionCode = 28), listOf(trustedPair.public)))
+        assertFalse(ManifestSignatureVerifier.verify(signed.copy(sha256 = "f".repeat(64)), listOf(trustedPair.public)))
+        assertFalse(ManifestSignatureVerifier.verify(signed.copy(tagName = "v4.5"), listOf(trustedPair.public)))
+        assertFalse(ManifestSignatureVerifier.verify(signed.copy(releaseNotes = "恶意篡改文案"), listOf(trustedPair.public)))
+    }
+
+    @Test
+    fun probeManifest_rejectsDowngradedStaleMirrorAndWaitsForFreshCdn() = runBlocking {
+        val prober = GitHubUpdateProber(
+            repo = "bestdonger/baby-growth",
+            builtInProxies = listOf("https://stale.example.com/"),
+            mirrorListUrls = listOf(
+                "https://cdn.jsdelivr.net/gh/bestdonger/baby-growth@master/docs/update-mirrors.json",
+                "https://fastly.jsdelivr.net/gh/bestdonger/baby-growth@master/docs/update-mirrors.json",
+            ),
+            fetchText = { url, _ ->
+                when {
+                    url.startsWith("https://github.com/") -> throw IOException("timeout")
+                    url.startsWith("https://stale.example.com/") -> validManifestJson(versionCode = 25, versionName = "4.2", tagName = "v4.2")
+                    // Fast CDN returns only already-tried proxy -> must NOT cancel fastly CDN!
+                    url.startsWith("https://cdn.jsdelivr.net/") ->
+                        """{"version":1,"proxies":["https://stale.example.com/"]}"""
+                    url.startsWith("https://fastly.jsdelivr.net/") -> {
+                        delay(30)
+                        """{"version":1,"proxies":["https://fresh2.example.com/"]}"""
+                    }
+                    url.startsWith("https://fresh2.example.com/") -> validManifestJson(versionCode = 27, versionName = "4.4", tagName = "v4.4")
+                    else -> null
+                }
+            },
+        )
+
+        val result = prober.probeManifest(cachedProxy = null, minAllowedVersionCode = 26)
+        assertNotNull(result)
+        assertEquals(GitHubRoute.Proxy("https://fresh2.example.com/"), result!!.route)
+        assertEquals(27, result.manifest.versionCode)
     }
 }
