@@ -19,9 +19,14 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
@@ -57,6 +62,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -111,6 +117,7 @@ import com.family.babygrowth.ui.child.ChildFormDialogContent
 import com.family.babygrowth.ui.components.BabyAvatar
 import com.family.babygrowth.ui.components.FamilyIdentityPickerSheet
 import com.family.babygrowth.ui.components.FamilyMemberAvatar
+import com.family.babygrowth.ui.components.LocalFloatingDockPadding
 import com.family.babygrowth.ui.theme.AppTheme
 import com.family.babygrowth.ui.theme.ThemePalettes
 import com.family.babygrowth.ui.vaccine.VaccineOptionsSheet
@@ -266,9 +273,16 @@ fun MeScreen(
         }
     }
 
+    val dockPadding = LocalFloatingDockPadding.current
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbar) },
+        contentWindowInsets = if (dockPadding > 0.dp) {
+            ScaffoldDefaults.contentWindowInsets.exclude(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
+        } else {
+            ScaffoldDefaults.contentWindowInsets
+        },
+        snackbarHost = { SnackbarHost(snackbar, modifier = Modifier.padding(bottom = dockPadding)) },
         topBar = {
             TopAppBar(
                 title = { Text("我的") },
@@ -277,7 +291,7 @@ fun MeScreen(
         },
     ) { innerPadding ->
         LazyColumn(
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 32.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp + dockPadding),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.fillMaxSize().padding(innerPadding),
         ) {

@@ -147,4 +147,24 @@ object JournalIcons {
             }
         }.build()
     }
+
+    val PlayFilled: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "JournalPlayFilled",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                fill = SolidColor(Color.Black),
+                stroke = null,
+            ) {
+                moveTo(8.5f, 6.2f)
+                lineTo(18.2f, 12f)
+                lineTo(8.5f, 17.8f)
+                close()
+            }
+        }.build()
+    }
 }

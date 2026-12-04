@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -38,7 +39,6 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarDuration
@@ -67,21 +67,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.IntrinsicMeasurable
-import androidx.compose.ui.layout.IntrinsicMeasureScope
-import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.layout.Measurable
-import androidx.compose.ui.layout.MeasurePolicy
-import androidx.compose.ui.layout.MeasureResult
-import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -106,20 +100,26 @@ import com.family.babygrowth.data.sync.SyncFreshnessTone
 import com.family.babygrowth.data.vaccine.DoseStatus
 import com.family.babygrowth.data.vaccine.VaccineScheduler
 import com.family.babygrowth.ui.care.CareAddSheet
+import com.family.babygrowth.ui.components.AmbientTopWash
 import com.family.babygrowth.ui.components.AppIcons
+import com.family.babygrowth.ui.components.AppRadius
 import com.family.babygrowth.ui.components.BabyAvatar
 import com.family.babygrowth.ui.components.FamilyIdentityPickerSheet
 import com.family.babygrowth.ui.components.FamilyIdentitySwitcherChip
+import com.family.babygrowth.ui.components.HairlineRule
+import com.family.babygrowth.ui.components.JournalIcons
+import com.family.babygrowth.ui.components.LocalFloatingDockPadding
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.components.rememberCurrentDate
+import com.family.babygrowth.ui.components.specularTopRim
 import com.family.babygrowth.ui.components.startOfDayMillis
 import com.family.babygrowth.ui.theme.AppTheme
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(
     container: AppContainer,
@@ -335,49 +335,184 @@ fun HomeScreen(
     val activeMember by container.repo.activeFamilyMember.collectAsState(initial = null)
     var showIdentityPicker by remember { mutableStateOf(false) }
 
-    val cardBorder = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+    val dockPadding = LocalFloatingDockPadding.current
+    val homeCfg = LocalConfiguration.current
+    val homeDensity = LocalDensity.current
+    val homeWindowWidthDp = with(homeDensity) { LocalWindowInfo.current.containerSize.width.toDp().value }
+    val wrapHomeHeader = homeWindowWidthDp < 360f || homeCfg.fontScale >= 1.25f
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .statusBarsPadding(),
+            .background(MaterialTheme.colorScheme.background),
     ) {
+        AmbientTopWash()
+
         LazyColumn(
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 36.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 24.dp + dockPadding),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding(),
         ) {
             item(key = "top_identity_bar") {
-                Row(
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = "宝宝成长记",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onBackground,
-                        maxLines = 1,
-                    )
-                    FamilyIdentitySwitcherChip(
-                        activeMember = activeMember,
-                        photoStore = container.photoStore,
-                        onClick = { showIdentityPicker = true },
-                    )
+                val syncChipClick: () -> Unit = {
+                    when {
+                        syncFreshness.opensConfig -> onOpenCloudSync()
+                        syncFreshness.canTapRefresh -> {
+                            scope.launch {
+                                container.webDavSync.syncNow(isBackgroundAuto = false)
+                            }
+                        }
+                    }
+                }
+                if (wrapHomeHeader) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "宝宝成长记",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 2,
+                                softWrap = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                        .clickable(onClick = onToggleTheme),
+                                ) {
+                                    Icon(
+                                        imageVector = if (isDarkTheme) AppIcons.Sun else AppIcons.SleepMoon,
+                                        contentDescription = if (isDarkTheme) "切换浅色模式" else "切换深色模式",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                        .clickable(onClick = onOpenShareCard),
+                                ) {
+                                    Icon(
+                                        imageVector = AppIcons.ShareCard,
+                                        contentDescription = "生成纪念卡",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            SyncFreshnessHeaderChip(
+                                display = syncFreshness,
+                                onClick = syncChipClick,
+                            )
+                            FamilyIdentitySwitcherChip(
+                                activeMember = activeMember,
+                                photoStore = container.photoStore,
+                                onClick = { showIdentityPicker = true },
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = "宝宝成长记",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            SyncFreshnessHeaderChip(
+                                display = syncFreshness,
+                                onClick = syncChipClick,
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                    .clickable(onClick = onToggleTheme),
+                            ) {
+                                Icon(
+                                    imageVector = if (isDarkTheme) AppIcons.Sun else AppIcons.SleepMoon,
+                                    contentDescription = if (isDarkTheme) "切换浅色模式" else "切换深色模式",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                    .clickable(onClick = onOpenShareCard),
+                            ) {
+                                Icon(
+                                    imageVector = AppIcons.ShareCard,
+                                    contentDescription = "生成纪念卡",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                            FamilyIdentitySwitcherChip(
+                                activeMember = activeMember,
+                                photoStore = container.photoStore,
+                                onClick = { showIdentityPicker = true },
+                            )
+                        }
+                    }
                 }
             }
 
-            // 1. 宝宝暖萌 Hero 卡片
+            // 1. 紧凑流光画册封面（T1 主琉璃材质）
             item(key = "hero") {
                 BabyHeroCard(
                     child = child,
                     allChildren = allChildren,
                     daysOld = daysOld,
                     photoStore = container.photoStore,
-                    isDarkTheme = isDarkTheme,
-                    onToggleTheme = onToggleTheme,
                     weightText = latestWeight?.weightKg?.let { w ->
                         val p = weightTable?.assess(child.gender, (latestWeight.day - child.birthDay).toInt(), w)?.shortLabel()
                         "${"%.2f".format(w)} kg" + (p?.let { " · $it" } ?: "")
@@ -393,7 +528,6 @@ fun HomeScreen(
                     },
                     onSelectChild = onSelectChild,
                     onOpenGrowth = onOpenGrowth,
-                    onOpenShareCard = onOpenShareCard,
                 )
             }
 
@@ -409,303 +543,343 @@ fun HomeScreen(
                 }
             }
 
-            // 2. 今日照护主舞台（同步新鲜度 + 统一睡眠计时 + 可点击三格今日总结 + 极简母乳左/右快记 + 底部直达完整明细）
+            // 2. 去卡片汤「今日照护」主舞台（紧凑三格大数字 + T3 唯一主按钮推荐侧）
             item(key = "care") {
-                Card(
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = cardBorder,
-                    elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "今日照护",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onBackground,
+                        )
                         Row(
-                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(AppRadius.Pill))
+                                .clickable { onOpenCare(null) }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
                         ) {
-                            Text("今日照护", style = MaterialTheme.typography.titleMedium)
-                            SyncFreshnessHeaderChip(
-                                display = syncFreshness,
-                                onClick = {
-                                    when {
-                                        syncFreshness.opensConfig -> onOpenCloudSync()
-                                        syncFreshness.canTapRefresh -> {
-                                            scope.launch {
-                                                container.webDavSync.syncNow(isBackgroundAuto = false)
-                                            }
+                            Text(
+                                text = "完整手账",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = sem.stamp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Icon(
+                                imageVector = JournalIcons.ChevronRight,
+                                contentDescription = null,
+                                tint = sem.stamp,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
+                    }
+
+                    // 睡眠进行中时保留显眼的结束计时条
+                    when (val mode = sleepPresentation.mode) {
+                        is HomeSleepBannerMode.SingleActive -> {
+                            ActiveTimerBanner(
+                                timer = mode.timer,
+                                elapsedMillis = mode.elapsedMillis,
+                                onStop = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    val timerId = mode.timer.id
+                                    scope.launch {
+                                        val ended = container.repo.stopActiveSleepTimer(timerId, System.currentTimeMillis())
+                                        if (ended?.end != null) {
+                                            val mins = ((ended.end - ended.start) / 60_000L).coerceAtLeast(1)
+                                            snackbarHostState.showSnackbar("宝宝醒啦，本次睡了 ${Formatters.durationMinutes(mins)}")
+                                        } else {
+                                            snackbarHostState.showSnackbar("该计时已更新")
                                         }
                                     }
                                 },
                             )
                         }
-
-                        // 睡眠进行中时保留显眼的结束计时条；下方始终展示全天候交接条（跨午夜、熟睡期均不遮挡上次喂奶与尿布）
-                        when (val mode = sleepPresentation.mode) {
-                            is HomeSleepBannerMode.SingleActive -> {
-                                ActiveTimerBanner(
-                                    timer = mode.timer,
-                                    elapsedMillis = mode.elapsedMillis,
-                                    onStop = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        val timerId = mode.timer.id
-                                        scope.launch {
-                                            val ended = container.repo.stopActiveSleepTimer(timerId, System.currentTimeMillis())
-                                            if (ended?.end != null) {
-                                                val mins = ((ended.end - ended.start) / 60_000L).coerceAtLeast(1)
-                                                snackbarHostState.showSnackbar("宝宝醒啦，本次睡了 ${Formatters.durationMinutes(mins)}")
-                                            } else {
-                                                snackbarHostState.showSnackbar("该计时已更新")
-                                            }
-                                        }
-                                    },
-                                )
-                            }
-                            is HomeSleepBannerMode.MultipleActive -> {
-                                MultipleActiveTimersBanner(
-                                    count = mode.count,
-                                    onOpenCare = { onOpenCare(com.family.babygrowth.ui.care.CARE_ACTION_FILTER_SLEEP) },
-                                )
-                            }
-                            HomeSleepBannerMode.Loading, HomeSleepBannerMode.LastFeed -> Unit
-                        }
-
-                        val activeSleepsForChild = remember(rawActiveSleeps, child.id) {
-                            rawActiveSleeps.orEmpty().filter { it.childId == child.id && it.end == null }
-                        }
-                        val handover = remember(latestMilk, activeSleepsForChild, latestCompletedSleep, latestDiaper, nowMillis) {
-                            CareQuickHelper.buildHomeHandover(
-                                latestMilk = latestMilk,
-                                activeSleeps = activeSleepsForChild,
-                                latestCompletedSleep = latestCompletedSleep,
-                                latestDiaper = latestDiaper,
-                                nowMillis = nowMillis,
+                        is HomeSleepBannerMode.MultipleActive -> {
+                            MultipleActiveTimersBanner(
+                                count = mode.count,
+                                onOpenCare = { onOpenCare(com.family.babygrowth.ui.care.CARE_ACTION_FILTER_SLEEP) },
                             )
                         }
-                        HomeHandoverStrip(
-                            snapshot = handover,
-                            isSleeping = activeSleepsForChild.isNotEmpty(),
-                            onClickMilk = {
-                                if (latestMilk != null) {
-                                    inspectingHandoverLog = "最近一次喂奶" to latestMilk
-                                } else {
-                                    editingCareLog = null
-                                    quickCareSheetKind = CareKind.FORMULA
-                                }
-                            },
-                            onClickSleep = {
-                                if (activeSleepsForChild.isNotEmpty()) {
-                                    onOpenCare(com.family.babygrowth.ui.care.CARE_ACTION_FILTER_SLEEP)
-                                } else if (latestCompletedSleep != null) {
-                                    inspectingHandoverLog = "最近一次睡眠" to latestCompletedSleep
-                                } else {
-                                    editingCareLog = null
-                                    quickCareSheetKind = CareKind.SLEEP
-                                }
-                            },
-                            onClickDiaper = {
-                                if (latestDiaper != null) {
-                                    inspectingHandoverLog = "最近一次换尿布" to latestDiaper
-                                } else {
-                                    editingCareLog = null
-                                    quickCareSheetKind = CareKind.DIAPER
-                                }
+                        HomeSleepBannerMode.Loading, HomeSleepBannerMode.LastFeed -> Unit
+                    }
+
+                    val activeSleepsForChild = remember(rawActiveSleeps, child.id) {
+                        rawActiveSleeps.orEmpty().filter { it.childId == child.id && it.end == null }
+                    }
+                    val handover = remember(latestMilk, activeSleepsForChild, latestCompletedSleep, latestDiaper, nowMillis) {
+                        CareQuickHelper.buildHomeHandover(
+                            latestMilk = latestMilk,
+                            activeSleeps = activeSleepsForChild,
+                            latestCompletedSleep = latestCompletedSleep,
+                            latestDiaper = latestDiaper,
+                            nowMillis = nowMillis,
+                        )
+                    }
+
+                    // 紧凑比例三格今日总结（T4 纯净哑光语义浅底，聚焦今日明细不截断）
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Max),
+                    ) {
+                        val milkSub = listOfNotNull(
+                            if (breastCount > 0) "母乳${breastCount}次" else null,
+                            if (milkMl > 0) "${milkMl}ml" else null,
+                        ).joinToString(" · ").ifBlank { "今日累计" }
+                        val sleepSub = CareQuickHelper.formatSleepCaption(sleepSessionCount)
+                        val diaperSub = if (todayDiapers.isEmpty()) "今日累计" else "嘘$wetCount · 便$dirtyCount"
+
+                        CareMetricTile(
+                            icon = AppIcons.MilkBottle,
+                            label = "喂奶",
+                            value = "${milkCount}次",
+                            caption = milkSub,
+                            accent = sem.accentMilk,
+                            containerBg = sem.accentMilkBg,
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                            onClick = {
+                                editingCareLog = null
+                                quickCareSheetKind = CareKind.FORMULA
                             },
                         )
+                        CareMetricTile(
+                            icon = AppIcons.SleepMoon,
+                            label = "睡眠",
+                            value = Formatters.durationMinutes(sleepMins),
+                            caption = sleepSub,
+                            accent = sem.accentSleep,
+                            containerBg = sem.accentSleepBg,
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                            onClick = {
+                                editingCareLog = null
+                                quickCareSheetKind = CareKind.SLEEP
+                            },
+                        )
+                        CareMetricTile(
+                            icon = AppIcons.Diaper,
+                            label = "尿布",
+                            value = "${todayDiapers.size}次",
+                            caption = diaperSub,
+                            accent = sem.accentDiaper,
+                            containerBg = sem.accentDiaperBg,
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                            onClick = {
+                                editingCareLog = null
+                                quickCareSheetKind = CareKind.DIAPER
+                            },
+                        )
+                    }
 
-                        // 三格今日总结（喂奶 / 睡眠 / 尿布，均可点击弹出对应记录弹窗）
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Max),
-                        ) {
-                            CareMetricTile(
-                                icon = AppIcons.MilkBottle,
-                                label = "喂奶",
-                                value = "${milkCount}次",
-                                captionContent = { MilkMetricCaption(breastCount = breastCount, milkMl = milkMl) },
-                                accent = sem.accentMilk,
-                                containerBg = sem.accentMilkBg,
-                                modifier = Modifier.weight(1f).fillMaxHeight(),
-                                onClick = {
-                                    editingCareLog = null
-                                    quickCareSheetKind = CareKind.FORMULA
-                                },
-                            )
-                            CareMetricTile(
-                                icon = AppIcons.SleepMoon,
-                                label = "睡眠",
-                                value = Formatters.durationMinutes(sleepMins),
-                                caption = CareQuickHelper.formatSleepCaption(sleepSessionCount),
-                                accent = sem.accentSleep,
-                                containerBg = sem.accentSleepBg,
-                                modifier = Modifier.weight(1f).fillMaxHeight(),
-                                onClick = {
-                                    editingCareLog = null
-                                    quickCareSheetKind = CareKind.SLEEP
-                                },
-                            )
-                            CareMetricTile(
-                                icon = AppIcons.Diaper,
-                                label = "尿布",
-                                value = "${todayDiapers.size}次",
-                                caption = if (todayDiapers.isEmpty()) "今日累计" else "嘘${wetCount} · 便${dirtyCount}",
-                                accent = sem.accentDiaper,
-                                containerBg = sem.accentDiaperBg,
-                                modifier = Modifier.weight(1f).fillMaxHeight(),
-                                onClick = {
-                                    editingCareLog = null
-                                    quickCareSheetKind = CareKind.DIAPER
-                                },
-                            )
-                        }
-
-                        // 快捷方式：仅保留母乳左 / 母乳右（自动高亮推荐侧）
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    // 轻量单行交接微胶囊（点击直达最近一次记录详情/编辑弹窗，不抢主视觉）
+                    if (latestMilk != null || activeSleepsForChild.isNotEmpty() || latestCompletedSleep != null || latestDiaper != null) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            listOf("L" to "母乳左", "R" to "母乳右").forEach { (sideCode, baseLabel) ->
-                                val isRecommended = hasBreastHistory && nextBreastSide == sideCode
-                                val bg = if (isRecommended) sem.accentMilk else sem.accentMilkBg
-                                val fg = if (isRecommended) sem.onAccentMilk else sem.accentMilk
-                                Surface(
-                                    onClick = {
-                                        val now = System.currentTimeMillis()
-                                        quickLogCare(
-                                            log = CareLog(
-                                                childId = child.id,
-                                                kind = CareKind.BREAST,
-                                                start = now,
-                                                end = now,
-                                                side = sideCode,
-                                            ),
-                                            toastLabel = "$baseLabel（${Formatters.time(now)}）",
-                                        )
-                                    },
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = bg,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .sizeIn(minHeight = 48.dp),
+                            latestMilk?.let { milkLog ->
+                                val detailPart = handover.milkDetail.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                                HandoverQuickPill(
+                                    label = "上次奶 ${handover.milkElapsed}$detailPart",
+                                    accent = sem.accentMilk,
+                                    onClick = { inspectingHandoverLog = "最近一次喂奶" to milkLog },
+                                )
+                            }
+                            if (activeSleepsForChild.isNotEmpty()) {
+                                HandoverQuickPill(
+                                    label = "${handover.wakeLabel} ${handover.wakeElapsed}",
+                                    accent = sem.accentSleep,
+                                    onClick = { onOpenCare(com.family.babygrowth.ui.care.CARE_ACTION_FILTER_SLEEP) },
+                                )
+                            } else {
+                                latestCompletedSleep?.let { sleepLog ->
+                                    HandoverQuickPill(
+                                        label = "${handover.wakeLabel} ${handover.wakeElapsed}",
+                                        accent = sem.accentSleep,
+                                        onClick = { inspectingHandoverLog = "最近一次睡眠" to sleepLog },
+                                    )
+                                }
+                            }
+                            latestDiaper?.let { diaperLog ->
+                                val detailPart = handover.diaperDetail.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                                HandoverQuickPill(
+                                    label = "上次尿布 ${handover.diaperElapsed}$detailPart",
+                                    accent = sem.accentDiaper,
+                                    onClick = { inspectingHandoverLog = "最近一次尿布" to diaperLog },
+                                )
+                            }
+                        }
+                    }
+
+                    // 快捷母乳左 / 母乳右（推荐侧 T3 微渐变+短高光，另一侧 T4 哑光浅底）
+                    val stackRecommendLabel = homeCfg.fontScale >= 1.25f || homeWindowWidthDp < 360f
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        listOf("L" to "母乳左", "R" to "母乳右").forEach { (sideCode, baseLabel) ->
+                            val isRecommended = hasBreastHistory && nextBreastSide == sideCode
+                            val fg = if (isRecommended) sem.onAccentMilk else sem.accentMilk
+                            val pillShape = RoundedCornerShape(AppRadius.Pill)
+                            Surface(
+                                onClick = {
+                                    val now = System.currentTimeMillis()
+                                    quickLogCare(
+                                        log = CareLog(
+                                            childId = child.id,
+                                            kind = CareKind.BREAST,
+                                            start = now,
+                                            end = now,
+                                            side = sideCode,
+                                        ),
+                                        toastLabel = "$baseLabel（${Formatters.time(now)}）",
+                                    )
+                                },
+                                shape = pillShape,
+                                color = if (isRecommended) Color.Transparent else sem.accentMilkBg,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .sizeIn(minHeight = 46.dp)
+                                    .semantics(mergeDescendants = true) {
+                                        contentDescription = if (isRecommended) "$baseLabel，推荐这一侧" else baseLabel
+                                    }
+                                    .clip(pillShape)
+                                    .then(
+                                        if (isRecommended) {
+                                            Modifier
+                                                .background(Brush.verticalGradient(listOf(sem.milkTop, sem.milkBottom)))
+                                                .specularTopRim(sem.specular, alpha = 0.30f, insetHorizontal = 16.dp)
+                                        } else {
+                                            Modifier
+                                        }
+                                    ),
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 10.dp),
                                 ) {
-                                    Row(
-                                        horizontalArrangement = Arrangement.Center,
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(vertical = 12.dp, horizontal = 10.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = AppIcons.MilkBottle,
-                                            contentDescription = null,
-                                            tint = fg,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                        Spacer(Modifier.width(6.dp))
+                                    Icon(
+                                        imageVector = AppIcons.MilkBottle,
+                                        contentDescription = null,
+                                        tint = fg,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    if (isRecommended && stackRecommendLabel) {
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                            Text(
+                                                text = baseLabel,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = fg,
+                                                textAlign = TextAlign.Center,
+                                                maxLines = 2,
+                                                softWrap = true,
+                                            )
+                                            Text(
+                                                text = "推荐",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = fg,
+                                                textAlign = TextAlign.Center,
+                                                maxLines = 2,
+                                            )
+                                        }
+                                    } else {
                                         Text(
                                             text = if (isRecommended) "$baseLabel · 推荐" else baseLabel,
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.SemiBold,
                                             color = fg,
-                                            maxLines = 1,
+                                            textAlign = TextAlign.Center,
+                                            maxLines = 2,
                                         )
                                     }
                                 }
-                            }
-                        }
-
-                        // 底部整行直达完整明细（含 24h 节律、近 7 天趋势与全部历史记录）
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
-                        Surface(
-                            onClick = { onOpenCare(null) },
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(vertical = 9.dp),
-                            ) {
-                                Text(
-                                    text = "查看完整明细 ›",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.Medium,
-                                )
                             }
                         }
                     }
                 }
             }
 
-            // 3. 疫苗时间线摘要卡
+            // 3. 去卡片汤「下一针疫苗」细线行（T4 纯净纸墨）
             item(key = "vaccine") {
-                Card(
-                    onClick = { onOpenVaccine(false) },
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = cardBorder,
-                    elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HairlineRule()
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenVaccine(false) }
+                            .padding(vertical = 13.dp),
+                    ) {
                         Row(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.primaryContainer),
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Icon(
-                                        imageVector = AppIcons.VaccineShield,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(17.dp),
+                                    Text(
+                                        text = "下一针疫苗 · $doneVacCount/$totalVacCount",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
+                                    when {
+                                        overdueCount > 0 -> StatusBadge("待补录/补种 ${overdueCount} 剂", sem.statusOverdue, sem.statusOverdueBg)
+                                        nextDue != null && nextDue.status == DoseStatus.DUE_SOON -> StatusBadge("即将到期", sem.statusSoon, sem.statusSoonBg)
+                                        else -> StatusBadge("进度良好", sem.statusDone, sem.statusDoneBg)
+                                    }
                                 }
-                                Text("疫苗时间线", style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    "$doneVacCount/$totalVacCount",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                                if (nextDue != null) {
+                                    Text(
+                                        text = "${nextDue.vaccine.name}（第${nextDue.dose.n}/${nextDue.totalDoses}剂）",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                    )
+                                    val dueDesc = when {
+                                        nextDue.daysUntilDue < 0 -> "计划 ${Formatters.date(nextDue.plannedDate)}（已过 ${-nextDue.daysUntilDue} 天）"
+                                        nextDue.daysUntilDue == 0L -> "计划今天接种（${Formatters.date(nextDue.plannedDate)}）"
+                                        else -> "计划 ${Formatters.date(nextDue.plannedDate)}（还有 ${nextDue.daysUntilDue} 天）"
+                                    }
+                                    Text(
+                                        text = dueDesc,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (nextDue.daysUntilDue < 0) sem.statusOverdue else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                } else {
+                                    Text("当前计划内的疫苗均已完成！", style = MaterialTheme.typography.bodyMedium, color = sem.statusDone)
+                                }
                             }
-                            when {
-                                overdueCount > 0 -> StatusBadge("待补录/补种 ${overdueCount} 剂", sem.statusOverdue, sem.statusOverdueBg)
-                                nextDue != null && nextDue.status == DoseStatus.DUE_SOON -> StatusBadge("即将到期", sem.statusSoon, sem.statusSoonBg)
-                                else -> StatusBadge("进度良好", sem.statusDone, sem.statusDoneBg)
-                            }
-                        }
-
-                        if (nextDue != null) {
-                            Text(
-                                "${nextDue.vaccine.name}（第${nextDue.dose.n}/${nextDue.totalDoses}剂）",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
+                            Icon(
+                                imageVector = JournalIcons.ChevronRight,
+                                contentDescription = "查看疫苗时间线",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp),
                             )
-                            val dueDesc = when {
-                                nextDue.daysUntilDue < 0 -> "计划 ${Formatters.date(nextDue.plannedDate)}（已过 ${-nextDue.daysUntilDue} 天）"
-                                nextDue.daysUntilDue == 0L -> "计划今天接种（${Formatters.date(nextDue.plannedDate)}）"
-                                else -> "计划 ${Formatters.date(nextDue.plannedDate)}（还有 ${nextDue.daysUntilDue} 天）"
-                            }
-                            Text(
-                                dueDesc,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (nextDue.daysUntilDue < 0) sem.statusOverdue else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        } else {
-                            Text("当前计划内的疫苗均已完成！", style = MaterialTheme.typography.bodyMedium, color = sem.statusDone)
                         }
 
                         if (overdueCount >= 2) {
                             Surface(
                                 onClick = { onOpenVaccine(true) },
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(AppRadius.Control),
                                 color = sem.brandContainer,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
@@ -719,132 +893,177 @@ fun HomeScreen(
                                         style = MaterialTheme.typography.bodySmall,
                                         color = sem.onBrandContainer,
                                     )
-                                    Text(
-                                        "一键批量补录 ›",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = sem.brandText,
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            "一键批量补录",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = sem.brandText,
+                                        )
+                                        Icon(
+                                            imageVector = JournalIcons.ChevronRight,
+                                            contentDescription = null,
+                                            tint = sem.brandText,
+                                            modifier = Modifier.size(13.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
+                    HairlineRule()
                 }
             }
 
-            // 4. 最近成长日记（右上角内置「+ 写日记」，避免首页出现两张重复日记入口）
+            // 4. 最新成长手记（明信片装裱画框，矢量图标零 Emoji）
             item(key = "recent_diary") {
                 val latest = latestDiary
-                Card(
-                    onClick = { onOpenDiary(false) },
-                    shape = RoundedCornerShape(22.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth(),
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "最新手记",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onBackground,
+                        )
+                        Surface(
+                            onClick = { onOpenDiary(true) },
+                            shape = RoundedCornerShape(AppRadius.Pill),
+                            color = sem.brandContainer,
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(CircleShape)
-                                        .background(sem.brandContainer),
-                                ) {
-                                    Icon(
-                                        imageVector = AppIcons.DiaryBook,
-                                        contentDescription = null,
-                                        tint = sem.brandText,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                                Text(
-                                    text = "最近成长日记",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Surface(
-                                onClick = { onOpenDiary(true) },
-                                shape = RoundedCornerShape(999.dp),
-                                color = sem.brandContainer,
-                            ) {
-                                Text(
-                                    text = "+ 写日记",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = sem.brandText,
-                                    maxLines = 1,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                )
-                            }
-                        }
-                        if (latest == null) {
                             Text(
-                                "还没有记录，点右上角「+ 写日记」记录${child.name}的成长瞬间吧。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                text = "+ 写手记",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = sem.brandText,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
                             )
-                        } else {
-                            val (entry, photos, videos) = latest
-                            val leadThumbPath = photos.firstOrNull()?.path ?: videos.firstOrNull()?.posterPath?.takeIf { it.isNotBlank() }
-                            val isLeadVideo = photos.isEmpty() && videos.isNotEmpty()
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    if (!entry.milestone.isNullOrBlank()) {
-                                        StatusBadge("★ ${entry.milestone}", sem.brandText, sem.brandContainer)
-                                    }
-                                    val fallbackLabel = when {
-                                        photos.isNotEmpty() && videos.isNotEmpty() -> "共 ${photos.size} 张照片 · ${videos.size} 段视频"
-                                        videos.isNotEmpty() -> "共 ${videos.size} 段高清视频"
-                                        else -> "共 ${photos.size} 张照片"
-                                    }
-                                    Text(
-                                        entry.title.ifBlank { entry.content.ifBlank { fallbackLabel } },
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        Formatters.dateTime(entry.time),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                leadThumbPath?.let { p ->
-                                    container.photoStore.fileOfOrNull(p)?.let { f ->
-                                        Box(
-                                            modifier = Modifier
-                                                .size(58.dp)
-                                                .clip(RoundedCornerShape(14.dp)),
-                                        ) {
-                                            AsyncImage(
-                                                model = f,
-                                                contentDescription = if (isLeadVideo) "视频封面" else "日记缩略图",
-                                                contentScale = ContentScale.Crop,
-                                                modifier = Modifier.fillMaxSize(),
-                                            )
-                                            if (isLeadVideo) {
-                                                Box(
-                                                    contentAlignment = Alignment.Center,
-                                                    modifier = Modifier
-                                                        .fillMaxSize()
-                                                        .background(Color.Black.copy(alpha = 0.28f)),
-                                                ) {
-                                                    Text("▶", color = Color.White, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+
+                    Surface(
+                        onClick = { onOpenDiary(false) },
+                        shape = RoundedCornerShape(AppRadius.Card),
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Box(modifier = Modifier.padding(14.dp)) {
+                            if (latest == null) {
+                                Text(
+                                    "还没有记录，点右上角「+ 写手记」记录${child.name}的成长瞬间吧。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                val (entry, photos, videos) = latest
+                                val leadThumbPath = photos.firstOrNull()?.path ?: videos.firstOrNull()?.posterPath?.takeIf { it.isNotBlank() }
+                                val isLeadVideo = photos.isEmpty() && videos.isNotEmpty()
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    leadThumbPath?.let { p ->
+                                        container.photoStore.fileOfOrNull(p)?.let { f ->
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(66.dp)
+                                                    .clip(RoundedCornerShape(AppRadius.Control)),
+                                            ) {
+                                                AsyncImage(
+                                                    model = f,
+                                                    contentDescription = if (isLeadVideo) "视频封面" else "日记缩略图",
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.fillMaxSize(),
+                                                )
+                                                if (isLeadVideo) {
+                                                    Box(
+                                                        contentAlignment = Alignment.Center,
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .background(Color.Black.copy(alpha = 0.30f)),
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = JournalIcons.PlayFilled,
+                                                            contentDescription = null,
+                                                            tint = Color.White,
+                                                            modifier = Modifier.size(18.dp),
+                                                        )
+                                                    }
                                                 }
                                             }
+                                        }
+                                    }
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = Formatters.dateTime(entry.time),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            if (!entry.milestone.isNullOrBlank()) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(AppRadius.Pill),
+                                                    color = sem.stampBg,
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = JournalIcons.MilestoneStar,
+                                                            contentDescription = null,
+                                                            tint = sem.stamp,
+                                                            modifier = Modifier.size(10.dp),
+                                                        )
+                                                        Text(
+                                                            text = entry.milestone,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = sem.stamp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        val fallbackLabel = when {
+                                            photos.isNotEmpty() && videos.isNotEmpty() -> "共 ${photos.size} 张照片 · ${videos.size} 段视频"
+                                            videos.isNotEmpty() -> "共 ${videos.size} 段高清视频"
+                                            else -> "共 ${photos.size} 张照片"
+                                        }
+                                        Text(
+                                            text = entry.title.ifBlank { entry.content.ifBlank { fallbackLabel } },
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (entry.title.isNotBlank() && entry.content.isNotBlank()) {
+                                            Text(
+                                                text = entry.content,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
                                         }
                                     }
                                 }
@@ -855,12 +1074,12 @@ fun HomeScreen(
             }
         }
 
-        // 悬浮撤销提示条
+        // 悬浮撤销提示条（自动抬高到悬浮 Dock 上方）
         SnackbarHost(
             hostState = snackbarHostState,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(start = 14.dp, end = 14.dp, bottom = dockPadding + 6.dp),
         )
     }
 
@@ -984,8 +1203,6 @@ private fun BabyHeroCard(
     allChildren: List<Child>,
     daysOld: Long,
     photoStore: com.family.babygrowth.data.PhotoStore,
-    isDarkTheme: Boolean,
-    onToggleTheme: () -> Unit,
     weightText: String,
     weightDateLabel: String,
     heightText: String,
@@ -993,7 +1210,6 @@ private fun BabyHeroCard(
     onAvatarClick: () -> Unit,
     onSelectChild: (Long) -> Unit,
     onOpenGrowth: () -> Unit,
-    onOpenShareCard: () -> Unit,
 ) {
     var switcherExpanded by remember { mutableStateOf(false) }
     val sem = AppTheme.colors
@@ -1005,76 +1221,22 @@ private fun BabyHeroCard(
         colors = listOf(
             sem.heroGradientStart,
             sem.heroGradientEnd,
-        )
+        ),
     )
+    val heroShape = RoundedCornerShape(AppRadius.Hero)
 
-    val heroActions: @Composable () -> Unit = {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onToggleTheme),
-            ) {
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surface,
-                    modifier = Modifier.size(34.dp),
-                ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                        Icon(
-                            imageVector = if (isDarkTheme) AppIcons.Sun else AppIcons.SleepMoon,
-                            contentDescription = if (isDarkTheme) "切换浅色模式" else "切换深色模式",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(17.dp),
-                        )
-                    }
-                }
-            }
-
-            Surface(
-                onClick = onOpenShareCard,
-                shape = RoundedCornerShape(999.dp),
-                color = MaterialTheme.colorScheme.surface,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                ) {
-                    Icon(
-                        imageVector = AppIcons.ShareCard,
-                        contentDescription = "纪念卡",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        "纪念卡",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-        }
-    }
-
-    Card(
-        shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.Transparent),
-        border = BorderStroke(0.9.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
-        modifier = Modifier.fillMaxWidth(),
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(heroShape)
+            .background(gradient)
+            .specularTopRim(sem.specular, alpha = 0.40f, insetHorizontal = 16.dp),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(gradient)
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1083,21 +1245,21 @@ private fun BabyHeroCard(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(72.dp)
+                        .size(62.dp)
                         .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.55f))
-                        .padding(3.dp),
+                        .background(sem.specular.copy(alpha = 0.52f))
+                        .padding(2.5.dp),
                 ) {
                     BabyAvatar(
                         child = child,
                         photoStore = photoStore,
-                        sizeDp = 66,
+                        sizeDp = 57,
                         showCameraBadge = true,
                         onClick = onAvatarClick,
                     )
                 }
-                Spacer(Modifier.width(14.dp))
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Box {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -1108,8 +1270,9 @@ private fun BabyHeroCard(
                             Text(
                                 text = child.name,
                                 style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold,
                                 color = sem.heroOnBg,
-                                maxLines = 2,
+                                maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
                             )
@@ -1117,8 +1280,8 @@ private fun BabyHeroCard(
                                 Icon(
                                     Icons.Default.KeyboardArrowDown,
                                     contentDescription = "切换宝宝",
-                                    tint = sem.heroOnBg,
-                                    modifier = Modifier.size(20.dp),
+                                    tint = sem.heroMuted,
+                                    modifier = Modifier.size(18.dp),
                                 )
                             }
                         }
@@ -1140,139 +1303,110 @@ private fun BabyHeroCard(
                         }
                     }
                     Text(
-                        text = "${Formatters.ageText(child.birthDay)} · 第 ${daysOld + 1} 天",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = sem.heroOnBg,
-                    )
-                }
-
-                if (!compactHero) {
-                    heroActions()
-                }
-            }
-
-            if (compactHero) {
-                Row(
-                    horizontalArrangement = Arrangement.End,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    heroActions()
-                }
-            }
-
-            Surface(
-                onClick = onOpenGrowth,
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.78f),
-                border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(IntrinsicSize.Min)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                ) {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Row(
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("最新体重", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                            if (!compactHero) {
-                                Text(weightDateLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f), maxLines = 1)
-                            }
-                        }
-                        Text(
-                            weightText,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .padding(horizontal = 12.dp)
-                            .width(0.8.dp)
-                            .fillMaxHeight()
-                            .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
-                    )
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Row(
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("最新身长", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                            if (!compactHero) {
-                                Text(heightDateLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f), maxLines = 1)
-                            }
-                        }
-                        Text(
-                            heightText,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HeroStatPill(
-    label: String,
-    value: String,
-    dateTag: String,
-    modifier: Modifier = Modifier,
-    stackDateLine: Boolean = false,
-) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
-        modifier = modifier,
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            if (stackDateLine) {
-                Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                Text(
-                    dateTag,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            } else {
-                Row(
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                    Text(
-                        dateTag,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        text = "第 ${daysOld + 1} 天 · ${Formatters.ageText(child.birthDay)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = sem.heroMuted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
-            Text(value, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+
+            // 经 12 组 sRGB 对比度实测的半透明玻璃指标条（使用不透明 heroOnBg / heroMuted，对比 >= 6.06:1）
+            Surface(
+                onClick = onOpenGrowth,
+                shape = RoundedCornerShape(14.dp),
+                color = sem.heroGlassBg,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (compactHero) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("体重 · $weightDateLabel", style = MaterialTheme.typography.labelSmall, color = sem.heroMuted, maxLines = 1)
+                            Text(weightText, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = sem.heroOnBg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("身长 · $heightDateLabel", style = MaterialTheme.typography.labelSmall, color = sem.heroMuted, maxLines = 1)
+                            Text(heightText, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = sem.heroOnBg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = "体重 · $weightDateLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = sem.heroMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = weightText,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = sem.heroOnBg,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .padding(horizontal = 10.dp)
+                                .width(0.8.dp)
+                                .fillMaxHeight()
+                                .background(sem.heroMuted.copy(alpha = 0.28f)),
+                        )
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = "身长 · $heightDateLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = sem.heroMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = heightText,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = sem.heroOnBg,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Icon(
+                            imageVector = JournalIcons.ChevronRight,
+                            contentDescription = "查看生长曲线",
+                            tint = sem.heroMuted,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -1547,297 +1681,34 @@ private fun MultipleActiveTimersBanner(
 }
 
 @Composable
-private fun HomeHandoverStrip(
-    snapshot: CareQuickHelper.HomeHandoverSnapshot,
-    isSleeping: Boolean,
-    onClickMilk: () -> Unit,
-    onClickSleep: () -> Unit,
-    onClickDiaper: () -> Unit,
-) {
-    val sem = AppTheme.colors
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        HomeHandoverCell(
-            title = "上次喂奶",
-            primary = snapshot.milkElapsed,
-            detail = snapshot.milkDetail,
-            accent = sem.accentMilk,
-            onClick = onClickMilk,
-            modifier = Modifier.weight(1f),
-        )
-        HomeHandoverCell(
-            title = snapshot.wakeLabel,
-            primary = snapshot.wakeElapsed,
-            detail = snapshot.wakeDetail,
-            accent = if (isSleeping) MaterialTheme.colorScheme.primary else sem.accentSleep,
-            onClick = onClickSleep,
-            modifier = Modifier.weight(1f),
-        )
-        HomeHandoverCell(
-            title = "上次尿布",
-            primary = snapshot.diaperElapsed,
-            detail = snapshot.diaperDetail,
-            accent = sem.accentDiaper,
-            onClick = onClickDiaper,
-            modifier = Modifier.weight(1f),
-        )
-    }
-}
-
-@Composable
-private fun HomeHandoverCell(
-    title: String,
-    primary: String,
-    detail: String,
+private fun HandoverQuickPill(
+    label: String,
     accent: Color,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier,
 ) {
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(AppRadius.Pill),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = modifier,
+        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+        modifier = Modifier.defaultMinSize(minHeight = 36.dp),
     ) {
-        Column(
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 8.dp),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
         ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.labelSmall,
-                color = accent,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(accent),
             )
             Text(
-                text = primary,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = detail,
+                text = label,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-/**
- * 两段式微图标排版：单行能放下时左右并排居中，放不下时自动上下居中堆叠。
- * 测量与固有高度计算共享同一像素判定，避免 FlowRow + IntrinsicSize.Max 下的 1px 折行丢行问题。
- */
-@Composable
-private fun TwoPartCaptionLayout(
-    modifier: Modifier = Modifier,
-    horizontalGap: Dp = 6.dp,
-    verticalGap: Dp = 2.dp,
-    content: @Composable () -> Unit,
-) {
-    val policy = remember(horizontalGap, verticalGap) {
-        object : MeasurePolicy {
-            override fun MeasureScope.measure(
-                measurables: List<Measurable>,
-                constraints: Constraints,
-            ): MeasureResult {
-                if (measurables.size < 2) {
-                    val p = measurables.firstOrNull()?.measure(constraints.copy(minWidth = 0, minHeight = 0))
-                    val w = (p?.width ?: 0).coerceIn(constraints.minWidth, constraints.maxWidth)
-                    val h = (p?.height ?: 0).coerceIn(constraints.minHeight, constraints.maxHeight)
-                    return layout(w, h) { p?.placeRelative((w - p.width) / 2, (h - p.height) / 2) }
-                }
-                val hGap = horizontalGap.roundToPx()
-                val vGap = verticalGap.roundToPx()
-                val w0 = measurables[0].maxIntrinsicWidth(Constraints.Infinity)
-                val w1 = measurables[1].maxIntrinsicWidth(Constraints.Infinity)
-                val childConstraints = constraints.copy(minWidth = 0, minHeight = 0)
-                val singleRow = constraints.maxWidth == Constraints.Infinity || w0 + hGap + w1 <= constraints.maxWidth
-                val p0 = measurables[0].measure(childConstraints)
-                val p1 = measurables[1].measure(childConstraints)
-                if (singleRow) {
-                    val totalW = p0.width + hGap + p1.width
-                    val totalH = maxOf(p0.height, p1.height)
-                    val w = totalW.coerceIn(constraints.minWidth, constraints.maxWidth)
-                    val h = totalH.coerceIn(constraints.minHeight, constraints.maxHeight)
-                    val startX = ((w - totalW) / 2).coerceAtLeast(0)
-                    return layout(w, h) {
-                        p0.placeRelative(startX, (h - p0.height) / 2)
-                        p1.placeRelative(startX + p0.width + hGap, (h - p1.height) / 2)
-                    }
-                } else {
-                    val totalW = maxOf(p0.width, p1.width)
-                    val totalH = p0.height + vGap + p1.height
-                    val w = totalW.coerceIn(constraints.minWidth, constraints.maxWidth)
-                    val h = totalH.coerceIn(constraints.minHeight, constraints.maxHeight)
-                    val startY = ((h - totalH) / 2).coerceAtLeast(0)
-                    return layout(w, h) {
-                        p0.placeRelative(((w - p0.width) / 2).coerceAtLeast(0), startY)
-                        p1.placeRelative(((w - p1.width) / 2).coerceAtLeast(0), startY + p0.height + vGap)
-                    }
-                }
-            }
-
-            override fun IntrinsicMeasureScope.minIntrinsicWidth(
-                measurables: List<IntrinsicMeasurable>,
-                height: Int,
-            ): Int = measurables.maxOfOrNull { it.minIntrinsicWidth(height) } ?: 0
-
-            override fun IntrinsicMeasureScope.maxIntrinsicWidth(
-                measurables: List<IntrinsicMeasurable>,
-                height: Int,
-            ): Int {
-                if (measurables.isEmpty()) return 0
-                val hGap = horizontalGap.roundToPx()
-                return measurables.sumOf { it.maxIntrinsicWidth(height) } + hGap * (measurables.size - 1)
-            }
-
-            private fun IntrinsicMeasureScope.intrinsicHeightFor(
-                measurables: List<IntrinsicMeasurable>,
-                width: Int,
-                measureHeight: (IntrinsicMeasurable, Int) -> Int,
-            ): Int {
-                if (measurables.isEmpty()) return 0
-                if (measurables.size == 1) return measureHeight(measurables[0], width)
-                val hGap = horizontalGap.roundToPx()
-                val vGap = verticalGap.roundToPx()
-                val w0 = measurables[0].maxIntrinsicWidth(Constraints.Infinity)
-                val w1 = measurables[1].maxIntrinsicWidth(Constraints.Infinity)
-                return if (width == Constraints.Infinity || w0 + hGap + w1 <= width) {
-                    maxOf(measureHeight(measurables[0], width), measureHeight(measurables[1], width))
-                } else {
-                    measureHeight(measurables[0], width) + vGap + measureHeight(measurables[1], width)
-                }
-            }
-
-            override fun IntrinsicMeasureScope.minIntrinsicHeight(
-                measurables: List<IntrinsicMeasurable>,
-                width: Int,
-            ): Int = intrinsicHeightFor(measurables, width) { m, w -> m.minIntrinsicHeight(w) }
-
-            override fun IntrinsicMeasureScope.maxIntrinsicHeight(
-                measurables: List<IntrinsicMeasurable>,
-                width: Int,
-            ): Int = intrinsicHeightFor(measurables, width) { m, w -> m.maxIntrinsicHeight(w) }
-        }
-    }
-    Layout(content = content, modifier = modifier, measurePolicy = policy)
-}
-
-@Composable
-private fun MilkMetricCaption(
-    breastCount: Int,
-    milkMl: Int,
-) {
-    val sem = AppTheme.colors
-    val labelStyle = MaterialTheme.typography.labelSmall
-    val textColor = MaterialTheme.colorScheme.onSurfaceVariant
-    when {
-        breastCount > 0 && milkMl > 0 -> {
-            TwoPartCaptionLayout(
-                horizontalGap = 6.dp,
-                verticalGap = 2.dp,
-                modifier = Modifier.semantics(mergeDescendants = true) {
-                    contentDescription = "母乳${breastCount}次，奶粉${milkMl}毫升"
-                },
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Icon(
-                        imageVector = AppIcons.BreastFeed,
-                        contentDescription = null,
-                        tint = sem.accentMilk,
-                        modifier = Modifier.size(12.dp),
-                    )
-                    Text(
-                        text = "$breastCount",
-                        style = labelStyle,
-                        color = textColor,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Icon(
-                        imageVector = AppIcons.MilkBottle,
-                        contentDescription = null,
-                        tint = sem.accentMilk,
-                        modifier = Modifier.size(12.dp),
-                    )
-                    Text(
-                        text = "${milkMl}ml",
-                        style = labelStyle,
-                        color = textColor,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
-        breastCount > 0 -> {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                modifier = Modifier.semantics(mergeDescendants = true) {
-                    contentDescription = "母乳${breastCount}次"
-                },
-            ) {
-                Icon(
-                    imageVector = AppIcons.BreastFeed,
-                    contentDescription = null,
-                    tint = sem.accentMilk,
-                    modifier = Modifier.size(12.dp),
-                )
-                Text(
-                    text = "母乳 ${breastCount}次",
-                    style = labelStyle,
-                    color = textColor,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        milkMl > 0 -> {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                modifier = Modifier.semantics(mergeDescendants = true) {
-                    contentDescription = "奶粉${milkMl}毫升"
-                },
-            ) {
-                Icon(
-                    imageVector = AppIcons.MilkBottle,
-                    contentDescription = null,
-                    tint = sem.accentMilk,
-                    modifier = Modifier.size(12.dp),
-                )
-                Text(
-                    text = "${milkMl}ml",
-                    style = labelStyle,
-                    color = textColor,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        else -> {
-            Text(
-                text = "今日累计",
-                style = labelStyle,
-                color = textColor,
+                fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1855,41 +1726,58 @@ private fun CareMetricTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     caption: String = "",
-    captionContent: (@Composable () -> Unit)? = null,
 ) {
+    // T4 纯净哑光紧凑比例卡片（不拉高，总高约 82–86dp，大字号自动双行不截断）
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(AppRadius.Card),
         color = containerBg,
         modifier = modifier,
     ) {
         Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 11.dp),
+            horizontalAlignment = Alignment.Start,
+            verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 11.dp, vertical = 9.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                Icon(imageVector = icon, contentDescription = null, tint = accent, modifier = Modifier.size(16.dp))
-                Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.SemiBold)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = accent,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(14.dp),
+                )
             }
             Text(
                 text = value,
-                style = if (value.length > 5) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 2,
+                softWrap = true,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (captionContent != null) {
-                captionContent()
-            } else {
-                Text(
-                    text = caption,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+            Text(
+                text = caption,
+                style = MaterialTheme.typography.labelSmall,
+                color = accent,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                softWrap = true,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

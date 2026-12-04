@@ -36,6 +36,23 @@ data class AppSemanticColors(
     val heroGradientStart: Color,
     val heroGradientEnd: Color,
     val heroOnBg: Color,
+    val heroGlassBg: Color,
+    val heroMuted: Color,
+    // T3 主动作纵渐变与 T1/T2 悬浮 Dock 专属材质色（12 组均经 sRGB 对比度实测）
+    val primaryTop: Color,
+    val primaryBottom: Color,
+    val milkTop: Color,
+    val milkBottom: Color,
+    val dockBg: Color,
+    val dockFg: Color,
+    val dockActiveBg: Color,
+    val dockActiveFg: Color,
+    val dockBorder: Color,
+    val specular: Color,
+    val wash: Color,
+    val mutedInk: Color,
+    val stamp: Color,
+    val stampBg: Color,
     // 全局稳定医疗/接种状态色（均满足 WCAG 4.5:1 文本对比度）
     val statusDone: Color,
     val statusDoneBg: Color,
@@ -76,8 +93,8 @@ data class AppSemanticColors(
     val chartPointHalo: Color,
 )
 
-private val DefaultLightTheme = ThemePalettes.resolve(ThemePalette.PEACH, darkTheme = false)
-private val DefaultDarkTheme = ThemePalettes.resolve(ThemePalette.PEACH, darkTheme = true)
+private val DefaultLightTheme = ThemePalettes.resolve(ThemePalette.NORD, darkTheme = false)
+private val DefaultDarkTheme = ThemePalettes.resolve(ThemePalette.NORD, darkTheme = true)
 
 val LightSemanticColors: AppSemanticColors = DefaultLightTheme.semantic
 val DarkSemanticColors: AppSemanticColors = DefaultDarkTheme.semantic
@@ -94,12 +111,14 @@ object AppTheme {
 }
 
 private val AppTypography = Typography(
+    displaySmall = TextStyle(fontSize = 30.sp, fontWeight = FontWeight.Bold, lineHeight = 36.sp, fontFeatureSettings = "tnum"),
+    headlineMedium = TextStyle(fontSize = 24.sp, fontWeight = FontWeight.Bold, lineHeight = 30.sp, fontFeatureSettings = "tnum"),
     headlineSmall = TextStyle(fontSize = 22.sp, fontWeight = FontWeight.Bold, lineHeight = 28.sp, fontFeatureSettings = "tnum"),
     titleLarge = TextStyle(fontSize = 19.sp, fontWeight = FontWeight.SemiBold, lineHeight = 26.sp, fontFeatureSettings = "tnum"),
     titleMedium = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.SemiBold, lineHeight = 22.sp, fontFeatureSettings = "tnum"),
     titleSmall = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.Medium, lineHeight = 20.sp, fontFeatureSettings = "tnum"),
-    bodyLarge = TextStyle(fontSize = 15.sp, lineHeight = 22.sp),
-    bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 20.sp),
+    bodyLarge = TextStyle(fontSize = 15.sp, lineHeight = 23.sp),
+    bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 21.sp),
     bodySmall = TextStyle(fontSize = 12.sp, lineHeight = 16.sp, fontFeatureSettings = "tnum"),
     labelMedium = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, lineHeight = 16.sp, fontFeatureSettings = "tnum"),
     labelSmall = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Medium, lineHeight = 14.sp, fontFeatureSettings = "tnum"),
@@ -108,7 +127,7 @@ private val AppTypography = Typography(
 @Composable
 fun BabyGrowthTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    palette: ThemePalette = ThemePalette.PEACH,
+    palette: ThemePalette = ThemePalette.NORD,
     content: @Composable () -> Unit,
 ) {
     val resolved = ThemePalettes.resolve(palette = palette, darkTheme = darkTheme)

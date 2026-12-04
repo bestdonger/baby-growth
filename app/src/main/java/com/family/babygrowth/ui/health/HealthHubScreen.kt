@@ -1,20 +1,27 @@
 package com.family.babygrowth.ui.health
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.ui.unit.dp
+import com.family.babygrowth.ui.components.KeepsakeSegmentedTabs
+import com.family.babygrowth.ui.components.LocalFloatingDockPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -77,9 +84,16 @@ fun HealthHubScreen(
         }
     }
 
+    val dockPadding = LocalFloatingDockPadding.current
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbar) },
+        contentWindowInsets = if (dockPadding > 0.dp) {
+            ScaffoldDefaults.contentWindowInsets.exclude(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
+        } else {
+            ScaffoldDefaults.contentWindowInsets
+        },
+        snackbarHost = { SnackbarHost(snackbar, modifier = Modifier.padding(bottom = dockPadding)) },
         topBar = {
             TopAppBar(
                 title = {
@@ -97,20 +111,16 @@ fun HealthHubScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
+                .padding(innerPadding)
+                .padding(bottom = dockPadding),
         ) {
-            PrimaryTabRow(
-                selectedTabIndex = pagerState.currentPage,
-                containerColor = MaterialTheme.colorScheme.background,
-            ) {
-                HealthSubTab.entries.forEach { tab ->
-                    Tab(
-                        selected = pagerState.currentPage == tab.index,
-                        onClick = { scope.launch { pagerState.animateScrollToPage(tab.index) } },
-                        text = { Text(tab.label) },
-                    )
-                }
-            }
+            KeepsakeSegmentedTabs(
+                labels = HealthSubTab.entries.map { it.label },
+                selectedIndex = pagerState.currentPage,
+                onSelect = { idx -> scope.launch { pagerState.animateScrollToPage(idx) } },
+                pagerProgress = { pagerState.currentPage + pagerState.currentPageOffsetFraction },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            )
 
             HorizontalPager(
                 state = pagerState,
