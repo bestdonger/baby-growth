@@ -72,7 +72,7 @@ jobs:
           SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
           SIGNING_EXPECTED_SHA256: ${{ secrets.SIGNING_EXPECTED_SHA256 }}
-        run: ./gradlew assembleDebug --no-daemon
+        run: ./gradlew assembleRelease --no-daemon
 
       - name: Verify APK signature & prepare release artifacts
         id: artifact
@@ -98,7 +98,7 @@ jobs:
             exit 1
           fi
 
-          SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
+          SRC_APK="app/build/outputs/apk/release/app-release.apk"
           if [ ! -f "$SRC_APK" ]; then
             echo "::error::Compiled APK not found at $SRC_APK"
             exit 1
@@ -126,6 +126,10 @@ jobs:
           fi
           if [ "$TAG_NAME" != "v${ACTUAL_NAME}" ]; then
             echo "::error::Release tag mismatch! tag=$TAG_NAME expected=v${ACTUAL_NAME}"
+            exit 1
+          fi
+          if printf '%s\n' "$BADGING" | grep -q '^application-debuggable$'; then
+            echo "::error::Refusing to publish debuggable APK. Ensure release build is used."
             exit 1
           fi
 
