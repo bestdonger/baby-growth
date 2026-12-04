@@ -77,6 +77,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -106,8 +107,8 @@ import com.family.babygrowth.ui.components.AppRadius
 import com.family.babygrowth.ui.components.BabyAvatar
 import com.family.babygrowth.ui.components.FamilyIdentityPickerSheet
 import com.family.babygrowth.ui.components.FamilyIdentitySwitcherChip
-import com.family.babygrowth.ui.components.HairlineRule
 import com.family.babygrowth.ui.components.JournalIcons
+import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
 import com.family.babygrowth.ui.components.LocalFloatingDockPadding
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.components.rememberCurrentDate
@@ -339,7 +340,8 @@ fun HomeScreen(
     val homeCfg = LocalConfiguration.current
     val homeDensity = LocalDensity.current
     val homeWindowWidthDp = with(homeDensity) { LocalWindowInfo.current.containerSize.width.toDp().value }
-    val wrapHomeHeader = homeWindowWidthDp < 360f || homeCfg.fontScale >= 1.25f
+    val wrapHomeHeader = homeWindowWidthDp < 440f || homeCfg.fontScale >= 1.15f
+    val ultraCompactHeader = homeWindowWidthDp < 360f || homeCfg.fontScale >= 1.4f
 
     Box(
         modifier = Modifier
@@ -419,6 +421,13 @@ fun HomeScreen(
                                         modifier = Modifier.size(16.dp),
                                     )
                                 }
+                                if (!ultraCompactHeader) {
+                                    FamilyIdentitySwitcherChip(
+                                        activeMember = activeMember,
+                                        photoStore = container.photoStore,
+                                        onClick = { showIdentityPicker = true },
+                                    )
+                                }
                             }
                         }
                         FlowRow(
@@ -430,11 +439,13 @@ fun HomeScreen(
                                 display = syncFreshness,
                                 onClick = syncChipClick,
                             )
-                            FamilyIdentitySwitcherChip(
-                                activeMember = activeMember,
-                                photoStore = container.photoStore,
-                                onClick = { showIdentityPicker = true },
-                            )
+                            if (ultraCompactHeader) {
+                                FamilyIdentitySwitcherChip(
+                                    activeMember = activeMember,
+                                    photoStore = container.photoStore,
+                                    onClick = { showIdentityPicker = true },
+                                )
+                            }
                         }
                     }
                 } else {
@@ -812,16 +823,22 @@ fun HomeScreen(
                 }
             }
 
-            // 3. 去卡片汤「下一针疫苗」细线行（T4 纯净纸墨）
+            // 3. 「下一针疫苗」精致悬浮卡片（回归卡片式层次 + 顶部克制状态微晕）
             item(key = "vaccine") {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    HairlineRule()
+                val vaccineAccentWash = when {
+                    overdueCount > 0 -> sem.statusOverdueBg
+                    nextDue != null && nextDue.status == DoseStatus.DUE_SOON -> sem.statusSoonBg
+                    else -> null
+                }
+                KeepsakeSurfaceCard(
+                    onClick = { onOpenVaccine(false) },
+                    accentWash = vaccineAccentWash,
+                ) {
                     Column(
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onOpenVaccine(false) }
-                            .padding(vertical = 13.dp),
+                            .padding(15.dp),
                     ) {
                         Row(
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -914,7 +931,6 @@ fun HomeScreen(
                             }
                         }
                     }
-                    HairlineRule()
                 }
             }
 
@@ -952,11 +968,8 @@ fun HomeScreen(
                         }
                     }
 
-                    Surface(
+                    KeepsakeSurfaceCard(
                         onClick = { onOpenDiary(false) },
-                        shape = RoundedCornerShape(AppRadius.Card),
-                        color = MaterialTheme.colorScheme.surface,
-                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Box(modifier = Modifier.padding(14.dp)) {
                             if (latest == null) {
@@ -1225,13 +1238,19 @@ private fun BabyHeroCard(
     )
     val heroShape = RoundedCornerShape(AppRadius.Hero)
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(heroShape)
-            .background(gradient)
-            .specularTopRim(sem.specular, alpha = 0.40f, insetHorizontal = 16.dp),
+    Surface(
+        shape = heroShape,
+        color = sem.heroGradientStart,
+        border = BorderStroke(0.8.dp, sem.specular.copy(alpha = if (sem.isDark) 0.24f else 0.48f)),
+        shadowElevation = if (sem.isDark) 8.dp else 5.dp,
+        modifier = Modifier.fillMaxWidth(),
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(gradient)
+                .specularTopRim(sem.specular, alpha = 0.44f, insetHorizontal = 16.dp),
+        ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1317,6 +1336,7 @@ private fun BabyHeroCard(
                 onClick = onOpenGrowth,
                 shape = RoundedCornerShape(14.dp),
                 color = sem.heroGlassBg,
+                border = BorderStroke(0.8.dp, sem.specular.copy(alpha = if (sem.isDark) 0.22f else 0.36f)),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 if (compactHero) {
@@ -1407,6 +1427,7 @@ private fun BabyHeroCard(
                     }
                 }
             }
+        }
         }
     }
 }
@@ -1727,19 +1748,36 @@ private fun CareMetricTile(
     modifier: Modifier = Modifier,
     caption: String = "",
 ) {
-    // T4 纯净哑光紧凑比例卡片（不拉高，总高约 82–86dp，大字号自动双行不截断）
+    val sem = AppTheme.colors
+    val tileShape = RoundedCornerShape(AppRadius.Card)
+    val tileGradient = Brush.verticalGradient(
+        colors = listOf(
+            containerBg,
+            containerBg.copy(alpha = if (sem.isDark) 0.78f else 0.58f),
+        ),
+    )
+    // 较长数值（如「3小时22分」）自适应字号，保证单行完整显示不把孤字「分」折到第二行
+    val valueFontSize = when {
+        value.length >= 5 -> 16.sp
+        value.length >= 4 -> 18.sp
+        else -> 20.sp
+    }
+
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(AppRadius.Card),
-        color = containerBg,
+        shape = tileShape,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(0.8.dp, accent.copy(alpha = if (sem.isDark) 0.28f else 0.18f)),
+        shadowElevation = if (sem.isDark) 3.dp else 1.5.dp,
         modifier = modifier,
     ) {
         Column(
             horizontalAlignment = Alignment.Start,
             verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 11.dp, vertical = 9.dp),
+                .fillMaxSize()
+                .background(tileGradient)
+                .padding(horizontal = 11.dp, vertical = 10.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1762,7 +1800,10 @@ private fun CareMetricTile(
             }
             Text(
                 text = value,
-                style = MaterialTheme.typography.titleLarge,
+                style = MaterialTheme.typography.titleLarge.copy(
+                    fontSize = valueFontSize,
+                    lineHeight = valueFontSize * 1.2f,
+                ),
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 2,

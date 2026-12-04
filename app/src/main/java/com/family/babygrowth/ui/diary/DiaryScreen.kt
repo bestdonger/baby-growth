@@ -53,8 +53,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -106,8 +108,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.isSpecified
@@ -116,7 +116,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -132,7 +131,10 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -168,8 +170,8 @@ import java.io.File
 import com.family.babygrowth.ui.components.AmbientTopWash
 import com.family.babygrowth.ui.components.AppDatePickerDialog
 import com.family.babygrowth.ui.components.AppRadius
-import com.family.babygrowth.ui.components.HairlineRule
 import com.family.babygrowth.ui.components.KeepsakeSegmentedTabs
+import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
 import com.family.babygrowth.ui.components.LocalFloatingDockPadding
 import com.family.babygrowth.ui.components.specularTopRim
 import com.family.babygrowth.ui.components.ChildSwitcherChip
@@ -1788,49 +1790,29 @@ private fun DiaryCard(
     var menuExpanded by remember { mutableStateOf(false) }
     val cardFontScale = LocalConfiguration.current.fontScale
     val useCompactTopDate = cardFontScale >= 1.5f
-    val highlightFillBase = MaterialTheme.colorScheme.primaryContainer
+    val isHighlighted = highlightBorderColor.alpha > 0.001f
 
-    // 无框杂志时间轴条目（去卡片汤：左日期轨保留年份 + 右直铺内容流 + 固定几何边界零重排高亮）
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .drawBehind {
-                if (highlightBorderColor.alpha > 0.001f) {
-                    val outsetX = 8.dp.toPx()
-                    val outsetY = 4.dp.toPx()
-                    val radiusPx = AppRadius.Card.toPx()
-                    val topLeft = Offset(-outsetX, -outsetY)
-                    val rectSize = Size(size.width + outsetX * 2f, size.height + outsetY * 2f)
-                    val corner = CornerRadius(radiusPx, radiusPx)
-                    drawRoundRect(
-                        color = highlightFillBase.copy(alpha = 0.25f * highlightBorderColor.alpha),
-                        topLeft = topLeft,
-                        size = rectSize,
-                        cornerRadius = corner,
-                    )
-                    drawRoundRect(
-                        color = highlightBorderColor,
-                        topLeft = topLeft,
-                        size = rectSize,
-                        cornerRadius = corner,
-                        style = Stroke(width = 1.5.dp.toPx()),
-                    )
-                }
-            }
-            .clickable(onClick = onClick),
+    // 精致纸感卡片式日记条目（微渐变 + 柔边 + 轻投影；回跳高亮仅切换边框色与微晕，零重排）
+    KeepsakeSurfaceCard(
+        onClick = onClick,
+        borderColor = if (isHighlighted) highlightBorderColor else null,
+        borderWidth = if (isHighlighted) 1.5.dp else 0.8.dp,
+        accentWash = if (isHighlighted) MaterialTheme.colorScheme.primaryContainer else null,
     ) {
         Row(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 4.dp, bottom = 14.dp),
+                .padding(14.dp),
         ) {
             if (!useCompactTopDate) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
                         .width(48.dp)
-                        .padding(top = 2.dp),
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                        .padding(vertical = 6.dp, horizontal = 2.dp),
                 ) {
                     Text(
                         text = "%02d".format(entryDate.dayOfMonth),
@@ -2058,37 +2040,77 @@ private fun DiaryCard(
                         previewComments.forEach { c ->
                             val cMember = c.authorMemberSyncId?.let(membersBySyncId::get)
                             val cAuthor = FamilyRole.resolveDisplayName(cMember, c.authorLabelSnapshot).ifBlank { "家人" }
-                            val replyTarget = c.replyToSyncId?.let { rid ->
-                                val parent = commentsById[rid]
-                                if (parent != null) {
-                                    FamilyRole.resolveDisplayName(parent.authorMemberSyncId?.let(membersBySyncId::get), parent.authorLabelSnapshot).ifBlank { "家人" }
-                                } else {
-                                    "原评论已删除"
-                                }
+                            val parentComment = c.replyToSyncId?.let(commentsById::get)
+                            val replyMember = parentComment?.authorMemberSyncId?.let(membersBySyncId::get)
+                            val replyAuthor = parentComment?.let {
+                                FamilyRole.resolveDisplayName(replyMember, it.authorLabelSnapshot).ifBlank { "家人" }
                             }
+                            val isReply = c.replyToSyncId != null
                             var avatarTopDp by remember(c.syncId) { mutableStateOf(0.dp) }
-                            val authorColor = MaterialTheme.colorScheme.onSurface
                             val replyColor = MaterialTheme.colorScheme.primary
-                            val bodyColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.86f)
-                            val formattedComment = remember(cAuthor, replyTarget, c.body, authorColor, replyColor, bodyColor) {
+                            val mutedReplyColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            val bodyColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.90f)
+                            val formattedComment = remember(isReply, parentComment?.syncId, replyAuthor, c.body, replyColor, mutedReplyColor, bodyColor) {
                                 buildAnnotatedString {
-                                    withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = authorColor)) {
-                                        append(cAuthor)
-                                    }
-                                    if (replyTarget != null) {
-                                        withStyle(SpanStyle(color = replyColor, fontWeight = FontWeight.Medium)) {
-                                            append(" 回复 $replyTarget")
+                                    if (isReply) {
+                                        if (parentComment != null) {
+                                            withStyle(SpanStyle(color = replyColor, fontWeight = FontWeight.Medium)) {
+                                                append("回复 ")
+                                            }
+                                            appendInlineContent("reply_avatar", "[${replyAuthor ?: "家人"}]")
+                                            append(" ")
+                                        } else {
+                                            withStyle(SpanStyle(color = mutedReplyColor, fontWeight = FontWeight.Medium)) {
+                                                append("回复 原评论已删除：")
+                                            }
                                         }
                                     }
                                     withStyle(SpanStyle(color = bodyColor)) {
-                                        append("：${c.body}")
+                                        append(c.body)
                                     }
                                 }
+                            }
+                            val replyInlineContent = remember(replyMember, replyAuthor, photoStore) {
+                                if (parentComment != null) {
+                                    mapOf(
+                                        "reply_avatar" to InlineTextContent(
+                                            placeholder = Placeholder(
+                                                width = 18.sp,
+                                                height = 18.sp,
+                                                placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+                                            ),
+                                        ) {
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier.fillMaxSize(),
+                                            ) {
+                                                FamilyMemberAvatar(
+                                                    member = replyMember,
+                                                    fallbackLabel = replyAuthor.orEmpty(),
+                                                    photoStore = photoStore,
+                                                    size = 18.dp,
+                                                    decorative = true,
+                                                )
+                                            }
+                                        },
+                                    )
+                                } else {
+                                    emptyMap()
+                                }
+                            }
+                            val accessibleCommentText = if (isReply) {
+                                "$cAuthor 回复 ${replyAuthor ?: "原评论已删除"}：${c.body}"
+                            } else {
+                                "$cAuthor：${c.body}"
                             }
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.Top,
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .semantics(mergeDescendants = true) {
+                                        contentDescription = accessibleCommentText
+                                    },
                             ) {
                                 FamilyMemberAvatar(
                                     member = cMember,
@@ -2100,9 +2122,15 @@ private fun DiaryCard(
                                 )
                                 Text(
                                     text = formattedComment,
+                                    inlineContent = replyInlineContent,
                                     style = MaterialTheme.typography.bodySmall.copy(
                                         fontSize = 13.sp,
                                         lineHeight = 20.sp,
+                                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                        lineHeightStyle = LineHeightStyle(
+                                            alignment = LineHeightStyle.Alignment.Center,
+                                            trim = LineHeightStyle.Trim.None,
+                                        ),
                                     ),
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
@@ -2156,7 +2184,6 @@ private fun DiaryCard(
             }
         }
         }
-        HairlineRule()
     }
 }
 
@@ -3799,20 +3826,83 @@ private fun DiaryDetailAndCommentSheet(
                     items(comments, key = { it.syncId }) { comment ->
                         val cMember = comment.authorMemberSyncId?.let(membersBySyncId::get)
                         val cAuthor = FamilyRole.resolveDisplayName(cMember, comment.authorLabelSnapshot).ifBlank { "家人" }
-                        val replyTargetName = comment.replyToSyncId?.let { rid ->
-                            val parent = commentsBySyncId[rid]
-                            if (parent != null) {
-                                FamilyRole.resolveDisplayName(
-                                    parent.authorMemberSyncId?.let(membersBySyncId::get),
-                                    parent.authorLabelSnapshot,
-                                ).ifBlank { "家人" }
-                            } else {
-                                "原评论已删除"
-                            }
+                        val parentComment = comment.replyToSyncId?.let(commentsBySyncId::get)
+                        val replyMember = parentComment?.authorMemberSyncId?.let(membersBySyncId::get)
+                        val replyTargetName = parentComment?.let {
+                            FamilyRole.resolveDisplayName(replyMember, it.authorLabelSnapshot).ifBlank { "家人" }
                         }
+                        val isReply = comment.replyToSyncId != null
                         var commentMenuExpanded by remember(comment.syncId) { mutableStateOf(false) }
 
-                        val detailFontScale = LocalConfiguration.current.fontScale
+                        val detailDensity = LocalDensity.current
+                        val detailAvatarSize = 26.dp
+                        val detailAvatarPx = with(detailDensity) { detailAvatarSize.toPx() }
+                        var detailAvatarTopDp by remember(comment.syncId) { mutableStateOf(0.dp) }
+                        val replyColor = MaterialTheme.colorScheme.primary
+                        val mutedReplyColor = MaterialTheme.colorScheme.onSurfaceVariant
+                        val bodyColor = MaterialTheme.colorScheme.onSurface
+                        val formattedDetailComment = remember(isReply, parentComment?.syncId, replyTargetName, comment.body, replyColor, mutedReplyColor, bodyColor) {
+                            buildAnnotatedString {
+                                if (isReply) {
+                                    if (parentComment != null) {
+                                        withStyle(SpanStyle(color = replyColor, fontWeight = FontWeight.Medium)) {
+                                            append("回复 ")
+                                        }
+                                        appendInlineContent("detail_reply_avatar", "[${replyTargetName ?: "家人"}]")
+                                        append(" ")
+                                    } else {
+                                        withStyle(SpanStyle(color = mutedReplyColor, fontWeight = FontWeight.Medium)) {
+                                            append("回复 原评论已删除：")
+                                        }
+                                    }
+                                }
+                                withStyle(SpanStyle(color = bodyColor)) {
+                                    append(comment.body)
+                                }
+                            }
+                        }
+                        val detailReplyInlineContent = remember(replyMember, replyTargetName, photoStore) {
+                            if (parentComment != null) {
+                                mapOf(
+                                    "detail_reply_avatar" to InlineTextContent(
+                                        placeholder = Placeholder(
+                                            width = 18.sp,
+                                            height = 18.sp,
+                                            placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+                                        ),
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier.fillMaxSize(),
+                                        ) {
+                                            FamilyMemberAvatar(
+                                                member = replyMember,
+                                                fallbackLabel = replyTargetName.orEmpty(),
+                                                photoStore = photoStore,
+                                                size = 18.dp,
+                                                decorative = true,
+                                            )
+                                        }
+                                    },
+                                )
+                            } else {
+                                emptyMap()
+                            }
+                        }
+                        val timeLabel = Formatters.dateTime(comment.createdAt)
+                        val isCustomAuthor = cMember == null ||
+                            FamilyRole.byCode(cMember.roleCode) == FamilyRole.CUSTOM ||
+                            !cMember.avatarPath.isNullOrBlank()
+                        val footerMeta = if (isCustomAuthor && cAuthor.isNotBlank()) {
+                            "$cAuthor · $timeLabel"
+                        } else {
+                            timeLabel
+                        }
+                        val accessibleDetailText = if (isReply) {
+                            "$cAuthor 回复 ${replyTargetName ?: "原评论已删除"}：${comment.body}，$timeLabel"
+                        } else {
+                            "$cAuthor：${comment.body}，$timeLabel"
+                        }
                         Surface(
                             onClick = {
                                 editingComment = null
@@ -3827,128 +3917,106 @@ private fun DiaryDetailAndCommentSheet(
                             },
                             shape = RoundedCornerShape(14.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .semantics {
+                                    contentDescription = accessibleDetailText
+                                    onClick(label = "回复", action = null)
+                                },
                         ) {
-                            Column(
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.Top,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
                             ) {
-                                // 独立评论头部：头像 + 作者/时间基线对齐 + 更多按钮居中
                                 Row(
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.Top,
+                                    modifier = Modifier.weight(1f),
                                 ) {
                                     FamilyMemberAvatar(
                                         member = cMember,
                                         fallbackLabel = cAuthor,
                                         photoStore = photoStore,
-                                        size = 32.dp,
+                                        size = detailAvatarSize,
                                         decorative = true,
+                                        modifier = Modifier.padding(top = detailAvatarTopDp),
                                     )
-                                    if (detailFontScale >= 1.35f) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = cAuthor,
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            Text(
-                                                text = Formatters.dateTime(comment.createdAt),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                            )
-                                        }
-                                    } else {
-                                        Row(
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            modifier = Modifier.weight(1f),
-                                        ) {
-                                            Text(
-                                                text = cAuthor,
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier
-                                                    .weight(1f, fill = false)
-                                                    .alignByBaseline(),
-                                            )
-                                            Text(
-                                                text = Formatters.dateTime(comment.createdAt),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                modifier = Modifier.alignByBaseline(),
-                                            )
-                                        }
-                                    }
-                                    Box {
-                                        IconButton(
-                                            onClick = { commentMenuExpanded = true },
-                                            modifier = Modifier.size(36.dp),
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.MoreVert,
-                                                contentDescription = "评论操作",
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(18.dp),
-                                            )
-                                        }
-                                        DropdownMenu(
-                                            expanded = commentMenuExpanded,
-                                            onDismissRequest = { commentMenuExpanded = false },
-                                        ) {
-                                            DropdownMenuItem(
-                                                text = { Text("回复") },
-                                                onClick = {
-                                                    commentMenuExpanded = false
-                                                    editingComment = null
-                                                    replyingTo = comment
-                                                },
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("编辑评论") },
-                                                onClick = {
-                                                    commentMenuExpanded = false
-                                                    replyingTo = null
-                                                    editingComment = comment
-                                                    editDraft = comment.body
-                                                },
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("删除评论", color = MaterialTheme.colorScheme.error) },
-                                                onClick = {
-                                                    commentMenuExpanded = false
-                                                    deletingComment = comment
-                                                },
-                                            )
-                                        }
-                                    }
-                                }
-                                // 回复提示与评论正文：左缘严格对齐作者名，占满其余宽度
-                                Column(
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = 42.dp),
-                                ) {
-                                    if (replyTargetName != null) {
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
                                         Text(
-                                            text = "回复 $replyTargetName",
+                                            text = formattedDetailComment,
+                                            inlineContent = detailReplyInlineContent,
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                lineHeight = 22.sp,
+                                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                                lineHeightStyle = LineHeightStyle(
+                                                    alignment = LineHeightStyle.Alignment.Center,
+                                                    trim = LineHeightStyle.Trim.None,
+                                                ),
+                                            ),
+                                            onTextLayout = { layout ->
+                                                if (layout.lineCount > 0) {
+                                                    val lineCenterPx = (layout.getLineTop(0) + layout.getLineBottom(0)) / 2f
+                                                    val topPx = (lineCenterPx - detailAvatarPx / 2f).coerceAtLeast(0f)
+                                                    detailAvatarTopDp = with(detailDensity) { topPx.toDp() }
+                                                }
+                                            },
+                                        )
+                                        Text(
+                                            text = footerMeta,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
-                                    Text(
-                                        text = comment.body,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                    )
+                                }
+                                Box {
+                                    IconButton(
+                                        onClick = { commentMenuExpanded = true },
+                                        modifier = Modifier.size(32.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.MoreVert,
+                                            contentDescription = "评论操作",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = commentMenuExpanded,
+                                        onDismissRequest = { commentMenuExpanded = false },
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("回复") },
+                                            onClick = {
+                                                commentMenuExpanded = false
+                                                editingComment = null
+                                                replyingTo = comment
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("编辑评论") },
+                                            onClick = {
+                                                commentMenuExpanded = false
+                                                replyingTo = null
+                                                editingComment = comment
+                                                editDraft = comment.body
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("删除评论", color = MaterialTheme.colorScheme.error) },
+                                            onClick = {
+                                                commentMenuExpanded = false
+                                                deletingComment = comment
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         }

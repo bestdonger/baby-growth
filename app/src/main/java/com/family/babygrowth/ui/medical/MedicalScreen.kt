@@ -217,6 +217,8 @@ fun MedicalScreen(
         )
     }
 
+    val dockPadding = if (embeddedInHub) com.family.babygrowth.ui.components.LocalFloatingDockPadding.current else 0.dp
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -264,6 +266,7 @@ fun MedicalScreen(
                 },
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier.padding(bottom = dockPadding),
             ) {
                 Icon(
                     Icons.Default.Add,
@@ -273,7 +276,7 @@ fun MedicalScreen(
         },
     ) { innerPadding ->
         LazyColumn(
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 88.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 88.dp + dockPadding),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.fillMaxSize().padding(innerPadding),
         ) {

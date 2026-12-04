@@ -167,9 +167,11 @@ fun VaccineScreen(
         }
     }
 
+    val dockPadding = if (embeddedInHub) com.family.babygrowth.ui.components.LocalFloatingDockPadding.current else 0.dp
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = { SnackbarHost(snackbarHostState, modifier = Modifier.padding(bottom = dockPadding)) },
         contentWindowInsets = if (embeddedInHub) {
             androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0)
         } else {
@@ -205,7 +207,7 @@ fun VaccineScreen(
     ) { innerPadding ->
         LazyColumn(
             state = listState,
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = if (embeddedInHub) 12.dp else 0.dp, bottom = 28.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = if (embeddedInHub) 12.dp else 0.dp, bottom = 28.dp + dockPadding),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.fillMaxSize().padding(innerPadding),
         ) {

@@ -184,9 +184,10 @@ fun CheckupSummaryScreen(
 
     val sem = AppTheme.colors
     val cardBorder = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
+    val dockPadding = if (embeddedInHub) com.family.babygrowth.ui.components.LocalFloatingDockPadding.current else 0.dp
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = { SnackbarHost(snackbarHostState, modifier = Modifier.padding(bottom = dockPadding)) },
         contentWindowInsets = if (embeddedInHub) {
             androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0)
         } else {
@@ -230,7 +231,7 @@ fun CheckupSummaryScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp + dockPadding),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (embeddedInHub) {
