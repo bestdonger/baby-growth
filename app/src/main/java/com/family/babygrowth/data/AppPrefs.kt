@@ -53,27 +53,27 @@ enum class ThemePalette(
     val subtitle: String,
     val description: String,
 ) {
-    PEACH("peach", "暖阳蜜桃", "Peach", "明快温暖的蜜桃奶油画布"),
-    ROSE_PINE("rose_pine", "复古手账", "Rosé Pine", "羊皮纸玫瑰与午夜紫蓝"),
     NORD("nord", "北欧冰川", "Nord", "清冷霜蓝与极夜极光"),
-    CATPPUCCIN("catppuccin", "糖果粉彩", "Catppuccin", "柔和薰衣草紫与糖果多巴胺"),
-    MATCHA("matcha", "森系抹茶", "Matcha", "清新奶绿画布与深林松针");
+    AMBER_HONEY("amber_honey", "落日琥珀", "Amber", "暖金宣纸与壁炉胡桃木"),
+    PORCELAIN("porcelain", "白瓷素韵", "Porcelain", "素瓷留白与墨玉雅韵"),
+    ROSE_PINE("rose_pine", "复古手账", "Rosé Pine", "羊皮纸玫瑰与午夜紫蓝"),
+    MATCHA("matcha", "森系抹茶", "Matcha", "清新奶绿画布与深林松针"),
+    CATPPUCCIN("catppuccin", "糖果粉彩", "Catppuccin", "柔和薰衣草紫与糖果多巴胺");
 
     companion object {
         fun fromStoredId(raw: String?): ThemePalette {
             val cleaned = raw?.trim().orEmpty()
-            if (cleaned.isEmpty()) return PEACH
+            if (cleaned.isEmpty()) return NORD
             entries.firstOrNull {
                 it.id.equals(cleaned, ignoreCase = true) || it.name.equals(cleaned, ignoreCase = true)
             }?.let { return it }
-            // 兼容 v3.7 旧版配色 ID，无损升级到对应高辨识度主题
+            // 兼容旧版配色 ID 与已移除的 peach/coral，无损迁移至对应主题或默认北欧冰川
             return when (cleaned.lowercase()) {
-                "coral" -> PEACH
+                "peach", "coral", "sea_mist" -> NORD
                 "oat_latte" -> ROSE_PINE
-                "sea_mist" -> NORD
                 "dusk_plum" -> CATPPUCCIN
                 "sage" -> MATCHA
-                else -> PEACH
+                else -> NORD
             }
         }
     }

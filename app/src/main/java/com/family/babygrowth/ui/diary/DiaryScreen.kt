@@ -25,13 +25,18 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -69,18 +74,16 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -103,13 +106,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -158,7 +165,13 @@ import com.family.babygrowth.data.db.DiaryVideo
 import com.family.babygrowth.data.db.FamilyMember
 import com.family.babygrowth.data.db.Photo
 import java.io.File
+import com.family.babygrowth.ui.components.AmbientTopWash
 import com.family.babygrowth.ui.components.AppDatePickerDialog
+import com.family.babygrowth.ui.components.AppRadius
+import com.family.babygrowth.ui.components.HairlineRule
+import com.family.babygrowth.ui.components.KeepsakeSegmentedTabs
+import com.family.babygrowth.ui.components.LocalFloatingDockPadding
+import com.family.babygrowth.ui.components.specularTopRim
 import com.family.babygrowth.ui.components.ChildSwitcherChip
 import com.family.babygrowth.ui.components.EmptyPlaceholder
 import com.family.babygrowth.ui.components.FamilyIdentityPickerSheet
@@ -369,116 +382,158 @@ fun DiaryScreen(
         }
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        topBar = {
-            TopAppBar(
-                title = {
-                    ChildSwitcherChip(
-                        activeChild = child,
-                        allChildren = allChildren,
-                        onSelect = onSelectChild,
-                        photoStore = container.photoStore,
-                    )
-                },
-                actions = {
-                    FamilyIdentitySwitcherChip(
-                        activeMember = activeMember,
-                        photoStore = container.photoStore,
-                        onClick = { showIdentityPicker = true },
-                    )
-                    IconButton(
-                        onClick = {
-                            if (searchOpen) {
-                                searchQuery = ""
-                                searchOpen = false
-                                pendingSearchFocus = false
-                                keyboardController?.hide()
-                                focusManager.clearFocus()
-                            } else {
-                                searchOpen = true
-                                pendingSearchFocus = true
-                                if (selectedTab == 2) scope.launch { pagerState.animateScrollToPage(0) }
-                            }
-                        },
-                    ) {
-                        Icon(
-                            imageVector = if (searchOpen) Icons.Default.Close else Icons.Default.Search,
-                            contentDescription = if (searchOpen) "关闭搜索" else "搜索日记",
+    val dockPadding = LocalFloatingDockPadding.current
+    val sem = AppTheme.colors
+    val diaryCfg = LocalConfiguration.current
+    val diaryDensity = LocalDensity.current
+    val diaryWindowWidthDp = with(diaryDensity) {
+        androidx.compose.ui.platform.LocalWindowInfo.current.containerSize.width.toDp().value
+    }
+    val compactTopBar = diaryWindowWidthDp < 380f || diaryCfg.fontScale >= 1.25f
+    val ultraCompactTopBar = diaryWindowWidthDp < 350f || diaryCfg.fontScale >= 1.4f
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        AmbientTopWash(height = 180.dp)
+
+        Scaffold(
+            containerColor = Color.Transparent,
+            contentWindowInsets = if (dockPadding > 0.dp) {
+                ScaffoldDefaults.contentWindowInsets.exclude(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
+            } else {
+                ScaffoldDefaults.contentWindowInsets
+            },
+            topBar = {
+                TopAppBar(
+                    title = {
+                        ChildSwitcherChip(
+                            activeChild = child,
+                            allChildren = allChildren,
+                            onSelect = onSelectChild,
+                            photoStore = container.photoStore,
                         )
-                    }
-                    Box {
-                        TextButton(onClick = { showKeepsakeMenu = true }) {
-                            Text("纪念", fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                    },
+                    actions = {
+                        if (!ultraCompactTopBar) {
+                            FamilyIdentitySwitcherChip(
+                                activeMember = activeMember,
+                                photoStore = container.photoStore,
+                                onClick = { showIdentityPicker = true },
+                            )
                         }
-                        DropdownMenu(
-                            expanded = showKeepsakeMenu,
-                            onDismissRequest = { showKeepsakeMenu = false },
+                        IconButton(
+                            onClick = {
+                                if (searchOpen) {
+                                    searchQuery = ""
+                                    searchOpen = false
+                                    pendingSearchFocus = false
+                                    keyboardController?.hide()
+                                    focusManager.clearFocus()
+                                } else {
+                                    searchOpen = true
+                                    pendingSearchFocus = true
+                                    if (selectedTab == 2) scope.launch { pagerState.animateScrollToPage(0) }
+                                }
+                            },
                         ) {
-                            DropdownMenuItem(
-                                text = { Text("年度成长海报（0–12月）") },
-                                onClick = {
-                                    showKeepsakeMenu = false
-                                    onOpenYearbook()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("分享卡片") },
-                                onClick = {
-                                    showKeepsakeMenu = false
-                                    onOpenShareCard()
-                                },
+                            Icon(
+                                imageVector = if (searchOpen) Icons.Default.Close else Icons.Default.Search,
+                                contentDescription = if (searchOpen) "关闭搜索" else "搜索日记",
                             )
                         }
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-            )
-        },
-        floatingActionButton = {
-            FloatingActionButton(
-                onClick = {
-                    editing = null
-                    prefillMilestone = ""
-                    showEditor = true
-                },
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-            ) {
-                Icon(Icons.Default.Add, contentDescription = "写日记")
-            }
-        },
-    ) { innerPadding ->
-        Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-            PrimaryTabRow(
-                selectedTabIndex = selectedTab,
-                containerColor = MaterialTheme.colorScheme.background,
-            ) {
-                Tab(
-                    selected = selectedTab == 0,
-                    onClick = { scope.launch { pagerState.animateScrollToPage(0) } },
-                    text = { Text("日记 (${entries.size})") },
+                        Box {
+                            if (compactTopBar) {
+                                IconButton(onClick = { showKeepsakeMenu = true }) {
+                                    Icon(
+                                        imageVector = Icons.Default.MoreVert,
+                                        contentDescription = "纪念与更多",
+                                    )
+                                }
+                            } else {
+                                TextButton(onClick = { showKeepsakeMenu = true }) {
+                                    Text("纪念", fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = showKeepsakeMenu,
+                                onDismissRequest = { showKeepsakeMenu = false },
+                            ) {
+                                if (ultraCompactTopBar) {
+                                    DropdownMenuItem(
+                                        text = { Text("切换家庭身份（${activeMember?.displayName ?: "未选"}）") },
+                                        onClick = {
+                                            showKeepsakeMenu = false
+                                            showIdentityPicker = true
+                                        },
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text("年度成长海报（0–12月）") },
+                                    onClick = {
+                                        showKeepsakeMenu = false
+                                        onOpenYearbook()
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("分享卡片") },
+                                    onClick = {
+                                        showKeepsakeMenu = false
+                                        onOpenShareCard()
+                                    },
+                                )
+                            }
+                        }
+                        // T3 唯一主动作：右上角流光写手记按钮（彻底避免底部 FAB 与悬浮 Dock 冲突）
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .padding(end = 8.dp)
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(Brush.verticalGradient(listOf(sem.primaryTop, sem.primaryBottom)))
+                                .specularTopRim(sem.specular, alpha = 0.30f, insetHorizontal = 6.dp)
+                                .clickable {
+                                    editing = null
+                                    prefillMilestone = ""
+                                    showEditor = true
+                                },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "写日记",
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
                 )
-                Tab(
-                    selected = selectedTab == 1,
-                    onClick = { scope.launch { pagerState.animateScrollToPage(1) } },
-                    text = { Text("里程碑 (${milestoneEntries.size})") },
-                )
-                Tab(
-                    selected = selectedTab == 2,
-                    onClick = {
-                        if (searchOpen) {
+            },
+        ) { innerPadding ->
+            Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                KeepsakeSegmentedTabs(
+                    labels = listOf(
+                        "手记 (${entries.size})",
+                        "里程碑 (${milestoneEntries.size})",
+                        "照片墙 ($totalMediaCount)",
+                    ),
+                    selectedIndex = selectedTab,
+                    onSelect = { idx ->
+                        if (idx == 2 && searchOpen) {
                             searchQuery = ""
                             searchOpen = false
                             pendingSearchFocus = false
                             keyboardController?.hide()
                             focusManager.clearFocus()
                         }
-                        scope.launch { pagerState.animateScrollToPage(2) }
+                        scope.launch { pagerState.animateScrollToPage(idx) }
                     },
-                    text = { Text("照片墙 ($totalMediaCount)", maxLines = 1) },
+                    pagerProgress = { pagerState.currentPage + pagerState.currentPageOffsetFraction },
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 )
-            }
 
             if (searchOpen && selectedTab != 2) {
                 // 仅在用户主动点击打开搜索时自动聚焦拉起键盘；切回 Tab 或旋转恢复不重复弹键盘
@@ -563,7 +618,7 @@ fun DiaryScreen(
                         start = 16.dp,
                         end = 16.dp,
                         top = if (wallLayout.months.size > 1) 4.dp else 12.dp,
-                        bottom = 88.dp,
+                        bottom = 24.dp + dockPadding,
                     ),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.fillMaxSize(),
@@ -700,8 +755,8 @@ fun DiaryScreen(
                         val activeListState = if (isMilestoneTab) milestoneListState else diaryListState
                 LazyColumn(
                     state = activeListState,
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 88.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 24.dp + dockPadding),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
                     modifier = Modifier
                         .fillMaxSize()
                         .then(if (searchOpen) Modifier.nestedScroll(hideKeyboardOnUserDrag) else Modifier),
@@ -741,7 +796,7 @@ fun DiaryScreen(
                                 },
                                 subtitle = when {
                                     searchQuery.isNotBlank() -> "换个关键词试试，或点右上角清空搜索。"
-                                    else -> "点右下角 + 号，记录宝宝的照片、第一次翻身或自定义里程碑吧。"
+                                    else -> "点右上角 + 号，记录宝宝的照片、第一次翻身或自定义里程碑吧。"
                                 },
                             )
                         }
@@ -796,6 +851,7 @@ fun DiaryScreen(
                 }
             }
         }
+    }
     }
 
     // 删除日记二次确认弹窗
@@ -1724,83 +1780,141 @@ private fun DiaryCard(
     onDelete: () -> Unit,
 ) {
     val entryDate = Instant.ofEpochMilli(entry.time).atZone(ZoneId.systemDefault()).toLocalDate()
+    val (weekdayLabel, _) = remember(entryDate, child.birthDay) {
+        DiaryGalleryHelper.formatEditorDateHeader(entryDate, child.birthDay)
+    }
     val authorMember = entry.authorMemberSyncId?.let(membersBySyncId::get)
     val authorName = FamilyRole.resolveDisplayName(authorMember, entry.authorLabelSnapshot)
     var menuExpanded by remember { mutableStateOf(false) }
-    Card(
-        onClick = onClick,
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = if (highlightBorderColor != Color.Transparent) {
-            BorderStroke(2.dp, highlightBorderColor)
-        } else {
-            BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
-        },
-        modifier = Modifier.fillMaxWidth(),
+    val cardFontScale = LocalConfiguration.current.fontScale
+    val useCompactTopDate = cardFontScale >= 1.5f
+    val highlightFillBase = MaterialTheme.colorScheme.primaryContainer
+
+    // 无框杂志时间轴条目（去卡片汤：左日期轨保留年份 + 右直铺内容流 + 固定几何边界零重排高亮）
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .drawBehind {
+                if (highlightBorderColor.alpha > 0.001f) {
+                    val outsetX = 8.dp.toPx()
+                    val outsetY = 4.dp.toPx()
+                    val radiusPx = AppRadius.Card.toPx()
+                    val topLeft = Offset(-outsetX, -outsetY)
+                    val rectSize = Size(size.width + outsetX * 2f, size.height + outsetY * 2f)
+                    val corner = CornerRadius(radiusPx, radiusPx)
+                    drawRoundRect(
+                        color = highlightFillBase.copy(alpha = 0.25f * highlightBorderColor.alpha),
+                        topLeft = topLeft,
+                        size = rectSize,
+                        cornerRadius = corner,
+                    )
+                    drawRoundRect(
+                        color = highlightBorderColor,
+                        topLeft = topLeft,
+                        size = rectSize,
+                        cornerRadius = corner,
+                        style = Stroke(width = 1.5.dp.toPx()),
+                    )
+                }
+            }
+            .clickable(onClick = onClick),
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth(),
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp, bottom = 14.dp),
+        ) {
+            if (!useCompactTopDate) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .width(48.dp)
+                        .padding(top = 2.dp),
+                ) {
+                    Text(
+                        text = "%02d".format(entryDate.dayOfMonth),
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = "${entryDate.monthValue}月",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = "${entryDate.year}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f),
             ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    if (authorName.isNotBlank()) {
-                        FamilyMemberAvatar(
-                            member = authorMember,
-                            fallbackLabel = authorName,
-                            photoStore = photoStore,
-                            size = 28.dp,
-                            decorative = true,
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f),
+                    ) {
                         if (authorName.isNotBlank()) {
+                            FamilyMemberAvatar(
+                                member = authorMember,
+                                fallbackLabel = authorName,
+                                photoStore = photoStore,
+                                size = 24.dp,
+                                decorative = true,
+                            )
+                        }
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            if (useCompactTopDate) {
+                                Text(
+                                    text = "${Formatters.date(entryDate)} · $weekdayLabel",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    softWrap = true,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
+                                if (authorName.isNotBlank()) {
+                                    Text(
+                                        text = authorName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .weight(1f, fill = false)
+                                            .alignByBaseline(),
+                                    )
+                                }
                                 Text(
-                                    text = authorName,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier
-                                        .weight(1f, fill = false)
-                                        .alignByBaseline(),
-                                )
-                                Text(
-                                    text = Formatters.date(entryDate),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    modifier = Modifier.alignByBaseline(),
-                                )
-                            }
-                            Text(
-                                text = Formatters.ageText(child.birthDay, entryDate),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        } else {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(
-                                    Formatters.date(entryDate),
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    modifier = Modifier.alignByBaseline(),
-                                )
-                                Text(
-                                    Formatters.ageText(child.birthDay, entryDate),
-                                    style = MaterialTheme.typography.bodySmall,
+                                    text = if (useCompactTopDate) {
+                                        Formatters.ageText(child.birthDay, entryDate)
+                                    } else {
+                                        "$weekdayLabel · ${Formatters.ageText(child.birthDay, entryDate)}"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -1809,65 +1923,63 @@ private fun DiaryCard(
                             }
                         }
                     }
+                    Box {
+                        IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(32.dp)) {
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "更多操作",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("编辑日记") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onEdit()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("删除日记", color = MaterialTheme.colorScheme.error) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onDelete()
+                                },
+                            )
+                        }
+                    }
                 }
-                if (!entry.milestone.isNullOrBlank() && authorName.isBlank()) {
+
+                if (!entry.milestone.isNullOrBlank()) {
                     DiaryMilestoneBadge(text = entry.milestone)
                 }
-                Box {
-                    IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(36.dp)) {
-                        Icon(
-                            imageVector = Icons.Default.MoreVert,
-                            contentDescription = "更多操作",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = menuExpanded,
-                        onDismissRequest = { menuExpanded = false },
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("编辑日记") },
-                            onClick = {
-                                menuExpanded = false
-                                onEdit()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("删除日记", color = MaterialTheme.colorScheme.error) },
-                            onClick = {
-                                menuExpanded = false
-                                onDelete()
-                            },
-                        )
-                    }
+
+                if (entry.title.isNotBlank()) {
+                    Text(
+                        text = entry.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
                 }
-            }
-
-            if (!entry.milestone.isNullOrBlank() && authorName.isNotBlank()) {
-                DiaryMilestoneBadge(text = entry.milestone)
-            }
-
-            if (entry.title.isNotBlank()) {
-                Text(
-                    text = entry.title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-            if (entry.content.isNotBlank()) {
-                Text(
-                    text = entry.content,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
-                )
-            }
-            if (galleryItems.isNotEmpty()) {
-                DiaryMediaGrid(
-                    items = galleryItems,
-                    photoStore = photoStore,
-                    onMediaClick = onPhotoClick,
-                )
-            }
+                if (entry.content.isNotBlank()) {
+                    Text(
+                        text = entry.content,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (galleryItems.isNotEmpty()) {
+                    DiaryMediaGrid(
+                        items = galleryItems,
+                        photoStore = photoStore,
+                        onMediaClick = onPhotoClick,
+                    )
+                }
 
             val commentPillTextStyle = MaterialTheme.typography.labelMedium.copy(
                 platformStyle = PlatformTextStyle(includeFontPadding = false),
@@ -2043,6 +2155,8 @@ private fun DiaryCard(
                 }
             }
         }
+        }
+        HairlineRule()
     }
 }
 
@@ -2156,21 +2270,30 @@ private fun DiaryMediaGrid(
         2 -> {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().height(152.dp),
             ) {
-                items.forEachIndexed { idx, item ->
-                    DiaryMediaTile(
-                        item = item,
-                        photoStore = photoStore,
-                        decodeWidth = 540,
-                        decodeHeight = 405,
-                        modifier = Modifier
-                            .weight(1f)
-                            .aspectRatio(4f / 3f)
-                            .clip(RoundedCornerShape(12.dp)),
-                        onClick = { onMediaClick(idx) },
-                    )
-                }
+                DiaryMediaTile(
+                    item = items[0],
+                    photoStore = photoStore,
+                    decodeWidth = 580,
+                    decodeHeight = 435,
+                    modifier = Modifier
+                        .weight(1.45f)
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(14.dp)),
+                    onClick = { onMediaClick(0) },
+                )
+                DiaryMediaTile(
+                    item = items[1],
+                    photoStore = photoStore,
+                    decodeWidth = 420,
+                    decodeHeight = 435,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(14.dp)),
+                    onClick = { onMediaClick(1) },
+                )
             }
         }
 
@@ -2836,7 +2959,7 @@ private fun DiaryEditorSheet(
                                         Text(
                                             text = "给这一天起个标题",
                                             style = titleStyle.copy(
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f),
+                                                color = AppTheme.colors.mutedInk,
                                             ),
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -2871,7 +2994,7 @@ private fun DiaryEditorSheet(
                                         Text(
                                             text = "记下今天可爱的小事、奶香或悄悄长大的瞬间…",
                                             style = bodyStyle.copy(
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f),
+                                                color = AppTheme.colors.mutedInk,
                                             ),
                                         )
                                     }
@@ -3360,20 +3483,15 @@ private fun DiaryMemoriesCard(
     onDismiss: () -> Unit,
 ) {
     val sem = AppTheme.colors
-    Card(
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)),
+    Surface(
+        shape = RoundedCornerShape(AppRadius.Card),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(
-                    androidx.compose.ui.graphics.Brush.linearGradient(
-                        listOf(sem.heroGradientStart.copy(alpha = 0.55f), sem.heroGradientEnd.copy(alpha = 0.35f))
-                    )
-                )
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {

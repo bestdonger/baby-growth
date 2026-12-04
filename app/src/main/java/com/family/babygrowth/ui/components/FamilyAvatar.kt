@@ -66,29 +66,63 @@ import coil3.request.ImageRequest
 import com.family.babygrowth.data.FamilyRole
 import com.family.babygrowth.data.PhotoStore
 import com.family.babygrowth.data.db.FamilyMember
+import com.family.babygrowth.ui.theme.AppTheme
 
 private data class RolePalette(val bg: Color, val fg: Color)
 
-private fun paletteForRole(roleCode: String?, displayName: String?): RolePalette = when (FamilyRole.byCode(roleCode)) {
-    FamilyRole.MOM -> RolePalette(Color(0xFFFDE4E1), Color(0xFFB84237))
-    FamilyRole.DAD -> RolePalette(Color(0xFFDDF0EE), Color(0xFF1F6E68))
-    FamilyRole.PATERNAL_GRANDMA -> RolePalette(Color(0xFFFEF0D4), Color(0xFF9C5E14))
-    FamilyRole.PATERNAL_GRANDPA -> RolePalette(Color(0xFFE3EFE2), Color(0xFF33683B))
-    FamilyRole.MATERNAL_GRANDMA -> RolePalette(Color(0xFFFCE4EE), Color(0xFFA63B6C))
-    FamilyRole.MATERNAL_GRANDPA -> RolePalette(Color(0xFFE2ECF7), Color(0xFF2D5B8A))
-    FamilyRole.AUNT_PATERNAL, FamilyRole.AUNT_MATERNAL -> RolePalette(Color(0xFFEDE6FA), Color(0xFF5D3FA3))
-    FamilyRole.UNCLE_PATERNAL, FamilyRole.UNCLE_MATERNAL -> RolePalette(Color(0xFFE1EFF4), Color(0xFF2B6578))
-    FamilyRole.NANNY -> RolePalette(Color(0xFFF7EAD9), Color(0xFF8C5624))
-    FamilyRole.CUSTOM -> {
-        val hash = (displayName?.hashCode() ?: 0) and 0x7fffffff
-        val presets = listOf(
-            RolePalette(Color(0xFFFDE8DC), Color(0xFFA84C24)),
-            RolePalette(Color(0xFFE4F0E8), Color(0xFF2E6B47)),
-            RolePalette(Color(0xFFE6ECFA), Color(0xFF34569C)),
-            RolePalette(Color(0xFFF6E7F5), Color(0xFF853C80)),
-        )
-        presets[hash % presets.size]
+private fun paletteForRole(
+    roleCode: String?,
+    displayName: String?,
+    isDark: Boolean = false,
+): RolePalette = if (!isDark) {
+    when (FamilyRole.byCode(roleCode)) {
+        FamilyRole.MOM -> RolePalette(Color(0xFFFDE4E1), Color(0xFFA8392F))
+        FamilyRole.DAD -> RolePalette(Color(0xFFDDF0EE), Color(0xFF1F6E68))
+        FamilyRole.PATERNAL_GRANDMA -> RolePalette(Color(0xFFFEF0D4), Color(0xFF9C5E14))
+        FamilyRole.PATERNAL_GRANDPA -> RolePalette(Color(0xFFE3EFE2), Color(0xFF33683B))
+        FamilyRole.MATERNAL_GRANDMA -> RolePalette(Color(0xFFFCE4EE), Color(0xFFA63B6C))
+        FamilyRole.MATERNAL_GRANDPA -> RolePalette(Color(0xFFE2ECF7), Color(0xFF2D5B8A))
+        FamilyRole.AUNT_PATERNAL, FamilyRole.AUNT_MATERNAL -> RolePalette(Color(0xFFEDE6FA), Color(0xFF5D3FA3))
+        FamilyRole.UNCLE_PATERNAL, FamilyRole.UNCLE_MATERNAL -> RolePalette(Color(0xFFE1EFF4), Color(0xFF2B6578))
+        FamilyRole.NANNY -> RolePalette(Color(0xFFF7EAD9), Color(0xFF8C5624))
+        FamilyRole.CUSTOM -> {
+            val hash = (displayName?.hashCode() ?: 0) and 0x7fffffff
+            val presets = listOf(
+                RolePalette(Color(0xFFFDE8DC), Color(0xFFA84C24)),
+                RolePalette(Color(0xFFE4F0E8), Color(0xFF2E6B47)),
+                RolePalette(Color(0xFFE6ECFA), Color(0xFF34569C)),
+                RolePalette(Color(0xFFF6E7F5), Color(0xFF853C80)),
+            )
+            presets[hash % presets.size]
+        }
     }
+} else {
+    when (FamilyRole.byCode(roleCode)) {
+        FamilyRole.MOM -> RolePalette(Color(0xFF4E2624), Color(0xFFFABAB4))
+        FamilyRole.DAD -> RolePalette(Color(0xFF1D3D3A), Color(0xFF98E2DB))
+        FamilyRole.PATERNAL_GRANDMA -> RolePalette(Color(0xFF49351A), Color(0xFFF7D094))
+        FamilyRole.PATERNAL_GRANDPA -> RolePalette(Color(0xFF223D27), Color(0xFFA6DFAC))
+        FamilyRole.MATERNAL_GRANDMA -> RolePalette(Color(0xFF4D2437), Color(0xFFF9B6D5))
+        FamilyRole.MATERNAL_GRANDPA -> RolePalette(Color(0xFF20364D), Color(0xFFA6CEF7))
+        FamilyRole.AUNT_PATERNAL, FamilyRole.AUNT_MATERNAL -> RolePalette(Color(0xFF352852), Color(0xFFCDBDFB))
+        FamilyRole.UNCLE_PATERNAL, FamilyRole.UNCLE_MATERNAL -> RolePalette(Color(0xFF1E3A44), Color(0xFF9ADAF0))
+        FamilyRole.NANNY -> RolePalette(Color(0xFF45311D), Color(0xFFF2C89B))
+        FamilyRole.CUSTOM -> {
+            val hash = (displayName?.hashCode() ?: 0) and 0x7fffffff
+            val presets = listOf(
+                RolePalette(Color(0xFF4A2B1D), Color(0xFFF8BE9E)),
+                RolePalette(Color(0xFF213C2B), Color(0xFFA2DFB9)),
+                RolePalette(Color(0xFF233252), Color(0xFFAECCFA)),
+                RolePalette(Color(0xFF452444), Color(0xFFF0B4ED)),
+            )
+            presets[hash % presets.size]
+        }
+    }
+}
+
+internal fun roleAvatarColorsForTest(role: FamilyRole, isDark: Boolean): Pair<Color, Color> {
+    val p = paletteForRole(role.code, role.defaultLabel, isDark = isDark)
+    return p.fg to p.bg
 }
 
 /**
@@ -127,7 +161,7 @@ fun FamilyMemberAvatar(
         else -> rawBadgeText
     }
     val displayGraphemes = FamilyRole.countGraphemes(displayBadge)
-    val pal = paletteForRole(member?.roleCode, label)
+    val pal = paletteForRole(member?.roleCode, label, isDark = AppTheme.colors.isDark)
 
     val boxModifier = modifier
         .size(size)

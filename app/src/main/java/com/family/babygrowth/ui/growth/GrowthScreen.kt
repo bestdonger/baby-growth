@@ -12,9 +12,14 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -37,12 +42,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -85,6 +89,8 @@ import com.family.babygrowth.data.growth.WhoLmsTable
 import com.family.babygrowth.ui.components.ChildSwitcherChip
 import com.family.babygrowth.ui.components.DatePickerField
 import com.family.babygrowth.ui.components.EmptyPlaceholder
+import com.family.babygrowth.ui.components.KeepsakeSegmentedTabs
+import com.family.babygrowth.ui.components.LocalFloatingDockPadding
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.theme.AppTheme
 import kotlinx.coroutines.launch
@@ -226,9 +232,21 @@ fun GrowthScreen(
     val headListState = rememberSaveable(child.id, "growth_head", saver = LazyListState.Saver) { LazyListState() }
     val teethListState = rememberSaveable(child.id, "growth_teeth", saver = LazyListState.Saver) { LazyListState() }
 
+    val dockPadding = LocalFloatingDockPadding.current
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        contentWindowInsets = if (dockPadding > 0.dp) {
+            ScaffoldDefaults.contentWindowInsets.exclude(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
+        } else {
+            ScaffoldDefaults.contentWindowInsets
+        },
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = if (activeTab == GrowthTab.TEETH) Modifier.padding(bottom = dockPadding) else Modifier,
+            )
+        },
         topBar = {
             TopAppBar(
                 title = {
@@ -256,6 +274,7 @@ fun GrowthScreen(
                     },
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.padding(bottom = dockPadding),
                 ) {
                     Icon(Icons.Default.Add, contentDescription = "记一次生长")
                 }
@@ -267,18 +286,13 @@ fun GrowthScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            PrimaryTabRow(
-                selectedTabIndex = pagerState.currentPage,
-                containerColor = MaterialTheme.colorScheme.background,
-            ) {
-                GrowthTab.entries.forEachIndexed { idx, t ->
-                    Tab(
-                        selected = pagerState.currentPage == idx,
-                        onClick = { scope.launch { pagerState.animateScrollToPage(idx) } },
-                        text = { Text(t.label) },
-                    )
-                }
-            }
+            KeepsakeSegmentedTabs(
+                labels = GrowthTab.entries.map { it.label },
+                selectedIndex = pagerState.currentPage,
+                onSelect = { idx -> scope.launch { pagerState.animateScrollToPage(idx) } },
+                pagerProgress = { pagerState.currentPage + pagerState.currentPageOffsetFraction },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            )
 
             HorizontalPager(
                 state = pagerState,
@@ -307,7 +321,7 @@ fun GrowthScreen(
 
                 LazyColumn(
                     state = pageListState,
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 88.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 88.dp + dockPadding),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {

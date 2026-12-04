@@ -32,6 +32,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -67,6 +68,9 @@ import com.family.babygrowth.ui.care.CareScreen
 import com.family.babygrowth.ui.care.SolidFoodLedgerScreen
 import com.family.babygrowth.ui.child.OnboardingScreen
 import com.family.babygrowth.ui.components.AppIcons
+import com.family.babygrowth.ui.components.DockTabItem
+import com.family.babygrowth.ui.components.KeepsakeFloatingDock
+import com.family.babygrowth.ui.components.LocalFloatingDockPadding
 import com.family.babygrowth.ui.diary.DiaryScreen
 import com.family.babygrowth.ui.growth.GrowthScreen
 import com.family.babygrowth.ui.home.HomeScreen
@@ -341,79 +345,30 @@ private fun BabyGrowthAppRoot(
         onDeepLinkConsumed()
     }
 
-    Scaffold(
-        bottomBar = {
-            if (showBottomBar) {
-                Column {
-                    HorizontalDivider(
-                        thickness = 0.8.dp,
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
-                    )
-                    NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-                        TopTab.entries.forEach { tab ->
-                            NavigationBarItem(
-                                selected = currentRoute == tab.route,
-                                onClick = { navigateToTab(tab) },
-                                icon = {
-                                    if (tab == TopTab.ME && latestAvailableUpdate != null) {
-                                        BadgedBox(
-                                            badge = {
-                                                Badge(containerColor = MaterialTheme.colorScheme.error)
-                                            },
-                                        ) {
-                                            Icon(
-                                                imageVector = tab.icon(),
-                                                contentDescription = "${tab.label}（有新版本）",
-                                                modifier = Modifier.size(22.dp),
-                                            )
-                                        }
-                                    } else {
-                                        Icon(
-                                            imageVector = tab.icon(),
-                                            contentDescription = tab.label,
-                                            modifier = Modifier.size(22.dp),
-                                        )
-                                    }
-                                },
-                                label = {
-                                    val isSelected = currentRoute == tab.route
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                                    ) {
-                                        Text(
-                                            text = tab.label,
-                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                        )
-                                        Box(
-                                            modifier = Modifier
-                                                .width(20.dp)
-                                                .height(2.dp)
-                                                .clip(CircleShape)
-                                                .background(
-                                                    if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent
-                                                ),
-                                        )
-                                    }
-                                },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    selectedTextColor = MaterialTheme.colorScheme.primary,
-                                    indicatorColor = MaterialTheme.colorScheme.primaryContainer,
-                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                ),
-                            )
-                        }
-                    }
-                }
-            }
-        },
-    ) { innerPadding ->
-        Box(modifier = Modifier.fillMaxSize().padding(bottom = innerPadding.calculateBottomPadding())) {
+    var measuredDockHeight by remember { mutableStateOf(78.dp) }
+    val effectiveDockPadding = if (showBottomBar) measuredDockHeight + 8.dp else 0.dp
+    val selectedDockIndex = TopTab.entries.indexOfFirst { it.route == currentRoute }.coerceAtLeast(0)
+    val dockItems = remember(latestAvailableUpdate != null) {
+        TopTab.entries.map { tab ->
+            DockTabItem(
+                label = tab.label,
+                icon = tab.icon(),
+                showBadge = tab == TopTab.ME && latestAvailableUpdate != null,
+                contentDescription = if (tab == TopTab.ME && latestAvailableUpdate != null) {
+                    "${tab.label}（有新版本）"
+                } else {
+                    tab.label
+                },
+            )
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        CompositionLocalProvider(LocalFloatingDockPadding provides effectiveDockPadding) {
             NavHost(
                 navController = navController,
                 startDestination = TopTab.HOME.route,
+                modifier = Modifier.fillMaxSize(),
             ) {
                 composable(TopTab.HOME.route) {
                     HomeScreen(
@@ -557,6 +512,20 @@ private fun BabyGrowthAppRoot(
                     }
                 }
             }
+        }
+
+        if (showBottomBar) {
+            KeepsakeFloatingDock(
+                items = dockItems,
+                selectedIndex = selectedDockIndex,
+                onSelect = { idx ->
+                    TopTab.entries.getOrNull(idx)?.let(::navigateToTab)
+                },
+                onHeightMeasured = { h ->
+                    if (h > 0.dp) measuredDockHeight = h
+                },
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
         }
     }
 

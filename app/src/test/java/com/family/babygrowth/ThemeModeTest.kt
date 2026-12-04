@@ -1,8 +1,10 @@
 package com.family.babygrowth
 
 import androidx.compose.ui.graphics.Color
+import com.family.babygrowth.data.FamilyRole
 import com.family.babygrowth.data.ThemeMode
 import com.family.babygrowth.data.ThemePalette
+import com.family.babygrowth.ui.components.roleAvatarColorsForTest
 import com.family.babygrowth.ui.theme.ThemePalettes
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,20 +21,23 @@ class ThemeModeTest {
         assertEquals(ThemeMode.SYSTEM, ThemeMode.fromStoredName(""))
         assertEquals(ThemeMode.SYSTEM, ThemeMode.fromStoredName("UNKNOWN_MODE"))
 
-        assertEquals(ThemePalette.PEACH, ThemePalette.fromStoredId(null))
-        assertEquals(ThemePalette.PEACH, ThemePalette.fromStoredId(""))
-        assertEquals(ThemePalette.PEACH, ThemePalette.fromStoredId("   "))
-        assertEquals(ThemePalette.PEACH, ThemePalette.fromStoredId("NON_EXISTENT_PALETTE"))
+        assertEquals(ThemePalette.NORD, ThemePalette.fromStoredId(null))
+        assertEquals(ThemePalette.NORD, ThemePalette.fromStoredId(""))
+        assertEquals(ThemePalette.NORD, ThemePalette.fromStoredId("   "))
+        assertEquals(ThemePalette.NORD, ThemePalette.fromStoredId("NON_EXISTENT_PALETTE"))
     }
 
     @Test
-    fun legacyV37PaletteIdsMigrateCleanlyToV38Palettes() {
-        assertEquals(ThemePalette.PEACH, ThemePalette.fromStoredId("coral"))
-        assertEquals(ThemePalette.PEACH, ThemePalette.fromStoredId("CORAL"))
+    fun legacyPaletteIdsMigrateCleanlyToSixZeroOverlapPalettes() {
+        assertEquals(ThemePalette.NORD, ThemePalette.fromStoredId("peach"))
+        assertEquals(ThemePalette.NORD, ThemePalette.fromStoredId("PEACH"))
+        assertEquals(ThemePalette.NORD, ThemePalette.fromStoredId("coral"))
+        assertEquals(ThemePalette.NORD, ThemePalette.fromStoredId("CORAL"))
         assertEquals(ThemePalette.ROSE_PINE, ThemePalette.fromStoredId("oat_latte"))
         assertEquals(ThemePalette.NORD, ThemePalette.fromStoredId("sea_mist"))
         assertEquals(ThemePalette.CATPPUCCIN, ThemePalette.fromStoredId("dusk_plum"))
         assertEquals(ThemePalette.MATCHA, ThemePalette.fromStoredId("sage"))
+        assertEquals(6, ThemePalette.entries.size)
     }
 
     @Test
@@ -66,8 +71,8 @@ class ThemeModeTest {
             val matcha = ThemePalettes.resolve(ThemePalette.MATCHA, darkTheme = dark)
             assertNotEquals("MATCHA chartBabyLine must not reuse green primary", matcha.colorScheme.primary, matcha.semantic.chartBabyLine)
 
-            val peach = ThemePalettes.resolve(ThemePalette.PEACH, darkTheme = dark)
-            assertNotEquals("PEACH primary must remain distinct from accentMilk", peach.colorScheme.primary, peach.semantic.accentMilk)
+            val amber = ThemePalettes.resolve(ThemePalette.AMBER_HONEY, darkTheme = dark)
+            assertNotEquals("AMBER_HONEY primary must remain distinct from accentMilk", amber.colorScheme.primary, amber.semantic.accentMilk)
 
             val nord = ThemePalettes.resolve(ThemePalette.NORD, darkTheme = dark)
             assertNotEquals("NORD primary must remain distinct from accentSleep", nord.colorScheme.primary, nord.semantic.accentSleep)
@@ -142,13 +147,21 @@ class ThemeModeTest {
                     Triple("$tag onAccentSolid/accentSolid", sem.onAccentSolid, sem.accentSolid),
                     Triple("$tag accentPaid/accentPaidBg", sem.accentPaid, sem.accentPaidBg),
                     Triple("$tag accentFree/accentFreeBg", sem.accentFree, sem.accentFreeBg),
+                    Triple("$tag mutedInk/surface", sem.mutedInk, cs.surface),
+                    Triple("$tag stamp/stampBg", sem.stamp, sem.stampBg),
+                    Triple("$tag onPrimary/primaryTop", cs.onPrimary, sem.primaryTop),
+                    Triple("$tag onPrimary/primaryBottom", cs.onPrimary, sem.primaryBottom),
+                    Triple("$tag onAccentMilk/milkTop", sem.onAccentMilk, sem.milkTop),
+                    Triple("$tag onAccentMilk/milkBottom", sem.onAccentMilk, sem.milkBottom),
+                    Triple("$tag dockActiveFg/dockActiveBg", sem.dockActiveFg, sem.dockActiveBg),
+                    Triple("$tag dockFg/dockBg", sem.dockFg, sem.dockBg),
                 )
                 for ((name, fg, bg) in textPairs) {
                     val ratio = contrastRatio(compositeOver(fg, bg), bg)
                     assertTrue("$name contrast $ratio < 4.5", ratio >= 4.5)
                 }
 
-                // 首页 Hero 专属双色渐变（heroGradientStart -> heroGradientEnd）全 257 采样点文字 + 合成胶囊日期对比度 >= 4.5
+                // 首页 Hero 专属双色渐变（heroGradientStart -> heroGradientEnd）全 257 采样点文字 + 合成玻璃指标条对比度 >= 4.5
                 for (step in 0..256) {
                     val t = step / 256f
                     val bg = Color(
@@ -159,12 +172,14 @@ class ThemeModeTest {
                     )
                     val ratio = contrastRatio(sem.heroOnBg, bg)
                     assertTrue("$tag hero gradient step=$step contrast $ratio < 4.5", ratio >= 4.5)
+                    val mutedRatio = contrastRatio(sem.heroMuted, bg)
+                    assertTrue("$tag hero muted step=$step contrast $mutedRatio < 4.5", mutedRatio >= 4.5)
 
-                    val pillBg = compositeOver(cs.surface.copy(alpha = 0.88f), bg)
-                    val pillTextRatio = contrastRatio(cs.onSurface, pillBg)
-                    val pillDateRatio = contrastRatio(cs.onSurfaceVariant, pillBg)
-                    assertTrue("$tag hero pill text step=$step contrast $pillTextRatio < 4.5", pillTextRatio >= 4.5)
-                    assertTrue("$tag hero pill date step=$step contrast $pillDateRatio < 4.5", pillDateRatio >= 4.5)
+                    val glassBg = compositeOver(sem.heroGlassBg, bg)
+                    val glassTextRatio = contrastRatio(sem.heroOnBg, glassBg)
+                    val glassMutedRatio = contrastRatio(sem.heroMuted, glassBg)
+                    assertTrue("$tag hero glass text step=$step contrast $glassTextRatio < 4.5", glassTextRatio >= 4.5)
+                    assertTrue("$tag hero glass muted step=$step contrast $glassMutedRatio < 4.5", glassMutedRatio >= 4.5)
                 }
 
                 // 真实渲染合成后的夜间睡眠轨道：surfaceVariant(0.65) over surface，再叠 accentSleep(0.14)
@@ -173,6 +188,10 @@ class ThemeModeTest {
                 val graphicPairs = listOf(
                     Triple("$tag outline/surface", cs.outline, cs.surface),
                     Triple("$tag outline/background", cs.outline, cs.background),
+                    Triple("$tag dockPillBorder/dockBg", cs.primary, sem.dockBg),
+                    Triple("$tag dockPillBorder/dockActiveBg", cs.primary, sem.dockActiveBg),
+                    Triple("$tag segmentedPillBorder/surfaceContainerHigh", cs.outline, cs.surfaceContainerHigh),
+                    Triple("$tag segmentedPillBorder/surface", cs.outline, cs.surface),
                     Triple("$tag navSelectedUnderline/surfaceContainerLow", cs.primary, cs.surfaceContainerLow),
                     Triple("$tag chartGrid/surface", sem.chartGrid, cs.surface),
                     Triple("$tag chartGrid/whoBandInner", sem.chartGrid, sem.whoBandInner),
@@ -188,6 +207,17 @@ class ThemeModeTest {
                     val ratio = contrastRatio(compositeOver(fg, bg), bg)
                     assertTrue("$name contrast $ratio < 3.0", ratio >= 3.0)
                 }
+            }
+        }
+    }
+
+    @Test
+    fun familyRoleAvatarsMeetWcagContrastInBothLightAndDarkModes() {
+        for (role in FamilyRole.entries) {
+            for (dark in listOf(false, true)) {
+                val (fg, bg) = roleAvatarColorsForTest(role, isDark = dark)
+                val ratio = contrastRatio(fg, bg)
+                assertTrue("Role ${role.code} dark=$dark avatar contrast $ratio < 4.5", ratio >= 4.5)
             }
         }
     }
