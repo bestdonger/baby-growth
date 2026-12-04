@@ -28,3 +28,6 @@
 -keepclassmembers class com.family.babygrowth.** {
     *** write$Self(...);
 }
+
+# Keep app enums intact for valueOf() and serialization
+-keep enum com.family.babygrowth.** { *; }
