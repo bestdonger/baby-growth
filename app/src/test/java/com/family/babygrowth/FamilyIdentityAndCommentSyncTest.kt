@@ -18,6 +18,7 @@ import com.family.babygrowth.data.db.SyncTombstone
 import com.family.babygrowth.data.sync.FamilySyncMerger
 import com.family.babygrowth.data.sync.S3ObjectEntry
 import com.family.babygrowth.data.sync.S3PhotoGcPolicy
+import com.family.babygrowth.ui.diary.DiaryGalleryHelper
 import com.family.babygrowth.ui.diary.DiarySearchHelper
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -29,6 +30,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.util.zip.ZipInputStream
 import kotlin.io.path.createTempDirectory
@@ -733,5 +735,49 @@ class FamilyIdentityAndCommentSyncTest {
         assertTrue(schema8Text.contains("\"columnName\": \"authorMemberSyncId\""))
         assertTrue(schema8Text.contains("\"columnName\": \"recordedBySyncId\""))
         assertTrue(schema8Text.contains("\"columnName\": \"askedBySyncId\""))
+    }
+
+    @Test
+    fun familyRoleBadgeTextIsGraphemeSafeForCjkLatinAndEmoji() {
+        assertEquals("外婆", FamilyRole.resolveBadgeText(FamilyRole.MATERNAL_GRANDMA.code, "外婆"))
+        assertEquals("糖", FamilyRole.resolveBadgeText(FamilyRole.MOM.code, "糖果妈妈"))
+        assertEquals("L", FamilyRole.resolveBadgeText(FamilyRole.MOM.code, "Lily"))
+        assertEquals("Li", FamilyRole.resolveBadgeText(FamilyRole.MOM.code, "Li"))
+        // Multi-codepoint ZWJ, variation-selector, flag, and skin-tone emoji must not split
+        assertEquals("🐻‍❄️", FamilyRole.takeGraphemes("🐻‍❄️熊妈", 1))
+        assertEquals("🐻‍❄️", FamilyRole.resolveBadgeText(FamilyRole.MOM.code, "🐻‍❄️熊妈"))
+        assertEquals("❤️妈", FamilyRole.resolveBadgeText(FamilyRole.MOM.code, "❤️妈"))
+        assertEquals("🇨🇳", FamilyRole.takeGraphemes("🇨🇳妈妈", 1))
+        assertEquals("👍🏽", FamilyRole.takeGraphemes("👍🏽妈妈", 1))
+        assertEquals("🏴󠁧󠁢󠁥󠁮󠁧󠁿", FamilyRole.takeGraphemes("🏴󠁧󠁢󠁥󠁮󠁧󠁿妈妈", 1))
+        assertEquals(3, FamilyRole.countGraphemes("🐻‍❄️熊妈"))
+        assertEquals(3, FamilyRole.countGraphemes("🇨🇳妈妈"))
+        assertEquals(3, FamilyRole.countGraphemes("👍🏽妈妈"))
+        assertEquals(3, FamilyRole.countGraphemes("🏴󠁧󠁢󠁥󠁮󠁧󠁿妈妈"))
+        // Stray ZWJ between non-emoji characters must not merge following letter into first grapheme
+        assertEquals("A\u200D", FamilyRole.takeGraphemes("A\u200DB妈", 1))
+        assertEquals(3, FamilyRole.countGraphemes("A\u200DB妈"))
+        assertEquals(1, FamilyRole.countGraphemes("❤️"))
+    }
+
+    @Test
+    fun formatEditorDateHeaderHandlesBirthDayAndSubsequentDays() {
+        val birthDate = LocalDate.of(2025, 11, 20) // 2025-11-20 is Thursday (周四)
+        val birthDayEpoch = birthDate.toEpochDay()
+
+        val (birthWeekday, birthAge) = DiaryGalleryHelper.formatEditorDateHeader(birthDate, birthDayEpoch)
+        assertEquals("周四", birthWeekday)
+        assertEquals("出生当天", birthAge)
+
+        val day10 = birthDate.plusDays(10) // 2025-11-30 is Sunday (周日)
+        val (day10Weekday, day10Age) = DiaryGalleryHelper.formatEditorDateHeader(day10, birthDayEpoch)
+        assertEquals("周日", day10Weekday)
+        assertTrue(day10Age.isNotBlank())
+        assertFalse(day10Age == "出生当天")
+
+        // Before birth day should show prenatal label "即将到来"
+        val beforeBirth = birthDate.minusDays(2)
+        val (_, beforeAge) = DiaryGalleryHelper.formatEditorDateHeader(beforeBirth, birthDayEpoch)
+        assertEquals("即将到来", beforeAge)
     }
 }

@@ -1,6 +1,7 @@
 package com.family.babygrowth.data
 
 import com.family.babygrowth.data.db.FamilyMember
+import java.text.BreakIterator
 
 /**
  * 家庭成员预设角色：
@@ -56,7 +57,73 @@ enum class FamilyRole(
                 ?: snapshotLabel?.trim()?.takeIf { it.isNotEmpty() }
                 ?: ""
 
-        /** 提取内置圆标头像显示短字（1~2 字，长辈易读） */
+        private fun isEmojiPictographicCodePoint(cp: Int): Boolean =
+            cp in 0x1F000..0x1FAFF ||
+                cp in 0x2600..0x27BF ||
+                cp in 0x2300..0x23FF ||
+                cp == 0x2B50 ||
+                cp == 0x2B55 ||
+                cp == 0x3030 ||
+                cp == 0x303D ||
+                cp == 0x3297 ||
+                cp == 0x3299
+
+        /** 按完整字素（grapheme，含代理对/变体选择符/ZWJ 组合 Emoji）拆分边界 */
+        private fun graphemeClusters(text: String): List<String> {
+            if (text.isEmpty()) return emptyList()
+            val it = BreakIterator.getCharacterInstance()
+            it.setText(text)
+            val raw = mutableListOf<String>()
+            var start = it.first()
+            var end = it.next()
+            while (end != BreakIterator.DONE) {
+                raw.add(text.substring(start, end))
+                start = end
+                end = it.next()
+            }
+            if (raw.size <= 1) return raw
+            // 兼容 JDK/旧版 ICU：归并 Emoji ZWJ 序列、变体选择符 (\uFE0F)、肤色修饰符、国旗区域指示符对及 Tag 序列
+            val merged = mutableListOf<String>()
+            var i = 0
+            while (i < raw.size) {
+                val sb = StringBuilder(raw[i])
+                val firstCp = Character.codePointAt(raw[i], 0)
+                var isUnpairedRegionalIndicator = firstCp in 0x1F1E6..0x1F1FF && raw[i].length == Character.charCount(firstCp)
+                i++
+                while (i < raw.size) {
+                    val next = raw[i]
+                    val nextCp = Character.codePointAt(next, 0)
+                    val prevEndsWithZwj = sb.isNotEmpty() && sb[sb.length - 1] == '\u200D'
+                    val nextIsZwjEmoji = prevEndsWithZwj && isEmojiPictographicCodePoint(nextCp)
+                    val nextIsJoinerOrModifier =
+                        next == "\u200D" ||
+                            next == "\uFE0F" ||
+                            next == "\u20E3" ||
+                            nextCp in 0x1F3FB..0x1F3FF || // Fitzpatrick skin-tone modifiers
+                            nextCp in 0xE0020..0xE007F // Emoji tag sequences
+                    val nextCompletesFlag = isUnpairedRegionalIndicator && nextCp in 0x1F1E6..0x1F1FF
+                    if (nextIsZwjEmoji || nextIsJoinerOrModifier || nextCompletesFlag) {
+                        sb.append(next)
+                        if (nextCompletesFlag) isUnpairedRegionalIndicator = false
+                        i++
+                    } else {
+                        break
+                    }
+                }
+                merged.add(sb.toString())
+            }
+            return merged
+        }
+
+        /** 按完整字素（grapheme）安全截取，防止含 Emoji / 代理对的昵称被截断成乱码 */
+        fun takeGraphemes(text: String, maxCount: Int): String {
+            if (maxCount <= 0 || text.isEmpty()) return ""
+            return graphemeClusters(text).take(maxCount).joinToString("")
+        }
+
+        fun countGraphemes(text: String): Int = graphemeClusters(text).size
+
+        /** 提取内置圆标头像显示短字（1~2 个完整字素，长辈易读） */
         fun resolveBadgeText(roleCode: String?, displayName: String?): String {
             val cleanName = displayName?.trim().orEmpty()
             val role = byCode(roleCode)
@@ -64,7 +131,8 @@ enum class FamilyRole(
                 return role.badgeText
             }
             if (cleanName.isNotEmpty()) {
-                return if (cleanName.length <= 2) cleanName else cleanName.take(1)
+                val graphemes = countGraphemes(cleanName)
+                return if (graphemes <= 2) cleanName else takeGraphemes(cleanName, 1)
             }
             return role.badgeText
         }

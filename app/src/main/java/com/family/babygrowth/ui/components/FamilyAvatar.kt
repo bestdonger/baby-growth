@@ -48,9 +48,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -97,28 +103,44 @@ fun FamilyMemberAvatar(
     modifier: Modifier = Modifier,
     fallbackLabel: String = "",
     size: Dp = 28.dp,
+    decorative: Boolean = false,
 ) {
     val ctx = LocalContext.current
     val density = LocalDensity.current
+    val fontScale = LocalConfiguration.current.fontScale
     val decodePx = with(density) { (size * 2.5f).roundToPx().coerceIn(72, 256) }
     val avatarRefreshEpoch by photoStore.avatarRefreshEpoch.collectAsState()
     val avatarFile = remember(member?.avatarPath, avatarRefreshEpoch) {
         member?.avatarPath?.takeIf { it.isNotBlank() }?.let { photoStore.fileOfOrNull(it) }
             ?.takeIf { it.exists() && it.isFile && it.length() > 0L }
     }
+    var imageLoadFailed by remember(avatarFile, avatarRefreshEpoch) { mutableStateOf(false) }
     val label = FamilyRole.resolveDisplayName(member, fallbackLabel)
-    val badgeText = FamilyRole.resolveBadgeText(member?.roleCode, label)
+    val rawBadgeText = FamilyRole.resolveBadgeText(member?.roleCode, label)
+    val badgeGraphemes = FamilyRole.countGraphemes(rawBadgeText)
+    // 系统大字号下双字圆标自动降级为单字素；极小头像叠加超大字号时回退为人物图标，避免裁切
+    val showPersonFallback = fontScale >= 1.75f && size <= 20.dp
+    val displayBadge = when {
+        showPersonFallback -> ""
+        badgeGraphemes >= 2 && (fontScale >= 1.25f || (size <= 20.dp && fontScale >= 1.15f)) ->
+            FamilyRole.takeGraphemes(rawBadgeText, 1)
+        else -> rawBadgeText
+    }
+    val displayGraphemes = FamilyRole.countGraphemes(displayBadge)
     val pal = paletteForRole(member?.roleCode, label)
+
+    val boxModifier = modifier
+        .size(size)
+        .clip(CircleShape)
+        .background(pal.bg)
+        .border(0.6.dp, pal.fg.copy(alpha = 0.22f), CircleShape)
+        .let { if (decorative) it.clearAndSetSemantics {} else it }
 
     Box(
         contentAlignment = Alignment.Center,
-        modifier = modifier
-            .size(size)
-            .clip(CircleShape)
-            .background(pal.bg)
-            .border(0.6.dp, pal.fg.copy(alpha = 0.22f), CircleShape),
+        modifier = boxModifier,
     ) {
-        if (avatarFile != null) {
+        if (avatarFile != null && !imageLoadFailed) {
             AsyncImage(
                 model = remember(avatarFile, decodePx) {
                     ImageRequest.Builder(ctx)
@@ -126,23 +148,34 @@ fun FamilyMemberAvatar(
                         .size(decodePx)
                         .build()
                 },
-                contentDescription = label.ifBlank { "家庭成员头像" },
+                contentDescription = if (decorative) null else label.ifBlank { "家庭成员头像" },
                 contentScale = ContentScale.Crop,
+                onError = { imageLoadFailed = true },
                 modifier = Modifier.fillMaxSize(),
             )
-        } else if (badgeText.isNotBlank()) {
+        } else if (displayBadge.isNotBlank()) {
             val fontSizeSp = when {
-                size <= 20.dp -> if (badgeText.length >= 2) 8.sp else 10.sp
-                size <= 26.dp -> if (badgeText.length >= 2) 9.5.sp else 12.sp
-                size <= 36.dp -> if (badgeText.length >= 2) 11.sp else 14.sp
-                else -> if (badgeText.length >= 2) 13.sp else 17.sp
+                size <= 20.dp -> if (displayGraphemes >= 2) 8.sp else 10.sp
+                size <= 26.dp -> if (displayGraphemes >= 2) 9.5.sp else 12.sp
+                size <= 36.dp -> if (displayGraphemes >= 2) 11.sp else 14.sp
+                else -> if (displayGraphemes >= 2) 13.sp else 17.sp
             }
             Text(
-                text = badgeText,
-                fontSize = fontSizeSp,
-                fontWeight = FontWeight.Bold,
-                color = pal.fg,
+                text = displayBadge,
+                style = TextStyle(
+                    fontSize = fontSizeSp,
+                    lineHeight = fontSizeSp,
+                    fontWeight = FontWeight.Bold,
+                    color = pal.fg,
+                    textAlign = TextAlign.Center,
+                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                    lineHeightStyle = LineHeightStyle(
+                        alignment = LineHeightStyle.Alignment.Center,
+                        trim = LineHeightStyle.Trim.Both,
+                    ),
+                ),
                 maxLines = 1,
+                softWrap = false,
             )
         } else {
             Icon(

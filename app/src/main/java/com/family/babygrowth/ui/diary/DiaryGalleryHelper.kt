@@ -71,6 +71,28 @@ data class WallReturnTarget(
 
 object DiaryGalleryHelper {
 
+    /** 格式化成长手记页头日期附注（星期 + 当天月龄，补录出生当天显示「出生当天」而非「今天出生」） */
+    fun formatEditorDateHeader(
+        date: LocalDate,
+        childBirthDay: Long,
+    ): Pair<String, String> {
+        val weekday = when (date.dayOfWeek) {
+            java.time.DayOfWeek.MONDAY -> "周一"
+            java.time.DayOfWeek.TUESDAY -> "周二"
+            java.time.DayOfWeek.WEDNESDAY -> "周三"
+            java.time.DayOfWeek.THURSDAY -> "周四"
+            java.time.DayOfWeek.FRIDAY -> "周五"
+            java.time.DayOfWeek.SATURDAY -> "周六"
+            java.time.DayOfWeek.SUNDAY -> "周日"
+        }
+        val ageLabel = if (date.toEpochDay() == childBirthDay) {
+            "出生当天"
+        } else {
+            Formatters.ageText(childBirthDay, date)
+        }
+        return weekday to ageLabel
+    }
+
     fun buildCaption(
         entry: DiaryEntry,
         date: LocalDate,
