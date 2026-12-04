@@ -111,8 +111,7 @@ fun HealthHubScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .padding(bottom = dockPadding),
+                .padding(innerPadding),
         ) {
             KeepsakeSegmentedTabs(
                 labels = HealthSubTab.entries.map { it.label },

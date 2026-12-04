@@ -47,6 +47,7 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -69,11 +70,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.family.babygrowth.ui.theme.AppTheme
 
-/** 严格 4 级圆角阶梯（消除全 App 13 种杂乱圆角） */
+/** 严格 4 级圆角阶梯（消除全 App 杂乱圆角） */
 object AppRadius {
     val Hero: Dp = 24.dp
-    val Card: Dp = 18.dp
-    val Control: Dp = 12.dp
+    val Card: Dp = 20.dp
+    val Control: Dp = 14.dp
     val Pill: Dp = 999.dp
 }
 
@@ -148,7 +149,77 @@ fun Modifier.specularTopRim(
     }
 }
 
-/** 物理 1px 精致分割线（替代笨重 1dp 粗线，适配各像素密度） */
+/**
+ * 统一精致纸感悬浮卡片：
+ * - 柔和纸面纵向微渐变 + 精致 0.8dp 柔光细描边 + 轻盈环境阴影
+ * - 可选顶部克制语义微晕（如逾期/临期提示）与动态高亮边框色
+ */
+@Composable
+fun KeepsakeSurfaceCard(
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+    shape: Shape = RoundedCornerShape(AppRadius.Card),
+    borderColor: Color? = null,
+    borderWidth: Dp = 0.8.dp,
+    accentWash: Color? = null,
+    content: @Composable () -> Unit,
+) {
+    val sem = AppTheme.colors
+    val cs = MaterialTheme.colorScheme
+    val resolvedBorder = borderColor ?: cs.outlineVariant.copy(alpha = if (sem.isDark) 0.52f else 0.58f)
+    val elevation = if (sem.isDark) 4.dp else 2.dp
+    val surfaceTop = if (sem.isDark) cs.surfaceContainerLow else cs.surface
+    val surfaceBottom = if (sem.isDark) cs.surface else cs.surfaceContainerLowest
+    val bgBrush = Brush.verticalGradient(listOf(surfaceTop, surfaceBottom))
+
+    val innerBody: @Composable () -> Unit = {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(bgBrush)
+                .then(
+                    if (accentWash != null) {
+                        Modifier.background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    accentWash.copy(alpha = if (sem.isDark) 0.22f else 0.16f),
+                                    Color.Transparent,
+                                ),
+                                endY = 180f,
+                            ),
+                        )
+                    } else {
+                        Modifier
+                    },
+                ),
+        ) {
+            content()
+        }
+    }
+
+    if (onClick != null) {
+        Surface(
+            onClick = onClick,
+            shape = shape,
+            color = cs.surface,
+            border = BorderStroke(borderWidth, resolvedBorder),
+            shadowElevation = elevation,
+            modifier = modifier.fillMaxWidth(),
+            content = innerBody,
+        )
+    } else {
+        Surface(
+            shape = shape,
+            color = cs.surface,
+            border = BorderStroke(borderWidth, resolvedBorder),
+            shadowElevation = elevation,
+            modifier = modifier.fillMaxWidth(),
+            content = innerBody,
+        )
+    }
+}
+
+/** 物理 1px 精致分割线（适配各像素密度） */
 @Composable
 fun HairlineRule(
     modifier: Modifier = Modifier,
@@ -164,9 +235,10 @@ fun HairlineRule(
 }
 
 /**
- * T2 跟手滑动分段胶囊 Tabs：
- * - 哑光胶囊轨道 + 单颗带清晰轮廓的哑光滑块（传 pagerProgress 时直接绑定 HorizontalPager 手指位移，零每帧重排）
- * - 支持 RTL 镜像、大字号双行折行，替代笨重下划线 PrimaryTabRow。
+ * 轻盈柔雾圆角分段 Tabs（上 Tab）：
+ * - 紧凑 40–42dp 柔方圆雾面轨道 + 浮起亮面微渐变滑块（无生硬深灰描边）
+ * - 选中文字采用主题主色加粗；传 pagerProgress 时绑定 HorizontalPager 跟手滑动（零每帧重排）
+ * - 支持 RTL 镜像、大字号双行与窄屏横向滚动保底
  */
 @Composable
 fun KeepsakeSegmentedTabs(
@@ -178,18 +250,24 @@ fun KeepsakeSegmentedTabs(
 ) {
     if (labels.isEmpty()) return
     val count = labels.size
+    val sem = AppTheme.colors
+    val cs = MaterialTheme.colorScheme
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val fontScale = LocalConfiguration.current.fontScale
     val animatedIndex by animateFloatAsState(
         targetValue = selectedIndex.toFloat(),
-        animationSpec = tween(durationMillis = 210, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
         label = "segmented_tab_slider",
     )
     var trackWidthPx by remember { mutableIntStateOf(0) }
-    val innerPad = 4.dp
+    val innerPad = 3.dp
+    val trackShape = RoundedCornerShape(14.dp)
+    val pillShape = RoundedCornerShape(11.dp)
     val density = LocalDensity.current
 
     val labelStyle = MaterialTheme.typography.labelMedium.copy(
+        fontSize = 13.sp,
+        lineHeight = 16.sp,
         platformStyle = PlatformTextStyle(includeFontPadding = false),
         lineHeightStyle = LineHeightStyle(
             alignment = LineHeightStyle.Alignment.Center,
@@ -197,16 +275,28 @@ fun KeepsakeSegmentedTabs(
         ),
     )
 
+    val pillGradient = if (sem.isDark) {
+        Brush.verticalGradient(listOf(cs.surfaceContainer, cs.surface))
+    } else {
+        Brush.verticalGradient(listOf(cs.surface, cs.surfaceContainerLowest))
+    }
+    val trackBg = if (sem.isDark) {
+        cs.surfaceContainerLowest.copy(alpha = 0.85f)
+    } else {
+        cs.surfaceContainerHigh.copy(alpha = 0.72f)
+    }
+
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(AppRadius.Pill))
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .clip(trackShape)
+            .background(trackBg)
+            .border(0.6.dp, cs.outlineVariant.copy(alpha = 0.45f), trackShape)
             .padding(innerPad),
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val narrowScrollable = maxWidth < (count * 48).dp
-            val fixedSlotDp = 56.dp
+            val fixedSlotDp = 58.dp
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -214,7 +304,6 @@ fun KeepsakeSegmentedTabs(
                     .onSizeChanged { trackWidthPx = it.width }
                     .selectableGroup(),
             ) {
-                // 共享滑动胶囊（仅在绘制阶段通过 graphicsLayer 平移，零重排，兼容 RTL）
                 val slotWidthPx = when {
                     narrowScrollable -> with(density) { fixedSlotDp.toPx() }
                     count > 0 && trackWidthPx > 0 -> trackWidthPx.toFloat() / count
@@ -222,7 +311,6 @@ fun KeepsakeSegmentedTabs(
                 }
                 if (slotWidthPx > 0f) {
                     val slotWidthDp = with(density) { slotWidthPx.toDp() }
-                    val pillShape = RoundedCornerShape(AppRadius.Pill)
                     Box(
                         modifier = Modifier
                             .width(slotWidthDp)
@@ -238,10 +326,14 @@ fun KeepsakeSegmentedTabs(
                             modifier = Modifier
                                 .width(slotWidthDp)
                                 .fillMaxHeight()
-                                .shadow(elevation = 1.dp, shape = pillShape, clip = false)
+                                .shadow(elevation = if (sem.isDark) 3.dp else 2.dp, shape = pillShape, clip = false)
                                 .clip(pillShape)
-                                .background(MaterialTheme.colorScheme.surface)
-                                .border(1.dp, MaterialTheme.colorScheme.outline, pillShape),
+                                .background(pillGradient)
+                                .border(
+                                    width = 0.6.dp,
+                                    color = cs.primary.copy(alpha = if (sem.isDark) 0.34f else 0.20f),
+                                    shape = pillShape,
+                                ),
                         )
                     }
                 }
@@ -262,10 +354,10 @@ fun KeepsakeSegmentedTabs(
                                         Modifier.width(fixedSlotDp)
                                     } else {
                                         Modifier.weight(1f)
-                                    }
+                                    },
                                 )
-                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                .clip(RoundedCornerShape(AppRadius.Pill))
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 36.dp)
+                                .clip(pillShape)
                                 .selectable(
                                     selected = isSelected,
                                     role = Role.Tab,
@@ -279,7 +371,7 @@ fun KeepsakeSegmentedTabs(
                                 text = displayLabel,
                                 style = labelStyle,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (isSelected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = if (isSelected) cs.primary else cs.onSurfaceVariant,
                                 textAlign = TextAlign.Center,
                                 maxLines = 2,
                                 softWrap = true,
@@ -301,10 +393,10 @@ data class DockTabItem(
 )
 
 /**
- * T1 主琉璃悬浮 Dock + T2 纯净品牌色跟手滑动胶囊：
- * - 5 个入口始终带清晰中文标签（长辈零猜测，大字号自动双行，超窄屏保持 >= 48dp 触控宽度）
- * - 主题专属色相玻璃底 + 顶沿单次丝绸高光（外阴影不被裁切，滑块带清晰主题色描边）
- * - 自动回报真实占用高度给 LocalFloatingDockPadding，防止遮挡列表末条
+ * 半透明磨砂玻璃悬浮 Dock + 主题色流光渐变滑块（底 Tab）：
+ * - 真正半透明玻璃底座（列表滚动穿过底栏柔和透视）+ 顶亮底淡玻璃描边 + 柔和悬浮外阴影
+ * - 选中态采用纯净主题色流光渐变胶囊（primaryTop → primaryBottom）配反色图标文字，彻底告别生硬线框
+ * - 5 个中文标签常显，支持 RTL、大字号双行与窄屏 >= 48dp 滚动触控保底
  */
 @Composable
 fun KeepsakeFloatingDock(
@@ -316,11 +408,12 @@ fun KeepsakeFloatingDock(
 ) {
     if (items.isEmpty()) return
     val sem = AppTheme.colors
+    val cs = MaterialTheme.colorScheme
     val density = LocalDensity.current
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val windowWidthDp = with(density) { LocalWindowInfo.current.containerSize.width.toDp().value }
     val outerHorizontalPad = if (windowWidthDp < 300f) 6.dp else 14.dp
-    val innerPad = if (windowWidthDp < 300f) 4.dp else 6.dp
+    val innerPad = if (windowWidthDp < 300f) 4.dp else 5.dp
 
     val animatedIndex by animateFloatAsState(
         targetValue = selectedIndex.coerceIn(0, items.lastIndex).toFloat(),
@@ -328,8 +421,8 @@ fun KeepsakeFloatingDock(
         label = "floating_dock_slider",
     )
     var innerRowWidthPx by remember { mutableIntStateOf(0) }
-    val dockShape = RoundedCornerShape(26.dp)
-    val activePillShape = RoundedCornerShape(20.dp)
+    val dockShape = RoundedCornerShape(28.dp)
+    val activePillShape = RoundedCornerShape(22.dp)
     val labelStyle = MaterialTheme.typography.labelSmall.copy(
         fontSize = 11.sp,
         lineHeight = 13.sp,
@@ -339,6 +432,20 @@ fun KeepsakeFloatingDock(
             trim = LineHeightStyle.Trim.Both,
         ),
     )
+
+    val glassBorderBrush = Brush.verticalGradient(
+        colors = listOf(
+            sem.specular.copy(alpha = if (sem.isDark) 0.42f else 0.85f),
+            sem.dockBorder.copy(alpha = if (sem.isDark) 0.34f else 0.32f),
+        ),
+    )
+    val glassSheenBrush = Brush.verticalGradient(
+        colors = listOf(
+            sem.specular.copy(alpha = if (sem.isDark) 0.10f else 0.28f),
+            Color.Transparent,
+        ),
+    )
+    val activePillBrush = Brush.verticalGradient(listOf(sem.primaryTop, sem.primaryBottom))
 
     Box(
         modifier = modifier
@@ -351,18 +458,19 @@ fun KeepsakeFloatingDock(
     ) {
         Surface(
             shape = dockShape,
-            color = sem.dockBg,
-            border = BorderStroke(1.dp, sem.dockBorder.copy(alpha = 0.52f)),
-            shadowElevation = if (sem.isDark) 8.dp else 6.dp,
+            color = sem.dockBg.copy(alpha = if (sem.isDark) 0.88f else 0.84f),
+            border = BorderStroke(0.9.dp, glassBorderBrush),
+            shadowElevation = if (sem.isDark) 10.dp else 7.dp,
             modifier = Modifier.fillMaxWidth(),
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .background(glassSheenBrush)
                     .specularTopRim(
                         color = sem.specular,
-                        alpha = if (sem.isDark) 0.34f else 0.72f,
-                        insetHorizontal = 18.dp,
+                        alpha = if (sem.isDark) 0.38f else 0.78f,
+                        insetHorizontal = 20.dp,
                     )
                     .padding(innerPad),
             ) {
@@ -395,9 +503,10 @@ fun KeepsakeFloatingDock(
                                     modifier = Modifier
                                         .width(slotWidthDp)
                                         .fillMaxHeight()
+                                        .shadow(elevation = if (sem.isDark) 4.dp else 2.dp, shape = activePillShape, clip = false)
                                         .clip(activePillShape)
-                                        .background(sem.dockActiveBg)
-                                        .border(1.dp, MaterialTheme.colorScheme.primary, activePillShape),
+                                        .background(activePillBrush)
+                                        .specularTopRim(sem.specular, alpha = 0.28f, insetHorizontal = 10.dp),
                                 )
                             }
                         }
@@ -405,7 +514,7 @@ fun KeepsakeFloatingDock(
                         Row(modifier = if (narrowScrollable) Modifier else Modifier.fillMaxWidth()) {
                             items.forEachIndexed { idx, item ->
                                 val isSelected = idx == selectedIndex
-                                val tint = if (isSelected) sem.dockActiveFg else sem.dockFg
+                                val tint = if (isSelected) cs.onPrimary else sem.dockFg
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
@@ -415,7 +524,7 @@ fun KeepsakeFloatingDock(
                                                 Modifier.width(52.dp)
                                             } else {
                                                 Modifier.weight(1f).defaultMinSize(minWidth = 48.dp)
-                                            }
+                                            },
                                         )
                                         .defaultMinSize(minHeight = 50.dp)
                                         .clip(activePillShape)
@@ -430,7 +539,7 @@ fun KeepsakeFloatingDock(
                                     if (item.showBadge) {
                                         BadgedBox(
                                             badge = {
-                                                Badge(containerColor = MaterialTheme.colorScheme.error)
+                                                Badge(containerColor = cs.error)
                                             },
                                         ) {
                                             Icon(

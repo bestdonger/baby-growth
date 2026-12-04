@@ -155,6 +155,8 @@ class ThemeModeTest {
                     Triple("$tag onAccentMilk/milkBottom", sem.onAccentMilk, sem.milkBottom),
                     Triple("$tag dockActiveFg/dockActiveBg", sem.dockActiveFg, sem.dockActiveBg),
                     Triple("$tag dockFg/dockBg", sem.dockFg, sem.dockBg),
+                    Triple("$tag segmentedActiveText/pillTop", cs.primary, if (dark) cs.surfaceContainer else cs.surface),
+                    Triple("$tag segmentedActiveText/pillBottom", cs.primary, if (dark) cs.surface else cs.surfaceContainerLowest),
                 )
                 for ((name, fg, bg) in textPairs) {
                     val ratio = contrastRatio(compositeOver(fg, bg), bg)
@@ -188,10 +190,8 @@ class ThemeModeTest {
                 val graphicPairs = listOf(
                     Triple("$tag outline/surface", cs.outline, cs.surface),
                     Triple("$tag outline/background", cs.outline, cs.background),
-                    Triple("$tag dockPillBorder/dockBg", cs.primary, sem.dockBg),
-                    Triple("$tag dockPillBorder/dockActiveBg", cs.primary, sem.dockActiveBg),
-                    Triple("$tag segmentedPillBorder/surfaceContainerHigh", cs.outline, cs.surfaceContainerHigh),
-                    Triple("$tag segmentedPillBorder/surface", cs.outline, cs.surface),
+                    Triple("$tag dockGradientTop/dockBg", sem.primaryTop, sem.dockBg),
+                    Triple("$tag dockGradientBottom/dockBg", sem.primaryBottom, sem.dockBg),
                     Triple("$tag navSelectedUnderline/surfaceContainerLow", cs.primary, cs.surfaceContainerLow),
                     Triple("$tag chartGrid/surface", sem.chartGrid, cs.surface),
                     Triple("$tag chartGrid/whoBandInner", sem.chartGrid, sem.whoBandInner),
