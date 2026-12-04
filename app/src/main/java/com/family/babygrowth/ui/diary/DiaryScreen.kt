@@ -29,10 +29,12 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -62,6 +64,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -127,17 +130,23 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import com.family.babygrowth.AppContainer
+import com.family.babygrowth.data.FamilyRole
 import com.family.babygrowth.data.Formatters
 import com.family.babygrowth.data.Milestones
 import com.family.babygrowth.data.PhotoStore
 import com.family.babygrowth.data.db.Child
+import com.family.babygrowth.data.db.DiaryComment
 import com.family.babygrowth.data.db.DiaryEntry
 import com.family.babygrowth.data.db.DiaryVideo
+import com.family.babygrowth.data.db.FamilyMember
 import com.family.babygrowth.data.db.Photo
 import java.io.File
 import com.family.babygrowth.ui.components.ChildSwitcherChip
 import com.family.babygrowth.ui.components.DatePickerField
 import com.family.babygrowth.ui.components.EmptyPlaceholder
+import com.family.babygrowth.ui.components.FamilyIdentityPickerSheet
+import com.family.babygrowth.ui.components.FamilyIdentitySwitcherChip
+import com.family.babygrowth.ui.components.FamilyMemberAvatar
 import com.family.babygrowth.ui.components.PhotoStrip
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.components.rememberCurrentDate
@@ -201,6 +210,16 @@ fun DiaryScreen(
     val videosByDiarySyncId = remember(rawVideos, child.id) {
         rawVideos.filter { it.childId == child.id }.groupBy { it.diarySyncId }
     }
+    val familyMembers by container.repo.familyMembers.collectAsState(initial = emptyList())
+    val activeMember by container.repo.activeFamilyMember.collectAsState(initial = null)
+    val membersBySyncId = remember(familyMembers) { familyMembers.associateBy { it.syncId } }
+    val rawComments by remember(child.id) { container.repo.diaryComments(child.id) }.collectAsState(initial = emptyList())
+    val commentsByDiarySyncId = remember(rawComments, child.id) {
+        rawComments.filter { it.childId == child.id }.groupBy { it.diarySyncId }
+    }
+    var showIdentityPicker by remember { mutableStateOf(false) }
+    var detailEntryId by remember(child.id) { mutableStateOf<Long?>(null) }
+    var detailFocusCommentInput by remember(child.id) { mutableStateOf(false) }
 
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 }) // 0=全部日记, 1=里程碑, 2=照片墙
     val selectedTab = pagerState.currentPage
@@ -268,11 +287,11 @@ fun DiaryScreen(
     val milestoneEntries = remember(entries) { entries.filter { !it.first.milestone.isNullOrBlank() } }
     val memories = remember(entries, today, zone) { DiaryMemoryHelper.findMemories(entries, today = today, zone = zone) }
     val showMemoriesCard = dismissedMemoryEpochDay != today.toEpochDay() && searchQuery.isBlank() && memories.isNotEmpty()
-    val displayedDiaryEntries = remember(entries, searchQuery, zone) {
-        DiarySearchHelper.filter(entries, searchQuery, zone)
+    val displayedDiaryEntries = remember(entries, searchQuery, zone, commentsByDiarySyncId, membersBySyncId) {
+        DiarySearchHelper.filter(entries, searchQuery, zone, commentsByDiarySyncId, membersBySyncId)
     }
-    val displayedMilestoneEntries = remember(milestoneEntries, searchQuery, zone) {
-        DiarySearchHelper.filter(milestoneEntries, searchQuery, zone)
+    val displayedMilestoneEntries = remember(milestoneEntries, searchQuery, zone, commentsByDiarySyncId, membersBySyncId) {
+        DiarySearchHelper.filter(milestoneEntries, searchQuery, zone, commentsByDiarySyncId, membersBySyncId)
     }
     val totalMediaCount = remember(entries, videosByDiarySyncId) {
         entries.sumOf { (entry, photos) ->
@@ -312,7 +331,7 @@ fun DiaryScreen(
     }
 
     // 系统返回键在搜索态下优先退出搜索并收起键盘（不抢占弹窗/编辑器/大图浏览器的返回）
-    BackHandler(enabled = searchOpen && viewerSession == null && !showEditor && deletingEntry == null) {
+    BackHandler(enabled = searchOpen && viewerSession == null && !showEditor && deletingEntry == null && detailEntryId == null && !showIdentityPicker) {
         searchQuery = ""
         searchOpen = false
         pendingSearchFocus = false
@@ -346,6 +365,11 @@ fun DiaryScreen(
                     )
                 },
                 actions = {
+                    FamilyIdentitySwitcherChip(
+                        activeMember = activeMember,
+                        photoStore = container.photoStore,
+                        onClick = { showIdentityPicker = true },
+                    )
                     IconButton(
                         onClick = {
                             if (searchOpen) {
@@ -368,7 +392,7 @@ fun DiaryScreen(
                     }
                     Box {
                         TextButton(onClick = { showKeepsakeMenu = true }) {
-                            Text("纪念", fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            Text("纪念", fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                         }
                         DropdownMenu(
                             expanded = showKeepsakeMenu,
@@ -452,7 +476,7 @@ fun DiaryScreen(
                     value = searchQuery,
                     onValueChange = { if (it.length <= 60) searchQuery = it },
                     label = { Text("搜索日记", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    placeholder = { Text("搜标题、正文、里程碑或日期", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    placeholder = { Text("搜标题、正文、发布人、评论或日期", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                     trailingIcon = if (searchQuery.isNotEmpty()) {
                         {
@@ -671,9 +695,8 @@ fun DiaryScreen(
                                 memories = memories,
                                 photoStore = container.photoStore,
                                 onOpenMemory = { mem ->
-                                    editing = mem.entry to mem.photos
-                                    prefillMilestone = ""
-                                    showEditor = true
+                                    detailEntryId = mem.entry.id
+                                    detailFocusCommentInput = false
                                 },
                                 onDismiss = { dismissedMemoryEpochDay = today.toEpochDay() },
                             )
@@ -716,13 +739,25 @@ fun DiaryScreen(
                                 targetValue = if (isCardHighlighted) MaterialTheme.colorScheme.primary else Color.Transparent,
                                 label = "card_highlight",
                             )
+                            val entryComments = if (entry.syncId.isNotBlank()) commentsByDiarySyncId[entry.syncId].orEmpty() else emptyList()
                             DiaryCard(
                                 child = child,
                                 entry = entry,
                                 galleryItems = entryGallery,
+                                comments = entryComments,
+                                membersBySyncId = membersBySyncId,
+                                searchQuery = searchQuery,
                                 photoStore = container.photoStore,
                                 highlightBorderColor = cardBorder,
                                 onClick = {
+                                    detailEntryId = entry.id
+                                    detailFocusCommentInput = false
+                                },
+                                onCommentClick = {
+                                    detailEntryId = entry.id
+                                    detailFocusCommentInput = true
+                                },
+                                onEdit = {
                                     editing = entry to photos
                                     showEditor = true
                                 },
@@ -792,11 +827,9 @@ fun DiaryScreen(
             },
             onOpenAchievedEntry = { achieved ->
                 showMilestoneGuide = false
-                val pair = entries.firstOrNull { it.first.id == achieved.id }
-                if (pair != null) {
-                    editing = pair
-                    prefillMilestone = ""
-                    showEditor = true
+                if (entries.any { it.first.id == achieved.id }) {
+                    detailEntryId = achieved.id
+                    detailFocusCommentInput = false
                 }
             },
         )
@@ -813,6 +846,9 @@ fun DiaryScreen(
             initialVideos = editingVideos,
             prefillMilestone = if (editing == null) prefillMilestone else "",
             allChildEntries = entries.map { it.first },
+            familyMembers = familyMembers,
+            activeMember = activeMember,
+            onEnsureMember = { role, customName -> container.repo.selectOrEnsureRole(role, customName, setLocalActive = false) },
             photoStore = container.photoStore,
             onCleanupDraftPhotos = container.repo::scheduleCleanupUnreferencedPhotos,
             onDismiss = {
@@ -820,8 +856,15 @@ fun DiaryScreen(
                 editing = null
                 prefillMilestone = ""
             },
-            onSave = { entry, paths, addedVideos, removedVideoSyncIds ->
-                container.repo.saveDiary(entry, paths, addedVideos = addedVideos, removedVideoSyncIds = removedVideoSyncIds)
+            onSave = { entry, paths, addedVideos, removedVideoSyncIds, overrideAuthorSyncId, authorChanged ->
+                container.repo.saveDiary(
+                    entry = entry,
+                    photoPaths = paths,
+                    addedVideos = addedVideos,
+                    removedVideoSyncIds = removedVideoSyncIds,
+                    overrideAuthorMemberSyncId = overrideAuthorSyncId,
+                    authorExplicitlyChanged = authorChanged,
+                )
             },
             onSaveSucceeded = {
                 showEditor = false
@@ -832,9 +875,32 @@ fun DiaryScreen(
     }
 
     viewerSession?.let { session ->
+        val entriesById = remember(entries) { entries.associateBy { it.first.id } }
         DiaryPhotoViewerDialog(
             session = session,
             photoStore = container.photoStore,
+            authorLabelForEntry = { entryId ->
+                val e = entriesById[entryId]?.first
+                if (e != null) {
+                    FamilyRole.resolveDisplayName(
+                        member = e.authorMemberSyncId?.let(membersBySyncId::get),
+                        snapshotLabel = e.authorLabelSnapshot,
+                    )
+                } else ""
+            },
+            commentCountForEntry = { entryId, entrySyncId ->
+                val sid = entrySyncId.ifBlank { entriesById[entryId]?.first?.syncId.orEmpty() }
+                if (sid.isNotBlank()) commentsByDiarySyncId[sid].orEmpty().size else 0
+            },
+            onOpenComments = { entryId ->
+                if (detailEntryId == entryId) {
+                    viewerSession = null
+                    detailFocusCommentInput = true
+                } else if (entriesById.containsKey(entryId)) {
+                    detailEntryId = entryId
+                    detailFocusCommentInput = false
+                }
+            },
             onDismiss = { dismissedIndex ->
                 viewerSession = null
                 when (session.source) {
@@ -896,6 +962,102 @@ fun DiaryScreen(
             },
         )
     }
+
+    detailEntryId?.let { targetId ->
+        val livePair = entries.firstOrNull { it.first.id == targetId }
+        if (livePair == null) {
+            LaunchedEffect(targetId) { detailEntryId = null }
+        } else {
+            val (entry, photos) = livePair
+            val entryVideos = if (entry.syncId.isNotBlank()) videosByDiarySyncId[entry.syncId].orEmpty() else emptyList()
+            val entryGallery = remember(entry, photos, entryVideos, child.birthDay) {
+                DiaryGalleryHelper.buildEntryGallery(entry, photos, child.birthDay, videos = entryVideos)
+            }
+            val entryComments = if (entry.syncId.isNotBlank()) commentsByDiarySyncId[entry.syncId].orEmpty() else emptyList()
+            DiaryDetailAndCommentSheet(
+                child = child,
+                entry = entry,
+                galleryItems = entryGallery,
+                comments = entryComments,
+                familyMembers = familyMembers,
+                membersBySyncId = membersBySyncId,
+                activeMember = activeMember,
+                focusCommentInput = detailFocusCommentInput,
+                photoStore = container.photoStore,
+                onDismiss = {
+                    detailEntryId = null
+                    detailFocusCommentInput = false
+                },
+                onEditDiary = {
+                    detailEntryId = null
+                    detailFocusCommentInput = false
+                    editing = entry to photos
+                    showEditor = true
+                },
+                onPhotoClick = { idx ->
+                    if (entryGallery.isNotEmpty() && viewerSession == null) {
+                        viewerSession = PhotoViewerSession(
+                            photos = entryGallery,
+                            initialIndex = idx.coerceIn(0, entryGallery.lastIndex),
+                            source = ViewerSource.DIARY_CARD,
+                        )
+                    }
+                },
+                onAddComment = { body, replyToSyncId, authorOverrideSyncId ->
+                    container.repo.addDiaryComment(
+                        childId = child.id,
+                        diaryId = entry.id,
+                        rawBody = body,
+                        replyToSyncId = replyToSyncId,
+                        authorSyncIdOverride = authorOverrideSyncId,
+                    )
+                },
+                onEditComment = { commentSyncId, newBody ->
+                    container.repo.editDiaryComment(commentSyncId, newBody)
+                },
+                onDeleteComment = { commentSyncId ->
+                    container.repo.deleteDiaryComment(commentSyncId)
+                },
+                onSelectExistingIdentity = { member ->
+                    container.repo.selectLocalMember(member.syncId)
+                    member
+                },
+                onSelectPresetIdentity = { role ->
+                    container.repo.selectOrEnsureRole(role)
+                },
+                onCreateCustomIdentity = { role, customName ->
+                    container.repo.selectOrEnsureRole(role, customName)
+                },
+            )
+        }
+    }
+
+    if (showIdentityPicker) {
+        FamilyIdentityPickerSheet(
+            members = familyMembers,
+            activeMemberSyncId = activeMember?.syncId,
+            photoStore = container.photoStore,
+            onSelectExisting = { member ->
+                container.repo.selectLocalMember(member.syncId)
+                showIdentityPicker = false
+            },
+            onSelectPresetRole = { role ->
+                showIdentityPicker = false
+                scope.launch { container.repo.selectOrEnsureRole(role) }
+            },
+            onCreateCustomRole = { role, customName ->
+                showIdentityPicker = false
+                scope.launch { container.repo.selectOrEnsureRole(role, customName) }
+            },
+            onClearIdentity = if (activeMember != null) {
+                {
+                    container.repo.selectLocalMember(null)
+                    showIdentityPicker = false
+                }
+            } else null,
+            onDismiss = { showIdentityPicker = false },
+        )
+    }
 }
 
 private suspend fun scrollListToTargetIfNeeded(
@@ -925,6 +1087,9 @@ private suspend fun scrollListToTargetIfNeeded(
 private fun DiaryPhotoViewerDialog(
     session: PhotoViewerSession,
     photoStore: PhotoStore,
+    authorLabelForEntry: (Long) -> String = { "" },
+    commentCountForEntry: (Long, String) -> Int = { _, _ -> 0 },
+    onOpenComments: ((Long) -> Unit)? = null,
     onDismiss: (Int) -> Unit,
     onJumpToEntry: ((Long, String) -> Unit)? = null,
 ) {
@@ -1008,31 +1173,64 @@ private fun DiaryPhotoViewerDialog(
                 }
             }
 
-            // 底部说明栏：日期/月龄/里程碑 + 照片墙模式直达原日记
+            // 底部说明栏：日期/月龄/发布人 + 评论入口 + 照片墙模式直达原日记
             val currentItem = session.photos.getOrNull(pagerState.currentPage)
+            val currentAuthor = currentItem?.let { authorLabelForEntry(it.entryId) }.orEmpty()
+            val currentCommentCount = currentItem?.let { commentCountForEntry(it.entryId, it.entrySyncId) } ?: 0
             AnimatedVisibility(
-                visible = showOverlay && currentItem != null && (currentItem.caption.isNotBlank() || onJumpToEntry != null),
+                visible = showOverlay && currentItem != null &&
+                    (currentItem.caption.isNotBlank() || currentAuthor.isNotBlank() || onOpenComments != null || onJumpToEntry != null),
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier.align(Alignment.BottomCenter),
             ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Color.Black.copy(alpha = 0.68f))
                         .navigationBarsPadding()
-                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                        .padding(horizontal = 18.dp, vertical = 14.dp),
                 ) {
-                    Text(
-                        text = currentItem?.caption.orEmpty(),
-                        color = Color.White,
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                         modifier = Modifier.weight(1f),
-                    )
+                    ) {
+                        if (currentAuthor.isNotBlank()) {
+                            Text(
+                                text = "$currentAuthor 发布",
+                                color = Color.White.copy(alpha = 0.8f),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (currentItem != null && currentItem.caption.isNotBlank()) {
+                            Text(
+                                text = currentItem.caption,
+                                color = Color.White,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (onOpenComments != null && currentItem != null) {
+                        Surface(
+                            onClick = { onOpenComments(currentItem.entryId) },
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color.White.copy(alpha = 0.18f),
+                        ) {
+                            Text(
+                                text = if (currentCommentCount > 0) "💬 $currentCommentCount" else "💬 评论",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
                     if (onJumpToEntry != null && currentItem != null) {
                         Surface(
                             onClick = { onJumpToEntry(currentItem.entryId, currentItem.entrySyncId) },
@@ -1043,7 +1241,8 @@ private fun DiaryPhotoViewerDialog(
                                 text = "看原日记 ›",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = Color.White,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
                             )
                         }
                     }
@@ -1411,13 +1610,20 @@ private fun DiaryCard(
     child: Child,
     entry: DiaryEntry,
     galleryItems: List<DiaryGalleryPhoto>,
+    comments: List<DiaryComment>,
+    membersBySyncId: Map<String, FamilyMember>,
+    searchQuery: String,
     photoStore: PhotoStore,
     highlightBorderColor: Color,
     onClick: () -> Unit,
+    onCommentClick: () -> Unit,
+    onEdit: () -> Unit,
     onPhotoClick: (Int) -> Unit,
     onDelete: () -> Unit,
 ) {
     val entryDate = Instant.ofEpochMilli(entry.time).atZone(ZoneId.systemDefault()).toLocalDate()
+    val authorMember = entry.authorMemberSyncId?.let(membersBySyncId::get)
+    val authorName = FamilyRole.resolveDisplayName(authorMember, entry.authorLabelSnapshot)
     var menuExpanded by remember { mutableStateOf(false) }
     Card(
         onClick = onClick,
@@ -1436,21 +1642,63 @@ private fun DiaryCard(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            Formatters.date(entryDate),
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    if (authorName.isNotBlank()) {
+                        FamilyMemberAvatar(
+                            member = authorMember,
+                            fallbackLabel = authorName,
+                            photoStore = photoStore,
+                            size = 28.dp,
                         )
-                        Text(
-                            Formatters.ageText(child.birthDay, entryDate),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        if (authorName.isNotBlank()) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = authorName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = Formatters.date(entryDate),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                            Text(
+                                text = Formatters.ageText(child.birthDay, entryDate),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        } else {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    Formatters.date(entryDate),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                                Text(
+                                    Formatters.ageText(child.birthDay, entryDate),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     }
                 }
                 if (!entry.milestone.isNullOrBlank()) {
@@ -1472,7 +1720,7 @@ private fun DiaryCard(
                             text = { Text("编辑日记") },
                             onClick = {
                                 menuExpanded = false
-                                onClick()
+                                onEdit()
                             },
                         )
                         DropdownMenuItem(
@@ -1506,6 +1754,98 @@ private fun DiaryCard(
                     photoStore = photoStore,
                     onMediaClick = onPhotoClick,
                 )
+            }
+
+            if (comments.isEmpty()) {
+                Row(
+                    horizontalArrangement = Arrangement.End,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Surface(
+                        onClick = onCommentClick,
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ) {
+                        Text(
+                            text = "💬 评论",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            } else {
+                val commentsById = remember(comments) { comments.associateBy { it.syncId } }
+                val previewComments = remember(comments, searchQuery, membersBySyncId) {
+                    val trimmed = searchQuery.trim().lowercase()
+                    if (trimmed.isEmpty()) {
+                        comments.takeLast(2)
+                    } else {
+                        val tokens = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                        val matched = comments.firstOrNull { c ->
+                            val cName = FamilyRole.resolveDisplayName(c.authorMemberSyncId?.let(membersBySyncId::get), c.authorLabelSnapshot).lowercase()
+                            val hay = "$cName ${c.body.lowercase()}"
+                            tokens.any { it in hay }
+                        }
+                        if (matched != null && matched !in comments.takeLast(2)) {
+                            listOf(matched, comments.last())
+                        } else {
+                            comments.takeLast(2)
+                        }
+                    }
+                }
+                Surface(
+                    onClick = onCommentClick,
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        previewComments.forEach { c ->
+                            val cMember = c.authorMemberSyncId?.let(membersBySyncId::get)
+                            val cAuthor = FamilyRole.resolveDisplayName(cMember, c.authorLabelSnapshot).ifBlank { "家人" }
+                            val replyTarget = c.replyToSyncId?.let { rid ->
+                                val parent = commentsById[rid]
+                                if (parent != null) {
+                                    FamilyRole.resolveDisplayName(parent.authorMemberSyncId?.let(membersBySyncId::get), parent.authorLabelSnapshot).ifBlank { "家人" }
+                                } else {
+                                    "原评论已删除"
+                                }
+                            }
+                            val prefix = if (replyTarget != null) "$cAuthor 回复 $replyTarget：" else "$cAuthor："
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.Top,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                FamilyMemberAvatar(
+                                    member = cMember,
+                                    fallbackLabel = cAuthor,
+                                    photoStore = photoStore,
+                                    size = 18.dp,
+                                    modifier = Modifier.padding(top = 1.dp),
+                                )
+                                Text(
+                                    text = "$prefix${c.body}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                        Text(
+                            text = "共 ${comments.size} 条评论 · 写评论 ›",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
             }
         }
     }
@@ -1715,10 +2055,13 @@ private fun DiaryEditorSheet(
     initialVideos: List<DiaryVideo> = emptyList(),
     prefillMilestone: String = "",
     allChildEntries: List<DiaryEntry> = emptyList(),
+    familyMembers: List<FamilyMember> = emptyList(),
+    activeMember: FamilyMember? = null,
+    onEnsureMember: suspend (FamilyRole, String?) -> FamilyMember,
     photoStore: PhotoStore,
     onCleanupDraftPhotos: (List<String>) -> Unit,
     onDismiss: () -> Unit,
-    onSave: suspend (DiaryEntry, List<String>, List<DiaryVideo>, Set<String>) -> Boolean,
+    onSave: suspend (DiaryEntry, List<String>, List<DiaryVideo>, Set<String>, String?, Boolean) -> Boolean,
     onSaveSucceeded: () -> Unit,
 ) {
     val initialDate = remember(initial) {
@@ -1734,6 +2077,7 @@ private fun DiaryEditorSheet(
     val initialPhotos = remember(initial) { initial?.second?.map { it.path } ?: emptyList() }
     val initialVideoList = remember(initial) { initialVideos }
     val initialVideoSyncIds = remember(initial) { initialVideos.map { it.syncId }.filter { it.isNotBlank() }.toSet() }
+    val membersBySyncId = remember(familyMembers) { familyMembers.associateBy { it.syncId } }
 
     var date by remember(initial) { mutableStateOf(initialDate) }
     var title by remember(initial) { mutableStateOf(initialTitle) }
@@ -1743,6 +2087,17 @@ private fun DiaryEditorSheet(
     var photoPaths by remember(initial) { mutableStateOf(initialPhotos) }
     var videoDrafts by remember(initial) { mutableStateOf(initialVideoList) }
     var explicitlyRemovedVideoSyncIds by remember(initial) { mutableStateOf<Set<String>>(emptySet()) }
+    var selectedAuthorSyncId by remember(initial) {
+        mutableStateOf(if (initial != null) initial.first.authorMemberSyncId else activeMember?.syncId)
+    }
+    var authorExplicitlyChanged by remember(initial) { mutableStateOf(false) }
+    var showAuthorPicker by remember(initial) { mutableStateOf(false) }
+    var isEnsuringAuthor by remember(initial) { mutableStateOf(false) }
+    LaunchedEffect(activeMember, initial, authorExplicitlyChanged) {
+        if (initial == null && !authorExplicitlyChanged && selectedAuthorSyncId == null && activeMember != null) {
+            selectedAuthorSyncId = activeMember.syncId
+        }
+    }
 
     val draftAdded = remember(initial) { mutableSetOf<String>() }
     var savedSuccessfully by remember(initial) { mutableStateOf(false) }
@@ -1765,7 +2120,7 @@ private fun DiaryEditorSheet(
         currentMilestone = milestone,
         initialPhotos = initialPhotos,
         currentPhotos = photoPaths,
-    ) || videoDrafts != initialVideoList
+    ) || videoDrafts != initialVideoList || authorExplicitlyChanged
 
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
@@ -1941,6 +2296,56 @@ private fun DiaryEditorSheet(
                 onDateChange = { date = it },
                 enabled = !isSaving,
             )
+
+            val selectedAuthorMember = selectedAuthorSyncId?.let(membersBySyncId::get)
+            val selectedAuthorLabel = FamilyRole.resolveDisplayName(
+                member = selectedAuthorMember,
+                snapshotLabel = if (!authorExplicitlyChanged) initial?.first?.authorLabelSnapshot.orEmpty() else "",
+            )
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "发布身份",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Surface(
+                    onClick = { if (!isSaving) showAuthorPicker = true },
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                    border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(start = 5.dp, end = 10.dp, top = 4.dp, bottom = 4.dp),
+                    ) {
+                        if (selectedAuthorLabel.isNotBlank()) {
+                            FamilyMemberAvatar(
+                                member = selectedAuthorMember,
+                                fallbackLabel = selectedAuthorLabel,
+                                photoStore = photoStore,
+                                size = 20.dp,
+                            )
+                            Text(
+                                text = "$selectedAuthorLabel ▾",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        } else {
+                            Text(
+                                text = "未标注（点此选择）▾",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(start = 5.dp),
+                            )
+                        }
+                    }
+                }
+            }
 
             OutlinedTextField(
                 value = title,
@@ -2138,7 +2543,7 @@ private fun DiaryEditorSheet(
 
             Button(
                 onClick = {
-                    if (isSaving || importingPhotos) return@Button
+                    if (isSaving || importingPhotos || isEnsuringAuthor) return@Button
                     isSaving = true
                     saveError = null
                     val draftSnapshot = draftAdded.toList()
@@ -2160,7 +2565,14 @@ private fun DiaryEditorSheet(
                         val saveJob = coroutineContext[Job]
                         val ok = withContext(NonCancellable) {
                             val saved = runCatching {
-                                onSave(entry, pathsSnapshot, addedVideosSnapshot, removedVideoSyncIdsSnapshot)
+                                onSave(
+                                    entry,
+                                    pathsSnapshot,
+                                    addedVideosSnapshot,
+                                    removedVideoSyncIdsSnapshot,
+                                    selectedAuthorSyncId,
+                                    authorExplicitlyChanged,
+                                )
                             }.getOrDefault(false)
                             if (!saved && saveJob?.isActive != true) {
                                 onCleanupDraftPhotos(draftSnapshot)
@@ -2183,7 +2595,7 @@ private fun DiaryEditorSheet(
                         }
                     }
                 },
-                enabled = !isSaving && !importingPhotos &&
+                enabled = !isSaving && !importingPhotos && !isEnsuringAuthor &&
                     (title.isNotBlank() || content.isNotBlank() || milestone.isNotBlank() || photoPaths.isNotEmpty() || videoDrafts.isNotEmpty()),
                 modifier = Modifier.fillMaxWidth().height(48.dp),
                 shape = RoundedCornerShape(12.dp),
@@ -2221,6 +2633,55 @@ private fun DiaryEditorSheet(
                     },
                 ) { Text("继续编辑") }
             },
+        )
+    }
+
+    if (showAuthorPicker) {
+        FamilyIdentityPickerSheet(
+            title = "选择这篇日记的发布人",
+            subtitle = "仅修改这篇日记的署名，不影响本机默认身份。",
+            members = familyMembers,
+            activeMemberSyncId = selectedAuthorSyncId,
+            photoStore = photoStore,
+            onSelectExisting = { member ->
+                selectedAuthorSyncId = member.syncId
+                authorExplicitlyChanged = true
+                showAuthorPicker = false
+            },
+            onSelectPresetRole = { role ->
+                showAuthorPicker = false
+                isEnsuringAuthor = true
+                editorScope.launch {
+                    try {
+                        val m = onEnsureMember(role, null)
+                        selectedAuthorSyncId = m.syncId
+                        authorExplicitlyChanged = true
+                    } finally {
+                        isEnsuringAuthor = false
+                    }
+                }
+            },
+            onCreateCustomRole = { role, customName ->
+                showAuthorPicker = false
+                isEnsuringAuthor = true
+                editorScope.launch {
+                    try {
+                        val m = onEnsureMember(role, customName)
+                        selectedAuthorSyncId = m.syncId
+                        authorExplicitlyChanged = true
+                    } finally {
+                        isEnsuringAuthor = false
+                    }
+                }
+            },
+            onClearIdentity = if (selectedAuthorSyncId != null || !initial?.first?.authorLabelSnapshot.isNullOrBlank()) {
+                {
+                    selectedAuthorSyncId = null
+                    authorExplicitlyChanged = true
+                    showAuthorPicker = false
+                }
+            } else null,
+            onDismiss = { showAuthorPicker = false },
         )
     }
 
@@ -2339,5 +2800,532 @@ private fun DiaryMemoriesCard(
                 }
             }
         }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DiaryDetailAndCommentSheet(
+    child: Child,
+    entry: DiaryEntry,
+    galleryItems: List<DiaryGalleryPhoto>,
+    comments: List<DiaryComment>,
+    familyMembers: List<FamilyMember>,
+    membersBySyncId: Map<String, FamilyMember>,
+    activeMember: FamilyMember?,
+    focusCommentInput: Boolean,
+    photoStore: PhotoStore,
+    onDismiss: () -> Unit,
+    onEditDiary: () -> Unit,
+    onPhotoClick: (Int) -> Unit,
+    onAddComment: suspend (body: String, replyToSyncId: String?, authorOverrideSyncId: String?) -> Boolean,
+    onEditComment: suspend (commentSyncId: String, newBody: String) -> Boolean,
+    onDeleteComment: suspend (commentSyncId: String) -> Unit,
+    onSelectExistingIdentity: (FamilyMember) -> FamilyMember,
+    onSelectPresetIdentity: suspend (FamilyRole) -> FamilyMember,
+    onCreateCustomIdentity: suspend (FamilyRole, String) -> FamilyMember,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val commentFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    val entryDate = Instant.ofEpochMilli(entry.time).atZone(ZoneId.systemDefault()).toLocalDate()
+    val authorMember = entry.authorMemberSyncId?.let(membersBySyncId::get)
+    val authorName = FamilyRole.resolveDisplayName(authorMember, entry.authorLabelSnapshot)
+    val commentsBySyncId = remember(comments) { comments.associateBy { it.syncId } }
+
+    var draft by remember(entry.id) { mutableStateOf("") }
+    var editDraft by remember(entry.id) { mutableStateOf("") }
+    var replyingTo by remember(entry.id) { mutableStateOf<DiaryComment?>(null) }
+    var editingComment by remember(entry.id) { mutableStateOf<DiaryComment?>(null) }
+    var deletingComment by remember(entry.id) { mutableStateOf<DiaryComment?>(null) }
+    var isSending by remember(entry.id) { mutableStateOf(false) }
+    var commentError by remember(entry.id) { mutableStateOf<String?>(null) }
+
+    // 未选身份点发送时：暂存草稿与回复目标，选完身份后自动提交
+    var showIdentityGate by remember(entry.id) { mutableStateOf(false) }
+    var pendingSendBody by remember(entry.id) { mutableStateOf<String?>(null) }
+    var pendingSendReplyTo by remember(entry.id) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(focusCommentInput, entry.id) {
+        if (focusCommentInput) {
+            delay(180)
+            runCatching {
+                commentFocusRequester.requestFocus()
+                keyboardController?.show()
+            }
+        }
+    }
+
+    fun submitWithMember(body: String, replyTo: String?, memberSyncId: String?) {
+        if (isSending) return
+        isSending = true
+        commentError = null
+        scope.launch {
+            val ok = runCatching { onAddComment(body, replyTo, memberSyncId) }.getOrDefault(false)
+            isSending = false
+            if (ok) {
+                draft = ""
+                replyingTo = null
+                pendingSendBody = null
+                pendingSendReplyTo = null
+                keyboardController?.hide()
+            } else {
+                commentError = "发送失败：该日记可能已被其他设备同步删除"
+            }
+        }
+    }
+
+    fun handleSendTap() {
+        if (isSending) return
+        val editTarget = editingComment
+        if (editTarget != null) {
+            val trimmedEdit = editDraft.trim()
+            if (trimmedEdit.isEmpty()) return
+            isSending = true
+            commentError = null
+            scope.launch {
+                val ok = runCatching { onEditComment(editTarget.syncId, trimmedEdit) }.getOrDefault(false)
+                isSending = false
+                if (ok) {
+                    editDraft = ""
+                    editingComment = null
+                    keyboardController?.hide()
+                } else {
+                    commentError = "保存失败：该评论可能已被其他设备同步删除"
+                }
+            }
+            return
+        }
+        val trimmed = draft.trim()
+        if (trimmed.isEmpty()) return
+        val current = activeMember
+        if (current == null) {
+            pendingSendBody = trimmed
+            pendingSendReplyTo = replyingTo?.syncId
+            showIdentityGate = true
+            return
+        }
+        submitWithMember(trimmed, replyingTo?.syncId, current.syncId)
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .navigationBarsPadding(),
+        ) {
+            // 顶部栏：作者/日期 + 编辑 + 关闭
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 4.dp),
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    if (authorName.isNotBlank()) {
+                        FamilyMemberAvatar(
+                            member = authorMember,
+                            fallbackLabel = authorName,
+                            photoStore = photoStore,
+                            size = 34.dp,
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (authorName.isNotBlank()) "$authorName · ${Formatters.date(entryDate)}" else Formatters.date(entryDate),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = Formatters.ageText(child.birthDay, entryDate),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                TextButton(onClick = onEditDiary) {
+                    Text("编辑", fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "关闭详情")
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            LazyColumn(
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false),
+            ) {
+                item(key = "diary_body") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!entry.milestone.isNullOrBlank()) {
+                            StatusBadge(
+                                text = "★ ${entry.milestone}",
+                                fg = AppTheme.colors.brandText,
+                                bg = AppTheme.colors.brandContainer,
+                            )
+                        }
+                        if (entry.title.isNotBlank()) {
+                            Text(
+                                text = entry.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        if (entry.content.isNotBlank()) {
+                            Text(
+                                text = entry.content,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f),
+                            )
+                        }
+                        if (galleryItems.isNotEmpty()) {
+                            DiaryMediaGrid(
+                                items = galleryItems,
+                                photoStore = photoStore,
+                                onMediaClick = onPhotoClick,
+                            )
+                        }
+                    }
+                }
+
+                item(key = "comments_header") {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        Text(
+                            text = "家人评论（${comments.size}）",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                if (comments.isEmpty()) {
+                    item(key = "comments_empty") {
+                        Text(
+                            text = "还没有家人评论，写一句温暖的留言吧～",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 8.dp),
+                        )
+                    }
+                } else {
+                    items(comments, key = { it.syncId }) { comment ->
+                        val cMember = comment.authorMemberSyncId?.let(membersBySyncId::get)
+                        val cAuthor = FamilyRole.resolveDisplayName(cMember, comment.authorLabelSnapshot).ifBlank { "家人" }
+                        val replyTargetName = comment.replyToSyncId?.let { rid ->
+                            val parent = commentsBySyncId[rid]
+                            if (parent != null) {
+                                FamilyRole.resolveDisplayName(
+                                    parent.authorMemberSyncId?.let(membersBySyncId::get),
+                                    parent.authorLabelSnapshot,
+                                ).ifBlank { "家人" }
+                            } else {
+                                "原评论已删除"
+                            }
+                        }
+                        var commentMenuExpanded by remember(comment.syncId) { mutableStateOf(false) }
+
+                        Surface(
+                            onClick = {
+                                editingComment = null
+                                replyingTo = comment
+                                scope.launch {
+                                    delay(80)
+                                    runCatching {
+                                        commentFocusRequester.requestFocus()
+                                        keyboardController?.show()
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.Top,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            ) {
+                                FamilyMemberAvatar(
+                                    member = cMember,
+                                    fallbackLabel = cAuthor,
+                                    photoStore = photoStore,
+                                    size = 28.dp,
+                                    modifier = Modifier.padding(top = 2.dp),
+                                )
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = cAuthor,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = Formatters.dateTime(comment.createdAt),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    if (replyTargetName != null) {
+                                        Text(
+                                            text = "回复 $replyTargetName",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                    Text(
+                                        text = comment.body,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                                Box {
+                                    IconButton(
+                                        onClick = { commentMenuExpanded = true },
+                                        modifier = Modifier.size(28.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.MoreVert,
+                                            contentDescription = "评论操作",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = commentMenuExpanded,
+                                        onDismissRequest = { commentMenuExpanded = false },
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("回复") },
+                                            onClick = {
+                                                commentMenuExpanded = false
+                                                editingComment = null
+                                                replyingTo = comment
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("编辑评论") },
+                                            onClick = {
+                                                commentMenuExpanded = false
+                                                replyingTo = null
+                                                editingComment = comment
+                                                editDraft = comment.body
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("删除评论", color = MaterialTheme.colorScheme.error) },
+                                            onClick = {
+                                                commentMenuExpanded = false
+                                                deletingComment = comment
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            // 底部评论输入栏
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+            ) {
+                val activeContextBanner = when {
+                    editingComment != null -> "正在编辑评论"
+                    replyingTo != null -> {
+                        val r = replyingTo!!
+                        val rName = FamilyRole.resolveDisplayName(
+                            r.authorMemberSyncId?.let(membersBySyncId::get),
+                            r.authorLabelSnapshot,
+                        ).ifBlank { "家人" }
+                        "回复 $rName"
+                    }
+                    else -> null
+                }
+                if (activeContextBanner != null) {
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = activeContextBanner,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        TextButton(
+                            onClick = {
+                                if (editingComment != null) editDraft = ""
+                                editingComment = null
+                                replyingTo = null
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        ) {
+                            Text("取消", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+                if (commentError != null) {
+                    Text(
+                        text = commentError!!,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    if (activeMember != null && editingComment == null) {
+                        FamilyMemberAvatar(
+                            member = activeMember,
+                            photoStore = photoStore,
+                            size = 30.dp,
+                        )
+                    }
+                    val activeInputText = if (editingComment != null) editDraft else draft
+                    OutlinedTextField(
+                        value = activeInputText,
+                        onValueChange = {
+                            if (it.length <= 500) {
+                                if (editingComment != null) editDraft = it else draft = it
+                                commentError = null
+                            }
+                        },
+                        enabled = !isSending,
+                        placeholder = {
+                            Text(
+                                text = when {
+                                    editingComment != null -> "修改评论内容…"
+                                    replyingTo != null -> "输入回复内容…"
+                                    activeMember != null -> "以「${activeMember.displayName}」发表评论…"
+                                    else -> "写一句温暖的评论…"
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        maxLines = 3,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .focusRequester(commentFocusRequester),
+                    )
+                    Button(
+                        onClick = ::handleSendTap,
+                        enabled = !isSending && activeInputText.trim().isNotEmpty(),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
+                        Text(
+                            text = if (editingComment != null) "保存" else "发送",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    deletingComment?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deletingComment = null },
+            title = { Text("删除这条评论？") },
+            text = { Text("删除后会同步到家庭云端，无法恢复。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val sid = target.syncId
+                        deletingComment = null
+                        if (editingComment?.syncId == sid) {
+                            editingComment = null
+                            draft = ""
+                        }
+                        if (replyingTo?.syncId == sid) {
+                            replyingTo = null
+                        }
+                        scope.launch { onDeleteComment(sid) }
+                    },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                ) { Text("确认删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingComment = null }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showIdentityGate) {
+        FamilyIdentityPickerSheet(
+            title = "先选一下你是宝宝的谁",
+            subtitle = "选好身份后，刚刚写好的评论会自动发出。",
+            members = familyMembers,
+            activeMemberSyncId = activeMember?.syncId,
+            photoStore = photoStore,
+            onSelectExisting = { member ->
+                showIdentityGate = false
+                val picked = onSelectExistingIdentity(member)
+                val body = pendingSendBody
+                if (!body.isNullOrBlank()) {
+                    submitWithMember(body, pendingSendReplyTo, picked.syncId)
+                }
+            },
+            onSelectPresetRole = { role ->
+                showIdentityGate = false
+                scope.launch {
+                    val picked = onSelectPresetIdentity(role)
+                    val body = pendingSendBody
+                    if (!body.isNullOrBlank()) {
+                        submitWithMember(body, pendingSendReplyTo, picked.syncId)
+                    }
+                }
+            },
+            onCreateCustomRole = { role, customName ->
+                showIdentityGate = false
+                scope.launch {
+                    val picked = onCreateCustomIdentity(role, customName)
+                    val body = pendingSendBody
+                    if (!body.isNullOrBlank()) {
+                        submitWithMember(body, pendingSendReplyTo, picked.syncId)
+                    }
+                }
+            },
+            onDismiss = {
+                showIdentityGate = false
+                pendingSendBody = null
+                pendingSendReplyTo = null
+            },
+        )
     }
 }

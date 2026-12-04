@@ -460,6 +460,7 @@ internal fun IllnessEventEditorSheet(
     childId: Long,
     initial: MedicalRecord?,
     initialFocusMed: Boolean,
+    latestMedHint: String? = null,
     isSaving: Boolean,
     saveErrorText: String?,
     onDismiss: () -> Unit,
@@ -588,6 +589,21 @@ internal fun IllnessEventEditorSheet(
                 },
                 style = MaterialTheme.typography.titleLarge,
             )
+
+            if (!latestMedHint.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = latestMedHint,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
+            }
 
             if (!saveErrorText.isNullOrBlank()) {
                 Surface(

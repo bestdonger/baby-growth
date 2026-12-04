@@ -433,6 +433,17 @@ class WebDavConfigStore(context: Context) {
         }
     }
 
+    fun lastSyncedV51HeadsDigest(): String = synchronized(cacheLock) {
+        sp.getString(KEY_LAST_V51_HEADS_DIGEST, "") ?: ""
+    }
+
+    fun saveLastSyncedV51HeadsDigest(expectedToken: SyncTargetToken, digest: String) {
+        synchronized(cacheLock) {
+            if (!isCurrentToken(expectedToken)) return
+            sp.edit { putString(KEY_LAST_V51_HEADS_DIGEST, digest) }
+        }
+    }
+
     fun lastLegacyCheckDay(): Long = synchronized(cacheLock) { sp.getLong(KEY_LAST_LEGACY_CHECK_DAY, 0L) }
 
     fun setLastLegacyCheckDay(expectedToken: SyncTargetToken, epochDay: Long) {
@@ -574,6 +585,7 @@ class WebDavConfigStore(context: Context) {
                 remove(KEY_VERIFIED_FINGERPRINT)
                 remove(KEY_VERIFIED_MUTATION_GEN)
                 remove(KEY_FORCE_REUPLOAD_PHOTOS)
+                remove(KEY_LAST_V51_HEADS_DIGEST)
             }
             _configFlow.value to SyncTargetToken(_configFlow.value.targetIdentity(), targetGeneration)
         }
@@ -606,6 +618,7 @@ class WebDavConfigStore(context: Context) {
             .remove(KEY_VERIFIED_SYNC_AT)
             .remove(KEY_VERIFIED_FINGERPRINT)
             .remove(KEY_VERIFIED_MUTATION_GEN)
+            .remove(KEY_LAST_V51_HEADS_DIGEST)
     }
 
     fun updateLastSyncAt(expectedToken: SyncTargetToken, ts: Long) {
@@ -653,6 +666,7 @@ class WebDavConfigStore(context: Context) {
         private const val KEY_VERIFIED_FINGERPRINT = "verified_fingerprint_v3"
         private const val KEY_VERIFIED_MUTATION_GEN = "verified_mutation_gen_v5"
         private const val KEY_FORCE_REUPLOAD_PHOTOS = "force_reupload_photos_v3"
+        private const val KEY_LAST_V51_HEADS_DIGEST = "last_v51_heads_digest_v51"
     }
 }
 
@@ -721,10 +735,14 @@ class WebDavSyncManager(
             val staleJob: Deferred<SyncResult>?
             synchronized(inFlightLock) {
                 val prev = _syncStatus.value
-                val targetChanged = token.targetId != prev.targetId || token.generation != prev.generation
+                val remoteTargetChanged = token.targetId != prev.targetId
+                val targetChanged = remoteTargetChanged || token.generation != prev.generation
                 if (targetChanged) {
                     _verifiedMutationGen.value = configStore.lastVerifiedMutationGeneration()
                     statePhotoRefsCache.clear()
+                    if (remoteTargetChanged) {
+                        prefs?.setCurrentMemberSyncId(null)
+                    }
                 }
                 val updated = SyncFreshnessPolicy.onConfigSaved(
                     current = prev,
@@ -1039,8 +1057,10 @@ class WebDavSyncManager(
                             } else if (!tmpFile.renameTo(localFile)) {
                                 tmpFile.copyTo(localFile, overwrite = true)
                                 tmpFile.delete()
+                                if (PhotoStore.isValidAvatarPath(relPath)) backupManager.notifyAvatarDownloaded()
                                 true
                             } else {
+                                if (PhotoStore.isValidAvatarPath(relPath)) backupManager.notifyAvatarDownloaded()
                                 true
                             }
                         }
@@ -1078,13 +1098,16 @@ class WebDavSyncManager(
         token: SyncTargetToken,
         payload: BackupPayload,
     ): Int {
-        val localExisting = backupManager.existingReferencedPhotos(payload) + backupManager.existingReferencedVideos(payload)
+        val localExisting = backupManager.existingReferencedPhotos(payload) +
+            backupManager.existingReferencedVideos(payload) +
+            backupManager.existingReferencedAvatars(payload)
         val alreadyUploaded = configStore.uploadedPhotos()
         val toUpload = localExisting - alreadyUploaded
         if (toUpload.isEmpty()) return 0
 
         if (toUpload.any { PhotoStore.isValidRelativePath(it) }) ensureWebDavDir(endpoint + "photos/", cfg)
         if (toUpload.any { PhotoStore.isValidVideoPath(it) }) ensureWebDavDir(endpoint + "videos/", cfg)
+        if (toUpload.any { PhotoStore.isValidAvatarPath(it) }) ensureWebDavDir(endpoint + "avatars/", cfg)
         var uploadedCount = 0
         for (relPath in toUpload) {
             if (!PhotoStore.isValidMediaPath(relPath)) continue
@@ -1245,7 +1268,9 @@ class WebDavSyncManager(
         token: SyncTargetToken,
         payload: BackupPayload,
     ): Int {
-        val localExisting = backupManager.existingReferencedPhotos(payload) + backupManager.existingReferencedVideos(payload)
+        val localExisting = backupManager.existingReferencedPhotos(payload) +
+            backupManager.existingReferencedVideos(payload) +
+            backupManager.existingReferencedAvatars(payload)
         if (localExisting.isEmpty()) {
             if (configStore.shouldForceReuploadPhotos()) configStore.clearForceReuploadPhotos(token)
             return 0
@@ -1259,7 +1284,10 @@ class WebDavSyncManager(
             val remoteVideos = listAllS3Objects(endpoint, cfg, "videos")
                 .map { it.key }
                 .filter { PhotoStore.isValidVideoPath(it) }
-            configStore.markPhotosUploaded(token, remotePhotos + remoteVideos)
+            val remoteAvatars = listAllS3Objects(endpoint, cfg, "avatars")
+                .map { it.key }
+                .filter { PhotoStore.isValidAvatarPath(it) }
+            configStore.markPhotosUploaded(token, remotePhotos + remoteVideos + remoteAvatars)
             configStore.setPhotosSeededFromRemote(token, true)
         }
 
@@ -1315,8 +1343,9 @@ class WebDavSyncManager(
 
         val photoList = listAllS3ObjectsWithMeta(endpoint, cfg, "photos")
         val videoList = listAllS3ObjectsWithMeta(endpoint, cfg, "videos")
-        val serverNow = photoList.firstPageServerDate ?: videoList.firstPageServerDate
-        if (!photoList.complete || !videoList.complete || serverNow == null) return false
+        val avatarList = listAllS3ObjectsWithMeta(endpoint, cfg, "avatars")
+        val serverNow = photoList.firstPageServerDate ?: videoList.firstPageServerDate ?: avatarList.firstPageServerDate
+        if (!photoList.complete || !videoList.complete || !avatarList.complete || serverNow == null) return false
 
         val stateList = listAllS3ObjectsWithMeta(endpoint, cfg, "states")
         if (!stateList.complete) return false
@@ -1326,7 +1355,8 @@ class WebDavSyncManager(
         val stateKeysBefore = stateObjects.map { it.key }.toSet()
 
         val protectedPhotos = (BackupCodec.referencedPhotoPaths(currentMergedPayload) +
-            BackupCodec.referencedVideoPaths(currentMergedPayload)).toMutableSet()
+            BackupCodec.referencedVideoPaths(currentMergedPayload) +
+            BackupCodec.referencedAvatarPaths(currentMergedPayload)).toMutableSet()
         for (stateObj in stateObjects) {
             if (!configStore.isCurrentToken(token)) return false
             val cachedRefs = statePhotoRefsCache[stateObj.key]
@@ -1336,17 +1366,18 @@ class WebDavSyncManager(
                 val payload = runCatching { downloadRemoteStateGzip(endpoint, cfg, stateObj.key) }.getOrNull()
                     ?: return false // 任一保留状态包不可读则放弃本次 GC，安全第一
                 val refs = (BackupCodec.referencedPhotoPaths(payload) +
-                    BackupCodec.referencedVideoPaths(payload)).toSet()
+                    BackupCodec.referencedVideoPaths(payload) +
+                    BackupCodec.referencedAvatarPaths(payload)).toSet()
                 statePhotoRefsCache[stateObj.key] = refs
                 protectedPhotos.addAll(refs)
             }
         }
 
         val decision = S3PhotoGcPolicy.selectDeletableOrphans(
-            photoEntries = photoList.entries + videoList.entries,
+            photoEntries = photoList.entries + videoList.entries + avatarList.entries,
             serverNow = serverNow,
             protectedPhotoPaths = protectedPhotos,
-            photosInventoryComplete = photoList.complete && videoList.complete,
+            photosInventoryComplete = photoList.complete && videoList.complete && avatarList.complete,
             statesInventoryComplete = stateList.complete,
         )
         if (decision.skippedReason != null) return false
@@ -1399,8 +1430,12 @@ class WebDavSyncManager(
     ): SplitPublishResult {
         val uploadedPhotoCount = ensurePhotosUploadedS3(endpoint, cfg, token, payload)
 
-        val localExisting = backupManager.existingReferencedPhotos(payload)
-        val allRefs = BackupCodec.referencedPhotoPaths(payload)
+        val localExisting = backupManager.existingReferencedPhotos(payload) +
+            backupManager.existingReferencedVideos(payload) +
+            backupManager.existingReferencedAvatars(payload)
+        val allRefs = BackupCodec.referencedPhotoPaths(payload) +
+            BackupCodec.referencedVideoPaths(payload) +
+            BackupCodec.referencedAvatarPaths(payload)
         val missingLocal = allRefs.filter { it !in localExisting }
         val cleanPayload = payload.copy(omittedPhotos = missingLocal)
 
@@ -1506,9 +1541,116 @@ class WebDavSyncManager(
     )
 
     private sealed interface SidecarFetchResult {
-        data class Present(val payload: BackupPayload) : SidecarFetchResult
+        data class Present(val payload: BackupPayload, val etag: String? = null) : SidecarFetchResult
         data object NotFound : SidecarFetchResult
         data object Failed : SidecarFetchResult
+    }
+
+    private sealed interface V51HeadsListing {
+        data class Ready(val entries: Map<String, String>) : V51HeadsListing {
+            val headFiles: List<String> get() = entries.keys.sorted()
+            val digest: String get() = computeDigest(entries)
+
+            companion object {
+                fun computeDigest(map: Map<String, String>): String =
+                    map.keys.sorted().joinToString("\n") { map[it].orEmpty() }
+            }
+        }
+        data object Failed : V51HeadsListing
+    }
+
+    private fun isStrongEtag(etag: String?): Boolean {
+        val t = etag?.trim() ?: return false
+        return t.isNotEmpty() && !t.startsWith("W/", ignoreCase = true)
+    }
+
+    /**
+     * 通过 WebDAV PROPFIND (Depth: 1) 列出 v51-heads/ 下各设备的独立家庭状态边车及摘要：
+     * - 404 视为尚未建立 v5.1 目录（空列表 + 空摘要）；
+     * - 207/200 解析每台设备的 <deviceId>.json.gz 及其 ETag/LastModified/ContentLength 形成稳定摘要；
+     * - 任何网络或非预期状态返回 Failed，调用方绝不短路或盲目覆盖。
+     */
+    private fun propfindWebDavV51Heads(endpoint: String, cfg: WebDavConfig): V51HeadsListing =
+        runCatching {
+            val body = """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/><d:getlastmodified/><d:getcontentlength/></d:prop></d:propfind>"""
+                .toRequestBody("application/xml; charset=utf-8".toMediaType())
+            val req = Request.Builder()
+                .url(endpoint + WEBDAV_V51_HEADS_PREFIX + "/")
+                .header("Authorization", webDavAuth(cfg))
+                .header("Depth", "1")
+                .method("PROPFIND", body)
+                .build()
+            executeSafe(req, cfg.allowLanHttp).use { resp ->
+                when {
+                    resp.code == 404 -> V51HeadsListing.Ready(emptyMap())
+                    resp.code !in 200..299 -> V51HeadsListing.Failed
+                    else -> {
+                        val xml = resp.body.string()
+                        val items = linkedMapOf<String, String>()
+                        val responseRegex = Regex("<(?:[A-Za-z0-9_-]+:)?response\\b[^>]*>(.*?)</(?:[A-Za-z0-9_-]+:)?response>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+                        val hrefRegex = Regex("<(?:[A-Za-z0-9_-]+:)?href\\b[^>]*>([^<]+)</(?:[A-Za-z0-9_-]+:)?href>", RegexOption.IGNORE_CASE)
+                        val etagRegex = Regex("<(?:[A-Za-z0-9_-]+:)?getetag\\b[^>]*>([^<]*)</(?:[A-Za-z0-9_-]+:)?getetag>", RegexOption.IGNORE_CASE)
+                        val modRegex = Regex("<(?:[A-Za-z0-9_-]+:)?getlastmodified\\b[^>]*>([^<]*)</(?:[A-Za-z0-9_-]+:)?getlastmodified>", RegexOption.IGNORE_CASE)
+                        val lenRegex = Regex("<(?:[A-Za-z0-9_-]+:)?getcontentlength\\b[^>]*>([^<]*)</(?:[A-Za-z0-9_-]+:)?getcontentlength>", RegexOption.IGNORE_CASE)
+                        for (m in responseRegex.findAll(xml)) {
+                            val block = m.groupValues[1]
+                            val href = hrefRegex.find(block)?.groupValues?.get(1)?.trim() ?: continue
+                            val rawName = href.trimEnd('/').substringAfterLast('/')
+                            val fileName = runCatching { java.net.URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+                            if (!V51_HEAD_FILENAME_REGEX.matches(fileName)) continue
+                            val relPath = "$WEBDAV_V51_HEADS_PREFIX/$fileName"
+                            val etag = etagRegex.find(block)?.groupValues?.get(1)?.trim().orEmpty()
+                            val mod = modRegex.find(block)?.groupValues?.get(1)?.trim().orEmpty()
+                            val len = lenRegex.find(block)?.groupValues?.get(1)?.trim().orEmpty()
+                            items[relPath] = "$relPath|$etag|$mod|$len"
+                        }
+                        V51HeadsListing.Ready(items)
+                    }
+                }
+            }
+        }.getOrElse { V51HeadsListing.Failed }
+
+    /**
+     * 单调合并 + 强 ETag 条件写入（If-Match / If-None-Match）WebDAV 兼容边车：
+     * 仅在服务端返回强 ETag（非 W/）时附带 If-Match，防止严格 RFC 7232 服务端因弱 ETag 永久返回 412。
+     */
+    private fun putWebDavSidecarMonotonic(
+        endpoint: String,
+        cfg: WebDavConfig,
+        fileName: String,
+        localPayload: BackupPayload,
+    ): Boolean {
+        repeat(3) {
+            val remote = fetchWebDavSidecar(endpoint, cfg, fileName)
+            if (remote is SidecarFetchResult.Failed) return false
+            val toWritePayload = when (remote) {
+                is SidecarFetchResult.Present -> {
+                    val merged = FamilySyncMerger.merge(localPayload, remote.payload).merged
+                    if (FamilySyncMerger.semanticSignature(merged) == FamilySyncMerger.semanticSignature(remote.payload)) {
+                        return true
+                    }
+                    merged
+                }
+                SidecarFetchResult.NotFound -> localPayload
+                SidecarFetchResult.Failed -> return false
+            }
+            val bytes = BackupCodec.encodePayloadGzip(toWritePayload)
+            val reqBuilder = Request.Builder()
+                .url(endpoint + fileName)
+                .header("Authorization", webDavAuth(cfg))
+                .put(bytes.toRequestBody("application/gzip".toMediaType()))
+            when (remote) {
+                is SidecarFetchResult.Present -> if (isStrongEtag(remote.etag)) reqBuilder.header("If-Match", remote.etag!!)
+                SidecarFetchResult.NotFound -> reqBuilder.header("If-None-Match", "*")
+                SidecarFetchResult.Failed -> return false
+            }
+            val code = runCatching {
+                executeSafe(reqBuilder.build(), cfg.allowLanHttp).use { it.code }
+            }.getOrElse { return false }
+            if (code in 200..299) return true
+            if (code != 412) return false
+        }
+        return false
     }
 
     /**
@@ -1525,8 +1667,12 @@ class WebDavSyncManager(
         ensurePhotosUploadedWebDav(endpoint, cfg, token, payload)
         ensureWebDavDir(endpoint + "states/", cfg)
 
-        val localExisting = backupManager.existingReferencedPhotos(payload)
-        val allRefs = BackupCodec.referencedPhotoPaths(payload)
+        val localExisting = backupManager.existingReferencedPhotos(payload) +
+            backupManager.existingReferencedVideos(payload) +
+            backupManager.existingReferencedAvatars(payload)
+        val allRefs = BackupCodec.referencedPhotoPaths(payload) +
+            BackupCodec.referencedVideoPaths(payload) +
+            BackupCodec.referencedAvatarPaths(payload)
         val cleanPayload = payload.copy(omittedPhotos = allRefs.filter { it !in localExisting })
         val stateBytes = BackupCodec.encodePayloadGzip(cleanPayload)
         val stateRelPath = "states/rev-${UUID.randomUUID()}.json.gz"
@@ -1538,6 +1684,20 @@ class WebDavSyncManager(
             .build()
         executeSafe(stateReq, cfg.allowLanHttp).use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("上传同步状态失败（HTTP ${resp.code}）")
+        }
+
+        // 先落盘本设备独占的 v51-heads/<deviceId>.json.gz（先于 sync-meta-v2.json 提交，无并发覆盖且零滞后窗口）
+        if (cleanPayload.hasV51FamilyData()) {
+            ensureWebDavDir(endpoint + WEBDAV_V51_HEADS_PREFIX + "/", cfg)
+            val ownHeadRelPath = "$WEBDAV_V51_HEADS_PREFIX/${configStore.deviceId}.json.gz"
+            val ownHeadReq = Request.Builder()
+                .url(endpoint + ownHeadRelPath)
+                .header("Authorization", webDavAuth(cfg))
+                .put(stateBytes.toRequestBody("application/gzip".toMediaType()))
+                .build()
+            executeSafe(ownHeadReq, cfg.allowLanHttp).use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("上传家庭成员扩展状态失败（HTTP ${resp.code}）")
+            }
         }
 
         val now = System.currentTimeMillis()
@@ -1579,32 +1739,14 @@ class WebDavSyncManager(
 
         var sidecarFailed = false
         if (cleanPayload.hasV39OnlyData()) {
-            // 同步落盘独立 v3.9 扩展状态边车，防止家庭内未升级的 v3.8 设备发布两轮后清理掉最后一份含乳牙/病程详情的快照
-            val ok = runCatching {
-                executeSafe(
-                    Request.Builder()
-                        .url(endpoint + WEBDAV_V39_SIDECAR)
-                        .header("Authorization", webDavAuth(cfg))
-                        .put(stateBytes.toRequestBody("application/gzip".toMediaType()))
-                        .build(),
-                    cfg.allowLanHttp,
-                ).use { it.isSuccessful }
-            }.getOrDefault(false)
-            if (!ok) sidecarFailed = true
+            if (!putWebDavSidecarMonotonic(endpoint, cfg, WEBDAV_V39_SIDECAR, cleanPayload)) {
+                sidecarFailed = true
+            }
         }
         if (cleanPayload.hasV50VideoData()) {
-            // 同步落盘独立 v5.0 高清视频扩展状态边车，防止家庭内未升级的 v4.9 设备覆盖主状态或 v39 边车时丢失视频索引
-            val ok = runCatching {
-                executeSafe(
-                    Request.Builder()
-                        .url(endpoint + WEBDAV_V50_VIDEO_SIDECAR)
-                        .header("Authorization", webDavAuth(cfg))
-                        .put(stateBytes.toRequestBody("application/gzip".toMediaType()))
-                        .build(),
-                    cfg.allowLanHttp,
-                ).use { it.isSuccessful }
-            }.getOrDefault(false)
-            if (!ok) sidecarFailed = true
+            if (!putWebDavSidecarMonotonic(endpoint, cfg, WEBDAV_V50_VIDEO_SIDECAR, cleanPayload)) {
+                sidecarFailed = true
+            }
         }
 
         val obsoleteState = previousV2Snap?.meta?.previousStateFile
@@ -1713,6 +1855,7 @@ class WebDavSyncManager(
                     }
                     when (outcome) {
                         is InternalSyncOutcome.Verified -> {
+                            prefs?.setSyncProtocolLevel(CURRENT_SYNC_PROTOCOL_LEVEL)
                             if (configStore.recordVerifiedCheckpoint(token, outcome.result.syncedAt, outcome.verifiedFingerprint)) {
                                 if (outcome.verifiedMutationGen >= 0L) {
                                     configStore.recordVerifiedMutationGeneration(token, outcome.verifiedMutationGen)
@@ -1791,8 +1934,14 @@ class WebDavSyncManager(
             try {
                 stagingRoot.mkdirs()
                 val genBeforeSync = prefs?.localMutationGeneration?.value ?: -1L
+                val protocolUpgraded = (prefs?.syncProtocolLevel() ?: CURRENT_SYNC_PROTOCOL_LEVEL) < CURRENT_SYNC_PROTOCOL_LEVEL
                 val remoteV2Snap = fetchWebDavMeta(endpoint, cfg, META_V2_FILE)
-                if (remoteV2Snap != null &&
+                val v51HeadsListing = propfindWebDavV51Heads(endpoint, cfg)
+                val v51HeadsUnchanged = v51HeadsListing is V51HeadsListing.Ready &&
+                    v51HeadsListing.digest == configStore.lastSyncedV51HeadsDigest()
+                if (!protocolUpgraded &&
+                    v51HeadsUnchanged &&
+                    remoteV2Snap != null &&
                     remoteV2Snap.meta.isSplit &&
                     !configStore.shouldForceReuploadPhotos() &&
                     genBeforeSync >= 0L &&
@@ -1812,11 +1961,17 @@ class WebDavSyncManager(
 
                 val localPayload = backupManager.buildPayload()
                 val localFp = computeLocalFingerprint(localPayload)
-                val missingLocal = backupManager.missingReferencedPhotos(localPayload) + backupManager.missingReferencedVideos(localPayload)
-                val allExistingMedia = backupManager.existingReferencedPhotos(localPayload) + backupManager.existingReferencedVideos(localPayload)
+                val missingLocal = backupManager.missingReferencedPhotos(localPayload) +
+                    backupManager.missingReferencedVideos(localPayload) +
+                    backupManager.missingReferencedAvatars(localPayload)
+                val allExistingMedia = backupManager.existingReferencedPhotos(localPayload) +
+                    backupManager.existingReferencedVideos(localPayload) +
+                    backupManager.existingReferencedAvatars(localPayload)
                 val unuploadedLocal = allExistingMedia - configStore.uploadedPhotos()
 
-                if (remoteV2Snap != null &&
+                if (!protocolUpgraded &&
+                    v51HeadsUnchanged &&
+                    remoteV2Snap != null &&
                     remoteV2Snap.meta.isSplit &&
                     missingLocal.isEmpty() &&
                     unuploadedLocal.isEmpty() &&
@@ -1867,6 +2022,16 @@ class WebDavSyncManager(
                     val now = System.currentTimeMillis()
                     val isPartialCommit = usedLegacyFallback || commit.sidecarFailed
                     if (!isPartialCommit) {
+                        // 仅确认本次自己成功写入的 head（绝不盲目确认上传窗口期间其他设备并发写入的新 head）
+                        val ownHeadKey = "$WEBDAV_V51_HEADS_PREFIX/${configStore.deviceId}.json.gz"
+                        val ackEntries = linkedMapOf<String, String>()
+                        if (freshLocal.hasV51FamilyData()) {
+                            val afterHeads = propfindWebDavV51Heads(endpoint, cfg)
+                            if (afterHeads is V51HeadsListing.Ready) {
+                                afterHeads.entries[ownHeadKey]?.let { ackEntries[ownHeadKey] = it }
+                            }
+                        }
+                        configStore.saveLastSyncedV51HeadsDigest(token, V51HeadsListing.Ready.computeDigest(ackEntries))
                         configStore.recordSyncedState(token, commit.revisionKey, freshFp, now, migratedRevisions)
                     }
                     val prefix = if (legacySnap != null) "已升级轻量增量同步" else "首次云同步完成"
@@ -1884,10 +2049,19 @@ class WebDavSyncManager(
                         ?: return InternalSyncOutcome.Failed(
                             SyncResult.Error("远端状态文件暂时不可用，已保护云端备份不覆盖，请稍后重试"),
                         )
+                    if (v51HeadsListing !is V51HeadsListing.Ready) {
+                        return InternalSyncOutcome.Failed(
+                            SyncResult.Error("远端家庭成员扩展目录暂时不可读，已保护云端数据未覆盖，请稍后重试"),
+                        )
+                    }
                     val (resolvedStateKey, rawRemotePayload) = recoveredState
                     val sidecarRes = fetchWebDavSidecar(endpoint, cfg, WEBDAV_V39_SIDECAR)
                     val videoSidecarRes = fetchWebDavSidecar(endpoint, cfg, WEBDAV_V50_VIDEO_SIDECAR)
-                    if (sidecarRes is SidecarFetchResult.Failed || videoSidecarRes is SidecarFetchResult.Failed) {
+                    val legacyV51SidecarRes = fetchWebDavSidecar(endpoint, cfg, WEBDAV_V51_FAMILY_SIDECAR)
+                    if (sidecarRes is SidecarFetchResult.Failed ||
+                        videoSidecarRes is SidecarFetchResult.Failed ||
+                        legacyV51SidecarRes is SidecarFetchResult.Failed
+                    ) {
                         return InternalSyncOutcome.Failed(
                             SyncResult.Error("远端扩展状态文件暂时不可读，已保护云端数据未覆盖，请稍后重试"),
                         )
@@ -1900,11 +2074,31 @@ class WebDavSyncManager(
                     if (videoSidecarRes is SidecarFetchResult.Present) {
                         remotePayload = FamilySyncMerger.merge(remotePayload, videoSidecarRes.payload).merged
                     }
+                    if (legacyV51SidecarRes is SidecarFetchResult.Present) {
+                        remotePayload = FamilySyncMerger.merge(remotePayload, legacyV51SidecarRes.payload).merged
+                    }
+                    val ownV51HeadKey = "$WEBDAV_V51_HEADS_PREFIX/${configStore.deviceId}.json.gz"
+                    var ownRemoteV51Payload: BackupPayload? = null
+                    for (headRelPath in v51HeadsListing.headFiles) {
+                        val headRes = fetchWebDavSidecar(endpoint, cfg, headRelPath)
+                        when (headRes) {
+                            is SidecarFetchResult.Failed -> return InternalSyncOutcome.Failed(
+                                SyncResult.Error("远端家庭成员扩展状态暂时不可读，已保护云端数据未覆盖，请稍后重试"),
+                            )
+                            is SidecarFetchResult.Present -> {
+                                if (headRelPath == ownV51HeadKey) ownRemoteV51Payload = headRes.payload
+                                remotePayload = FamilySyncMerger.merge(remotePayload, headRes.payload).merged
+                            }
+                            SidecarFetchResult.NotFound -> Unit
+                        }
+                    }
 
                     ensureTokenCurrent(token)
                     val mergeRes = backupManager.reconcileAndApplyRemoteMerge(remotePayload, null)
                     val postMergeSemanticSig = FamilySyncMerger.semanticSignature(mergeRes.merged)
-                    val stillMissing = backupManager.missingReferencedPhotos(mergeRes.merged) + backupManager.missingReferencedVideos(mergeRes.merged)
+                    val stillMissing = backupManager.missingReferencedPhotos(mergeRes.merged) +
+                        backupManager.missingReferencedVideos(mergeRes.merged) +
+                        backupManager.missingReferencedAvatars(mergeRes.merged)
                     ensureTokenCurrent(token)
                     val (downloadedPhotos, failedPhotoDownloads) = downloadMissingPhotos(endpoint, cfg, token, stillMissing)
 
@@ -1913,7 +2107,9 @@ class WebDavSyncManager(
                     val finalLocal = backupManager.buildPayload()
                     val finalFp = computeLocalFingerprint(finalLocal)
                     val localEditedDuringDownload = FamilySyncMerger.semanticSignature(finalLocal) != postMergeSemanticSig
-                    val allFinalMedia = backupManager.existingReferencedPhotos(finalLocal) + backupManager.existingReferencedVideos(finalLocal)
+                    val allFinalMedia = backupManager.existingReferencedPhotos(finalLocal) +
+                        backupManager.existingReferencedVideos(finalLocal) +
+                        backupManager.existingReferencedAvatars(finalLocal)
                     val hasUnuploaded = (allFinalMedia - configStore.uploadedPhotos()).isNotEmpty()
                     val usedFallbackState = resolvedStateKey != remoteV2Snap.meta.stateFile
                     val v39SidecarStale = finalLocal.hasV39OnlyData() && (
@@ -1924,7 +2120,11 @@ class WebDavSyncManager(
                         videoSidecarRes !is SidecarFetchResult.Present ||
                             FamilySyncMerger.merge(videoSidecarRes.payload, finalLocal).localNeedsUpdate
                         )
-                    val needsSidecarBackfill = v39SidecarStale || v50SidecarStale
+                    val v51SidecarStale = finalLocal.hasV51FamilyData() && (
+                        ownRemoteV51Payload == null ||
+                            FamilySyncMerger.merge(ownRemoteV51Payload, finalLocal).localNeedsUpdate
+                        )
+                    val needsSidecarBackfill = v39SidecarStale || v50SidecarStale || v51SidecarStale
                     val isPartialRead = usedFallbackState || failedPhotoDownloads > 0
 
                     if (mergeRes.remoteNeedsUpdate || localEditedDuringDownload || hasUnuploaded || usedFallbackState || needsSidecarBackfill) {
@@ -1938,6 +2138,15 @@ class WebDavSyncManager(
                         val now = System.currentTimeMillis()
                         val isPartialOverall = isPartialRead || commit.sidecarFailed
                         if (!isPartialOverall) {
+                            // 仅确认本次已实际读取合并的远端 head + 自己刚写入的 head，防漏读并发新 head
+                            val ackEntries = v51HeadsListing.entries.toMutableMap()
+                            if (finalLocal.hasV51FamilyData()) {
+                                val afterHeads = propfindWebDavV51Heads(endpoint, cfg)
+                                if (afterHeads is V51HeadsListing.Ready) {
+                                    afterHeads.entries[ownV51HeadKey]?.let { ackEntries[ownV51HeadKey] = it }
+                                }
+                            }
+                            configStore.saveLastSyncedV51HeadsDigest(token, V51HeadsListing.Ready.computeDigest(ackEntries))
                             configStore.recordSyncedState(token, commit.revisionKey, finalFp, now, listOf(resolvedStateKey))
                         }
                         val verb = if (mergeRes.localNeedsUpdate || downloadedPhotos > 0) "已双向合并" else "已增量同步"
@@ -1957,6 +2166,7 @@ class WebDavSyncManager(
                     } else {
                         val now = System.currentTimeMillis()
                         if (!isPartialRead) {
+                            configStore.saveLastSyncedV51HeadsDigest(token, v51HeadsListing.digest)
                             configStore.recordSyncedState(token, remoteV2Snap.meta.revisionKey, finalFp, now, listOf(resolvedStateKey))
                         }
                         val msg = when {
@@ -1997,6 +2207,7 @@ class WebDavSyncManager(
         val ownHeadV2Key = "$HEADS_V2_PREFIX/$myDeviceId.json"
         val todayEpochDay = LocalDate.now().toEpochDay()
         val genBeforeSync = prefs?.localMutationGeneration?.value ?: -1L
+        val protocolUpgraded = (prefs?.syncProtocolLevel() ?: CURRENT_SYNC_PROTOCOL_LEVEL) < CURRENT_SYNC_PROTOCOL_LEVEL
 
         val v2HeadList = listAllS3ObjectsWithMeta(endpoint, cfg, HEADS_V2_PREFIX)
         val v2HeadEntries = v2HeadList.entries.filter { HEAD_V2_KEY_REGEX.matches(it.key) }
@@ -2011,8 +2222,9 @@ class WebDavSyncManager(
             (lastGcDay > 0L && (todayEpochDay - lastGcDay) >= 7L) ||
             (lastGcDay == 0L && !isBackgroundAuto)
 
-        // 零读库极速短路：远端 ETag 未变 + 本地变更代次未变 + 无 GC/旧版检查/强制重传 -> 0 次业务表查询与 0 次磁盘 stat()
-        if (v2HeadList.complete &&
+        // 零读库极速短路：远端 ETag 未变 + 本地变更代次未变 + 无 GC/旧版检查/强制重传/协议升级 -> 0 次业务表查询与 0 次磁盘 stat()
+        if (!protocolUpgraded &&
+            v2HeadList.complete &&
             !needsDailyPhotoGc &&
             !needsLegacyCheck &&
             !configStore.shouldForceReuploadPhotos() &&
@@ -2034,8 +2246,12 @@ class WebDavSyncManager(
 
         val initialLocal = backupManager.buildPayload()
         val initialFp = computeLocalFingerprint(initialLocal)
-        val initialMissingLocal = backupManager.missingReferencedPhotos(initialLocal) + backupManager.missingReferencedVideos(initialLocal)
-        val allInitialMedia = backupManager.existingReferencedPhotos(initialLocal) + backupManager.existingReferencedVideos(initialLocal)
+        val initialMissingLocal = backupManager.missingReferencedPhotos(initialLocal) +
+            backupManager.missingReferencedVideos(initialLocal) +
+            backupManager.missingReferencedAvatars(initialLocal)
+        val allInitialMedia = backupManager.existingReferencedPhotos(initialLocal) +
+            backupManager.existingReferencedVideos(initialLocal) +
+            backupManager.existingReferencedAvatars(initialLocal)
         val initialUnuploaded = if (!configStore.shouldForceReuploadPhotos() && configStore.isPhotosSeededFromRemote()) {
             allInitialMedia - configStore.uploadedPhotos()
         } else {
@@ -2043,7 +2259,7 @@ class WebDavSyncManager(
         }
 
         // 1 次请求极速短路
-        if (v2HeadList.complete && !needsDailyPhotoGc && WebDavSyncPolicy.canShortCircuitHeadList(
+        if (!protocolUpgraded && v2HeadList.complete && !needsDailyPhotoGc && WebDavSyncPolicy.canShortCircuitHeadList(
                 remoteHeadEtags = remoteHeadEtags,
                 knownHeadEtags = knownHeadEtags,
                 localFingerprint = initialFp,
@@ -2069,7 +2285,7 @@ class WebDavSyncManager(
         var usedFallbackState = false
         for (entry in v2HeadEntries) {
             val cachedEtag = knownHeadEtags[entry.key]
-            val headChanged = entry.etag.isBlank() || entry.etag != cachedEtag
+            val headChanged = protocolUpgraded || entry.etag.isBlank() || entry.etag != cachedEtag
             if (headChanged) {
                 val snap = fetchS3Meta(endpoint, cfg, entry.key)
                 if (snap == null) {
@@ -2119,7 +2335,7 @@ class WebDavSyncManager(
                 acknowledgedEtags.remove(entry.key)
                 continue
             }
-            if (snap.meta.revisionKey in processedRevisions) {
+            if (!protocolUpgraded && snap.meta.revisionKey in processedRevisions) {
                 if (entry.etag.isNotBlank()) acknowledgedEtags[entry.key] = entry.etag
                 continue
             }
@@ -2197,10 +2413,12 @@ class WebDavSyncManager(
             }
         }
 
-        // 3. 按需增量下载本机仍缺失的照片与短视频（仅拉缺失项，每个文件一生只下 1 次）
+        // 3. 按需增量下载本机仍缺失的照片、短视频与成员头像（仅拉缺失项，每个文件一生只下 1 次）
         ensureTokenCurrent(token)
         val postMergeLocal = backupManager.buildPayload()
-        val missingAfterMerge = backupManager.missingReferencedPhotos(postMergeLocal) + backupManager.missingReferencedVideos(postMergeLocal)
+        val missingAfterMerge = backupManager.missingReferencedPhotos(postMergeLocal) +
+            backupManager.missingReferencedVideos(postMergeLocal) +
+            backupManager.missingReferencedAvatars(postMergeLocal)
         val (downloadedPhotos, failedPhotoDownloads) = if (missingAfterMerge.isNotEmpty()) {
             downloadMissingPhotos(endpoint, cfg, token, missingAfterMerge)
         } else {
@@ -2218,7 +2436,9 @@ class WebDavSyncManager(
         val localChangedSinceLastSync = finalFp != configStore.lastSyncedLocalFingerprint() ||
             initialFp != configStore.lastSyncedLocalFingerprint()
         val hasOwnV2Head = ownHeadV2Key in remoteHeadEtags
-        val allFinalMedia = backupManager.existingReferencedPhotos(finalLocal) + backupManager.existingReferencedVideos(finalLocal)
+        val allFinalMedia = backupManager.existingReferencedPhotos(finalLocal) +
+            backupManager.existingReferencedVideos(finalLocal) +
+            backupManager.existingReferencedAvatars(finalLocal)
         val hasUnuploadedAfterMerge = if (!configStore.shouldForceReuploadPhotos() && configStore.isPhotosSeededFromRemote()) {
             (allFinalMedia - configStore.uploadedPhotos()).isNotEmpty()
         } else {
@@ -2384,7 +2604,10 @@ class WebDavSyncManager(
                 when {
                     resp.code == 404 -> SidecarFetchResult.NotFound
                     !resp.isSuccessful -> SidecarFetchResult.Failed
-                    else -> SidecarFetchResult.Present(BackupCodec.decodePayloadGzip(resp.body.byteStream()))
+                    else -> SidecarFetchResult.Present(
+                        payload = BackupCodec.decodePayloadGzip(resp.body.byteStream()),
+                        etag = resp.header("ETag"),
+                    )
                 }
             }
         }.getOrElse { SidecarFetchResult.Failed }
@@ -2394,6 +2617,10 @@ class WebDavSyncManager(
         private const val META_V2_FILE = "sync-meta-v2.json"
         private const val WEBDAV_V39_SIDECAR = "v39-ext-state.json.gz"
         private const val WEBDAV_V50_VIDEO_SIDECAR = "v50-video-state.json.gz"
+        private const val WEBDAV_V51_FAMILY_SIDECAR = "v51-family-state.json.gz"
+        private const val WEBDAV_V51_HEADS_PREFIX = "v51-heads"
+        private val V51_HEAD_FILENAME_REGEX = Regex("^[A-Za-z0-9._-]+\\.json\\.gz$")
+        private const val CURRENT_SYNC_PROTOCOL_LEVEL = 51
         private const val LEGACY_HEADS_PREFIX = "heads"
         private const val HEADS_V2_PREFIX = "heads-v2"
         private const val AUTO_WORK_NAME = "family_cloud_auto_sync"

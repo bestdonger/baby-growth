@@ -243,8 +243,25 @@ object FamilySyncMerger {
             val pickRemote = rp != null && (lp == null || rp.second.updatedAt > lp.second.updatedAt)
             val chosen = (if (pickRemote) rp else lp) ?: continue
             if (isDeleted(SyncTombstone.DIARY, k, chosen.second.updatedAt)) continue
+            val (authSid, authLabel, authTs) = mergeAttribution(
+                lSid = lp?.second?.authorMemberSyncId,
+                lSnap = lp?.second?.authorLabelSnapshot.orEmpty(),
+                lTs = lp?.second?.authorUpdatedAt ?: 0L,
+                rSid = rp?.second?.authorMemberSyncId,
+                rSnap = rp?.second?.authorLabelSnapshot.orEmpty(),
+                rTs = rp?.second?.authorUpdatedAt ?: 0L,
+            )
             val newId = diaryIdAlloc.keepOrAllocate(lp?.second?.id)
-            mergedDiary.add(chosen.second.copy(id = newId, childId = chosen.first, syncId = k))
+            mergedDiary.add(
+                chosen.second.copy(
+                    id = newId,
+                    childId = chosen.first,
+                    syncId = k,
+                    authorMemberSyncId = authSid,
+                    authorLabelSnapshot = authLabel,
+                    authorUpdatedAt = authTs,
+                )
+            )
             val srcPhotos = if (pickRemote) {
                 remotePhotosByOwner[Photo.DIARY to chosen.second.id]
             } else {
@@ -285,14 +302,28 @@ object FamilySyncMerger {
             val mergedIllness = mergeIllnessDetails(lp?.second?.illnessDetails, rp?.second?.illnessDetails)
             val mergedLinkedGrowth = chosen.second.linkedGrowthSyncId?.takeIf { it.isNotBlank() }
                 ?: (if (pickRemote) lp?.second?.linkedGrowthSyncId else rp?.second?.linkedGrowthSyncId)?.takeIf { it.isNotBlank() }
+            val (recSid, recLabel, recTs) = mergeAttribution(
+                lSid = lp?.second?.recordedBySyncId,
+                lSnap = lp?.second?.recordedBySnapshot.orEmpty(),
+                lTs = lp?.second?.recordedByUpdatedAt ?: 0L,
+                rSid = rp?.second?.recordedBySyncId,
+                rSnap = rp?.second?.recordedBySnapshot.orEmpty(),
+                rTs = rp?.second?.recordedByUpdatedAt ?: 0L,
+            )
             val newId = medIdAlloc.keepOrAllocate(lp?.second?.id)
             mergedMedical.add(
                 chosen.second.copy(
                     id = newId,
                     childId = chosen.first,
                     syncId = k,
-                    illnessDetails = mergedIllness,
+                    illnessDetails = mergedIllness?.copy(
+                        recordedBySyncId = mergedIllness.recordedBySyncId ?: recSid,
+                        recordedBySnapshot = mergedIllness.recordedBySnapshot.ifBlank { recLabel },
+                    ),
                     linkedGrowthSyncId = mergedLinkedGrowth,
+                    recordedBySyncId = recSid,
+                    recordedBySnapshot = recLabel,
+                    recordedByUpdatedAt = recTs,
                 )
             )
             val srcPhotos = if (pickRemote) rpPhotos else lpPhotos
@@ -368,6 +399,14 @@ object FamilySyncMerger {
                 lp?.second?.createdAt?.takeIf { it > 0L },
                 rp?.second?.createdAt?.takeIf { it > 0L },
             ).minOrNull() ?: chosen.second.createdAt
+            val (askedSid, askedLabel, askedTs) = mergeAttribution(
+                lSid = lp?.second?.askedBySyncId,
+                lSnap = lp?.second?.askedBySnapshot.orEmpty(),
+                lTs = lp?.second?.askedByUpdatedAt ?: 0L,
+                rSid = rp?.second?.askedBySyncId,
+                rSnap = rp?.second?.askedBySnapshot.orEmpty(),
+                rTs = rp?.second?.askedByUpdatedAt ?: 0L,
+            )
             val newId = questionIdAlloc.keepOrAllocate(lp?.second?.id)
             mergedQuestions.add(
                 chosen.second.copy(
@@ -375,6 +414,9 @@ object FamilySyncMerger {
                     childId = chosen.first,
                     syncId = k,
                     createdAt = mergedCreatedAt,
+                    askedBySyncId = askedSid,
+                    askedBySnapshot = askedLabel,
+                    askedByUpdatedAt = askedTs,
                 )
             )
         }
@@ -422,6 +464,108 @@ object FamilySyncMerger {
             )
         }
 
+        // 12. 合并家庭成员身份（全家庭共享；固定角色使用确定性 role_* syncId 自动去重；头像清空由 avatarClearedAt 防复活）
+        val memberMap = linkedMapOf<String, Pair<com.family.babygrowth.data.db.FamilyMember?, com.family.babygrowth.data.db.FamilyMember?>>()
+        for (m in local.familyMembers) {
+            if (m.syncId.isBlank()) continue
+            memberMap[m.syncId] = m to memberMap[m.syncId]?.second
+        }
+        for (m in remote.familyMembers) {
+            if (m.syncId.isBlank()) continue
+            memberMap[m.syncId] = memberMap[m.syncId]?.first to m
+        }
+        val mergedMembers = mutableListOf<com.family.babygrowth.data.db.FamilyMember>()
+        for ((sid, pair) in memberMap) {
+            val (lm, rm) = pair
+            val pickRemote = rm != null && (
+                lm == null || isStrictlyPreferred(
+                    candidate = rm,
+                    current = lm,
+                    updatedAtOf = { it.updatedAt },
+                    tieBreakerOf = {
+                        Json.encodeToString(listOf(it.roleCode, it.displayName, it.archived.toString(), it.sort.toString()))
+                    },
+                )
+            )
+            val chosen = (if (pickRemote) rm else lm) ?: continue
+            val tombAt = tombstonesMap[SyncTombstone.FAMILY_MEMBER to sid]
+            if (tombAt != null && tombAt >= chosen.updatedAt) continue
+            val mergedClearedAt = maxOf(lm?.avatarClearedAt ?: 0L, rm?.avatarClearedAt ?: 0L)
+            val avatarCandidates = listOfNotNull(
+                lm?.takeIf { !it.avatarPath.isNullOrBlank() },
+                rm?.takeIf { !it.avatarPath.isNullOrBlank() },
+            )
+            // 使用独立 avatarUpdatedAt（兼容早期未填 avatarUpdatedAt 的旧快照回退 updatedAt）与 avatarClearedAt 严格比较，
+            // 并按 avatarPath 字典序破平，确保改名/停用绝不复活已清除头像且满足交换律与结合律
+            fun effectiveAvatarTime(m: com.family.babygrowth.data.db.FamilyMember): Long =
+                if (m.avatarUpdatedAt > 0L) m.avatarUpdatedAt else m.updatedAt
+            val bestAvatarOwner = avatarCandidates.maxWithOrNull(
+                compareBy<com.family.babygrowth.data.db.FamilyMember> { effectiveAvatarTime(it) }
+                    .thenBy { it.avatarPath.orEmpty() }
+            )
+            val bestAvatarTime = bestAvatarOwner?.let { effectiveAvatarTime(it) } ?: 0L
+            val mergedAvatarPath = if (bestAvatarOwner != null && bestAvatarTime > mergedClearedAt) {
+                bestAvatarOwner.avatarPath
+            } else {
+                null
+            }
+            val mergedAvatarUpdatedAt = maxOf(lm?.avatarUpdatedAt ?: 0L, rm?.avatarUpdatedAt ?: 0L, if (mergedAvatarPath != null) bestAvatarTime else 0L)
+            mergedMembers.add(
+                chosen.copy(
+                    avatarPath = mergedAvatarPath,
+                    avatarUpdatedAt = mergedAvatarUpdatedAt,
+                    avatarClearedAt = mergedClearedAt,
+                )
+            )
+        }
+
+        // 13. 合并日记家庭评论（按 syncId 独立合并；DIARY_COMMENT 墓碑终结删除；按最终存活父日记归属过滤）
+        val commentMap = linkedMapOf<String, Pair<Pair<Long, com.family.babygrowth.data.db.DiaryComment>?, Pair<Long, com.family.babygrowth.data.db.DiaryComment>?>>()
+        for (c in local.diaryComments) {
+            val (cid, ck) = localChildIdToResolved[c.childId] ?: continue
+            val k = effectiveSyncId(c.syncId, "$ck|comment|${c.diarySyncId}|${c.createdAt}|${c.id}")
+            commentMap[k] = (cid to c) to commentMap[k]?.second
+        }
+        for (c in remote.diaryComments) {
+            val (cid, ck) = remoteChildIdToResolved[c.childId] ?: continue
+            val k = effectiveSyncId(c.syncId, "$ck|comment|${c.diarySyncId}|${c.createdAt}|${c.id}")
+            commentMap[k] = commentMap[k]?.first to (cid to c)
+        }
+        val commentIdAlloc = IdAllocator(local.diaryComments.map { it.id })
+        val mergedComments = mutableListOf<com.family.babygrowth.data.db.DiaryComment>()
+        for ((k, pair) in commentMap.entries.sortedBy { if (it.value.first != null) 0 else 1 }) {
+            val (lp, rp) = pair
+            val pickRemote = rp != null && (
+                lp == null || isStrictlyPreferred(
+                    candidate = rp.second,
+                    current = lp.second,
+                    updatedAtOf = { it.updatedAt },
+                    tieBreakerOf = {
+                        Json.encodeToString(listOf(it.diarySyncId, it.body, it.authorLabelSnapshot, it.replyToSyncId.orEmpty()))
+                    },
+                )
+            )
+            val chosen = (if (pickRemote) rp else lp) ?: continue
+            val commentTombAt = tombstonesMap[SyncTombstone.DIARY_COMMENT to k]
+            if (commentTombAt != null && commentTombAt >= chosen.second.updatedAt) continue
+            if (chosen.second.diarySyncId.isBlank() || survivingDiaryChildBySyncId[chosen.second.diarySyncId] != chosen.first) {
+                continue
+            }
+            val mergedCreatedAt = listOfNotNull(
+                lp?.second?.createdAt?.takeIf { it > 0L },
+                rp?.second?.createdAt?.takeIf { it > 0L },
+            ).minOrNull() ?: chosen.second.createdAt
+            val newId = commentIdAlloc.keepOrAllocate(lp?.second?.id)
+            mergedComments.add(
+                chosen.second.copy(
+                    id = newId,
+                    childId = chosen.first,
+                    syncId = k,
+                    createdAt = mergedCreatedAt,
+                )
+            )
+        }
+
         val mergedTombstones = tombstonesMap.entries
             .map { (k, ts) -> SyncTombstone(k.first, k.second, ts) }
             .sortedWith(compareBy({ it.entityType }, { it.syncKey }))
@@ -443,6 +587,10 @@ object FamilySyncMerger {
             hasCheckupQuestionsSection = true,
             diaryVideos = mergedVideos.sortedWith(compareBy({ it.childId }, { it.diarySyncId }, { it.sort }, { it.id })),
             hasDiaryVideosSection = true,
+            familyMembers = mergedMembers.sortedWith(compareBy({ it.sort }, { it.syncId })),
+            hasFamilyMembersSection = true,
+            diaryComments = mergedComments.sortedWith(compareBy({ it.childId }, { it.diarySyncId }, { it.createdAt }, { it.id })),
+            hasDiaryCommentsSection = true,
         )
 
         val localSig = semanticSignature(local)
@@ -510,11 +658,26 @@ object FamilySyncMerger {
         if (b == null) return IllnessCodec.sanitize(a)
         val sa = IllnessCodec.sanitize(a)
         val sb = IllnessCodec.sanitize(b)
-        return when {
-            sb.revisedAt > sa.revisedAt -> sb
-            sa.revisedAt > sb.revisedAt -> sa
-            IllnessCodec.canonicalSignature(sb) > IllnessCodec.canonicalSignature(sa) -> sb
-            else -> sa
+        val (winner, loser) = when {
+            sb.revisedAt > sa.revisedAt -> sb to sa
+            sa.revisedAt > sb.revisedAt -> sa to sb
+            IllnessCodec.canonicalSignature(sb) > IllnessCodec.canonicalSignature(sa) -> sb to sa
+            else -> sa to sb
+        }
+        // 兼容 v5.0 端编辑症状推进 revisedAt 时不认识 medRecordedBy* 字段：若药品与剂量未变且旧侧有明确用药归因，则完整保留
+        return if (!winner.hasMedAttribution &&
+            loser.hasMedAttribution &&
+            !winner.medName.isNullOrBlank() &&
+            winner.medName == loser.medName &&
+            winner.medDose == loser.medDose
+        ) {
+            winner.copy(
+                medRecordedBySyncId = loser.medRecordedBySyncId,
+                medRecordedBySnapshot = loser.medRecordedBySnapshot,
+                hasMedAttribution = true,
+            )
+        } else {
+            winner
         }
     }
 
@@ -611,6 +774,27 @@ object FamilySyncMerger {
             }
     }
 
+    private fun mergeAttribution(
+        lSid: String?,
+        lSnap: String,
+        lTs: Long,
+        rSid: String?,
+        rSnap: String,
+        rTs: Long,
+    ): Triple<String?, String, Long> {
+        val lHas = !lSid.isNullOrBlank() || lSnap.isNotBlank() || lTs > 0L
+        val rHas = !rSid.isNullOrBlank() || rSnap.isNotBlank() || rTs > 0L
+        return when {
+            !lHas && !rHas -> Triple(null, "", 0L)
+            lHas && !rHas -> Triple(lSid, lSnap, lTs)
+            !lHas && rHas -> Triple(rSid, rSnap, rTs)
+            rTs > lTs -> Triple(rSid, rSnap, rTs)
+            lTs > rTs -> Triple(lSid, lSnap, lTs)
+            (rSid.orEmpty() + "|" + rSnap) > (lSid.orEmpty() + "|" + lSnap) -> Triple(rSid, rSnap, rTs)
+            else -> Triple(lSid, lSnap, lTs)
+        }
+    }
+
     private fun <T> isStrictlyPreferred(
         candidate: T,
         current: T,
@@ -638,20 +822,35 @@ object FamilySyncMerger {
                 .sorted().forEach { append("V:").append(it).append('\n') }
             p.vaccineOptions.map { "${ck(it.childId)}|${it.optionKey}|${it.updatedAt}" }
                 .sorted().forEach { append("O:").append(it).append('\n') }
-            p.diary.map { "${ck(it.childId)}|${it.syncId}|${it.time}|${it.title}|${it.content}|${it.milestone}|${it.updatedAt}|${photoMap[Photo.DIARY to it.id]}" }
-                .sorted().forEach { append("D:").append(it).append('\n') }
+            p.diary.map {
+                val authSuffix = if (it.authorUpdatedAt > 0L || !it.authorMemberSyncId.isNullOrBlank() || it.authorLabelSnapshot.isNotBlank()) {
+                    "|A=${it.authorMemberSyncId.orEmpty()}:${it.authorLabelSnapshot}:${it.authorUpdatedAt}"
+                } else ""
+                "${ck(it.childId)}|${it.syncId}|${it.time}|${it.title}|${it.content}|${it.milestone}$authSuffix|${it.updatedAt}|${photoMap[Photo.DIARY to it.id]}"
+            }.sorted().forEach { append("D:").append(it).append('\n') }
             p.careLogs.map { "${ck(it.childId)}|${it.syncId}|${it.kind}|${it.start}|${it.end}|${it.amountMl}|${it.side}|${it.diaper}|${it.note}|${SolidFoodCodec.canonicalSignature(it.solidDetails)}|${it.updatedAt}" }
                 .sorted().forEach { append("K:").append(it).append('\n') }
             p.medical.map {
                 val linkSuffix = it.linkedGrowthSyncId?.takeIf { s -> s.isNotBlank() }?.let { s -> "|L=$s" }.orEmpty()
-                "${ck(it.childId)}|${it.syncId}|${it.day}|${it.kind}|${it.hospital}|${it.title}|${it.note}|${IllnessCodec.canonicalSignature(it.illnessDetails)}$linkSuffix|${it.updatedAt}|${photoMap[Photo.MEDICAL to it.id]}"
+                val recSuffix = if (it.recordedByUpdatedAt > 0L || !it.recordedBySyncId.isNullOrBlank() || it.recordedBySnapshot.isNotBlank()) {
+                    "|R=${it.recordedBySyncId.orEmpty()}:${it.recordedBySnapshot}:${it.recordedByUpdatedAt}"
+                } else ""
+                "${ck(it.childId)}|${it.syncId}|${it.day}|${it.kind}|${it.hospital}|${it.title}|${it.note}|${IllnessCodec.canonicalSignature(it.illnessDetails)}$linkSuffix$recSuffix|${it.updatedAt}|${photoMap[Photo.MEDICAL to it.id]}"
             }.sorted().forEach { append("M:").append(it).append('\n') }
             p.teeth.map { "${ck(it.childId)}|${it.toothKey}|${it.eruptedDay}|${it.note}|${it.updatedAt}" }
                 .sorted().forEach { append("E:").append(it).append('\n') }
-            p.checkupQuestions.map { "${ck(it.childId)}|${it.syncId}|${it.text}|${it.checked}|${it.createdAt}|${it.updatedAt}" }
-                .sorted().forEach { append("Q:").append(it).append('\n') }
+            p.checkupQuestions.map {
+                val askSuffix = if (it.askedByUpdatedAt > 0L || !it.askedBySyncId.isNullOrBlank() || it.askedBySnapshot.isNotBlank()) {
+                    "|U=${it.askedBySyncId.orEmpty()}:${it.askedBySnapshot}:${it.askedByUpdatedAt}"
+                } else ""
+                "${ck(it.childId)}|${it.syncId}|${it.text}|${it.checked}$askSuffix|${it.createdAt}|${it.updatedAt}"
+            }.sorted().forEach { append("Q:").append(it).append('\n') }
             p.diaryVideos.map { "${ck(it.childId)}|${it.syncId}|${it.diarySyncId}|${it.videoPath}|${it.posterPath}|${it.durationMs}|${it.sort}|${it.updatedAt}" }
                 .sorted().forEach { append("W:").append(it).append('\n') }
+            p.familyMembers.map { "${it.syncId}|${it.roleCode}|${it.displayName}|${it.avatarPath.orEmpty()}|${it.avatarUpdatedAt}|${it.avatarClearedAt}|${it.archived}|${it.sort}|${it.updatedAt}" }
+                .sorted().forEach { append("FM:").append(it).append('\n') }
+            p.diaryComments.map { "${ck(it.childId)}|${it.syncId}|${it.diarySyncId}|${it.authorMemberSyncId.orEmpty()}|${it.authorLabelSnapshot}|${it.body}|${it.replyToSyncId.orEmpty()}|${it.createdAt}|${it.updatedAt}" }
+                .sorted().forEach { append("CM:").append(it).append('\n') }
             p.tombstones.map { "${it.entityType}|${it.syncKey}|${it.deletedAt}" }
                 .sorted().forEach { append("T:").append(it).append('\n') }
         }

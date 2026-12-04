@@ -6,8 +6,10 @@ import com.family.babygrowth.data.db.CareLog
 import com.family.babygrowth.data.db.CheckupQuestionEntity
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.db.ChildVaccineOption
+import com.family.babygrowth.data.db.DiaryComment
 import com.family.babygrowth.data.db.DiaryEntry
 import com.family.babygrowth.data.db.DiaryVideo
+import com.family.babygrowth.data.db.FamilyMember
 import com.family.babygrowth.data.db.GrowthRecord
 import com.family.babygrowth.data.db.MedicalRecord
 import com.family.babygrowth.data.db.Photo
@@ -145,18 +147,163 @@ class BabyRepository(
         return true
     }
 
+    // ---- 家庭成员身份 ----
+    val familyMembers: Flow<List<FamilyMember>> = dao.familyMembers()
+
+    val activeFamilyMember: Flow<FamilyMember?> =
+        combine(dao.familyMembers(), prefs.currentMemberSyncId) { members, curId ->
+            if (curId.isNullOrBlank()) null
+            else members.firstOrNull { !it.archived && it.syncId == curId }
+        }
+
+    private suspend fun resolveMemberAttribution(overrideSyncId: String? = null): Pair<String?, String> {
+        val targetId = overrideSyncId?.trim()?.ifEmpty { null } ?: prefs.currentMemberSyncId.value
+        if (targetId.isNullOrBlank()) return null to ""
+        val member = dao.familyMemberBySyncId(targetId)
+        if (member != null) {
+            if (member.archived) return null to ""
+            return member.syncId to member.displayName.trim()
+        }
+        val role = FamilyRole.bySingletonSyncId(targetId)
+        return if (role != null) targetId to role.defaultLabel else null to ""
+    }
+
+    /**
+     * 切换或首次创建家庭角色：
+     * - 若核心唯一角色（妈妈/爸爸/奶奶/爷爷/外婆/外公）已存在且未停用，仅切换本机选中项（不改写资料、不递增 updatedAt、不触发同步），
+     *   避免一台手机选「妈妈」把另一台手机刚上传的自定义照片头像覆盖掉。
+     */
+    suspend fun selectOrEnsureRole(
+        role: FamilyRole,
+        customDisplayName: String? = null,
+        setLocalActive: Boolean = true,
+    ): FamilyMember {
+        val now = System.currentTimeMillis()
+        var mutated = false
+        val member = db.withTransaction {
+            val singletonId = role.singletonSyncId
+            val existing = singletonId?.let { dao.familyMemberBySyncId(it) }
+            if (existing != null && !existing.archived && customDisplayName.isNullOrBlank()) {
+                return@withTransaction existing
+            }
+            val label = customDisplayName?.trim()?.take(16)?.ifBlank { role.defaultLabel } ?: role.defaultLabel
+            val next = if (existing != null) {
+                existing.copy(
+                    displayName = if (!customDisplayName.isNullOrBlank()) label else existing.displayName,
+                    archived = false,
+                    updatedAt = maxOf(now, existing.updatedAt + 1L),
+                )
+            } else {
+                val sid = singletonId ?: UUID.randomUUID().toString()
+                FamilyMember(
+                    syncId = sid,
+                    roleCode = role.code,
+                    displayName = label,
+                    avatarPath = null,
+                    avatarClearedAt = 0L,
+                    archived = false,
+                    sort = role.sortOrder,
+                    updatedAt = now,
+                )
+            }
+            dao.clearTombstone(SyncTombstone.FAMILY_MEMBER, next.syncId)
+            dao.upsertFamilyMember(next)
+            mutated = true
+            next
+        }
+        if (setLocalActive) {
+            prefs.setCurrentMemberSyncId(member.syncId)
+        }
+        if (mutated) notifyMutated()
+        return member
+    }
+
+    /** 仅切换本机当前身份（零数据库写入、零同步流量） */
+    fun selectLocalMember(syncId: String?) {
+        prefs.setCurrentMemberSyncId(syncId)
+    }
+
+    suspend fun updateFamilyMemberProfile(
+        syncId: String,
+        newDisplayName: String? = null,
+        newAvatarPath: String? = null,
+        clearAvatar: Boolean = false,
+    ): Boolean {
+        val now = System.currentTimeMillis()
+        var oldAvatarToDelete: String? = null
+        val updated = db.withTransaction {
+            val existing = dao.familyMemberBySyncId(syncId) ?: return@withTransaction false
+            if (existing.archived) return@withTransaction false
+            val cleanName = newDisplayName?.trim()?.take(16)?.ifBlank { existing.displayName } ?: existing.displayName
+            val nextAvatar = when {
+                clearAvatar -> null
+                newAvatarPath != null -> newAvatarPath
+                else -> existing.avatarPath
+            }
+            val nextAvatarUpdatedAt = when {
+                newAvatarPath != null -> maxOf(now, existing.avatarUpdatedAt + 1L, existing.avatarClearedAt + 1L)
+                else -> existing.avatarUpdatedAt
+            }
+            val nextClearedAt = when {
+                clearAvatar -> maxOf(now, existing.avatarClearedAt + 1L, existing.avatarUpdatedAt + 1L)
+                else -> existing.avatarClearedAt
+            }
+            val next = existing.copy(
+                displayName = cleanName,
+                avatarPath = nextAvatar,
+                avatarUpdatedAt = nextAvatarUpdatedAt,
+                avatarClearedAt = nextClearedAt,
+                updatedAt = maxOf(now, existing.updatedAt + 1L),
+            )
+            dao.upsertFamilyMember(next)
+            dao.clearTombstone(SyncTombstone.FAMILY_MEMBER, syncId)
+            val prevPath = existing.avatarPath
+            if (!prevPath.isNullOrBlank() && prevPath != nextAvatar && dao.memberAvatarReferenceCount(prevPath) == 0) {
+                oldAvatarToDelete = prevPath
+            }
+            true
+        }
+        if (!updated) return false
+        oldAvatarToDelete?.let {
+            photoStore.delete(it)
+            prefs.markMediaDeletedForGc()
+        }
+        notifyMutated()
+        return true
+    }
+
+    suspend fun archiveFamilyMember(syncId: String) {
+        val now = System.currentTimeMillis()
+        val changed = db.withTransaction {
+            val existing = dao.familyMemberBySyncId(syncId) ?: return@withTransaction false
+            if (existing.archived) return@withTransaction false
+            dao.upsertFamilyMember(existing.copy(archived = true, updatedAt = maxOf(now, existing.updatedAt + 1L)))
+            true
+        }
+        if (prefs.currentMemberSyncId.value == syncId) {
+            prefs.setCurrentMemberSyncId(null)
+        }
+        if (changed) notifyMutated()
+    }
+
     suspend fun deleteChild(childId: Long) {
         val now = System.currentTimeMillis()
         val mediaPaths = db.withTransaction {
             val target = dao.childById(childId)
             val photos = dao.photosOfChild(childId)
             val videos = dao.allDiaryVideos().filter { it.childId == childId }
+            val comments = dao.diaryCommentsOfChildNow(childId)
             if (target != null && target.syncId.isNotBlank()) {
                 dao.putTombstone(SyncTombstone(SyncTombstone.CHILD, target.syncId, now))
             }
             for (v in videos) {
                 if (v.syncId.isNotBlank()) {
                     dao.putTombstone(SyncTombstone(SyncTombstone.DIARY_VIDEO, v.syncId, maxOf(now, v.updatedAt + 1L)))
+                }
+            }
+            for (c in comments) {
+                if (c.syncId.isNotBlank()) {
+                    dao.putTombstone(SyncTombstone(SyncTombstone.DIARY_COMMENT, c.syncId, maxOf(now, c.updatedAt + 1L)))
                 }
             }
             dao.deletePhotos(photos)
@@ -418,11 +565,96 @@ class BabyRepository(
 
     fun diaryVideos(childId: Long): Flow<List<DiaryVideo>> = dao.diaryVideosOfChild(childId)
 
+    fun diaryComments(childId: Long): Flow<List<DiaryComment>> = dao.diaryCommentsOfChild(childId)
+
+    suspend fun addDiaryComment(
+        childId: Long,
+        diaryId: Long,
+        rawBody: String,
+        replyToSyncId: String? = null,
+        authorSyncIdOverride: String? = null,
+    ): Boolean {
+        val body = rawBody.trim().take(500)
+        if (body.isEmpty()) return false
+        val now = System.currentTimeMillis()
+        val added = db.withTransaction {
+            val diary = dao.diaryById(diaryId) ?: return@withTransaction false
+            if (diary.childId != childId) return@withTransaction false
+            val ensuredDiarySyncId = if (diary.syncId.isNotBlank()) {
+                diary.syncId
+            } else {
+                val sid = UUID.randomUUID().toString()
+                dao.upsertDiary(diary.copy(syncId = sid, updatedAt = maxOf(now, diary.updatedAt + 1L)))
+                sid
+            }
+            val diaryTomb = dao.tombstone(SyncTombstone.DIARY, ensuredDiarySyncId)
+            if (diaryTomb != null && diaryTomb.deletedAt >= diary.updatedAt) {
+                return@withTransaction false
+            }
+            val safeReplyTo = replyToSyncId?.trim()?.takeIf { it.isNotEmpty() }?.let { targetSid ->
+                val parent = dao.diaryCommentBySyncId(targetSid)
+                if (parent != null && parent.diarySyncId == ensuredDiarySyncId) targetSid else null
+            }
+            val (authorSid, authorLabel) = resolveMemberAttribution(authorSyncIdOverride)
+            val commentSyncId = UUID.randomUUID().toString()
+            dao.upsertDiaryComment(
+                DiaryComment(
+                    childId = childId,
+                    diarySyncId = ensuredDiarySyncId,
+                    syncId = commentSyncId,
+                    authorMemberSyncId = authorSid,
+                    authorLabelSnapshot = authorLabel,
+                    body = body,
+                    replyToSyncId = safeReplyTo,
+                    createdAt = now,
+                    updatedAt = now,
+                )
+            )
+            dao.clearTombstone(SyncTombstone.DIARY_COMMENT, commentSyncId)
+            true
+        }
+        if (added) notifyMutated()
+        return added
+    }
+
+    suspend fun editDiaryComment(commentSyncId: String, rawBody: String): Boolean {
+        val body = rawBody.trim().take(500)
+        if (body.isEmpty()) return false
+        val now = System.currentTimeMillis()
+        val saved = db.withTransaction {
+            val cur = dao.diaryCommentBySyncId(commentSyncId) ?: return@withTransaction false
+            val commentTomb = dao.tombstone(SyncTombstone.DIARY_COMMENT, commentSyncId)
+            if (commentTomb != null && commentTomb.deletedAt >= cur.updatedAt) return@withTransaction false
+            dao.upsertDiaryComment(
+                cur.copy(
+                    body = body,
+                    updatedAt = maxOf(now, cur.updatedAt + 1L),
+                )
+            )
+            true
+        }
+        if (saved) notifyMutated()
+        return saved
+    }
+
+    suspend fun deleteDiaryComment(commentSyncId: String) {
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            val cur = dao.diaryCommentBySyncId(commentSyncId)
+            val tombAt = maxOf(now, (cur?.updatedAt ?: 0L) + 1L)
+            dao.putTombstone(SyncTombstone(SyncTombstone.DIARY_COMMENT, commentSyncId, tombAt))
+            dao.deleteDiaryCommentBySyncId(commentSyncId)
+        }
+        notifyMutated()
+    }
+
     suspend fun saveDiary(
         entry: DiaryEntry,
         photoPaths: List<String>,
         addedVideos: List<DiaryVideo> = emptyList(),
         removedVideoSyncIds: Set<String> = emptySet(),
+        overrideAuthorMemberSyncId: String? = null,
+        authorExplicitlyChanged: Boolean = false,
     ): Boolean {
         val now = System.currentTimeMillis()
         val isEdit = entry.id != 0L
@@ -430,12 +662,39 @@ class BabyRepository(
         val saved = db.withTransaction {
             val existing = if (isEdit) dao.diaryById(entry.id) else null
             val targetSyncId = entry.syncId.ifBlank { existing?.syncId ?: "" }
-            if (isEdit && (existing == null || existing.childId != entry.childId || (targetSyncId.isNotBlank() && dao.tombstone(SyncTombstone.DIARY, targetSyncId) != null))) {
+            val diaryTomb = if (targetSyncId.isNotBlank()) dao.tombstone(SyncTombstone.DIARY, targetSyncId) else null
+            if (isEdit && (existing == null || existing.childId != entry.childId || (diaryTomb != null && diaryTomb.deletedAt >= existing.updatedAt))) {
                 return@withTransaction false
+            }
+            val (authorSid, authorLabel, authorUpdatedAt) = when {
+                !isEdit -> {
+                    if (authorExplicitlyChanged && overrideAuthorMemberSyncId.isNullOrBlank()) {
+                        Triple(null, "", 0L)
+                    } else {
+                        val (sid, lbl) = resolveMemberAttribution(overrideAuthorMemberSyncId)
+                        Triple(sid, lbl, if (sid != null || lbl.isNotBlank()) now else 0L)
+                    }
+                }
+                authorExplicitlyChanged -> {
+                    if (overrideAuthorMemberSyncId.isNullOrBlank()) {
+                        Triple(null, "", maxOf(now, (existing?.authorUpdatedAt ?: 0L) + 1L))
+                    } else {
+                        val (sid, lbl) = resolveMemberAttribution(overrideAuthorMemberSyncId)
+                        Triple(sid, lbl, maxOf(now, (existing?.authorUpdatedAt ?: 0L) + 1L))
+                    }
+                }
+                else -> Triple(
+                    existing?.authorMemberSyncId,
+                    existing?.authorLabelSnapshot ?: "",
+                    existing?.authorUpdatedAt ?: 0L,
+                )
             }
             val stamped = entry.copy(
                 syncId = newSyncId(targetSyncId),
-                updatedAt = now,
+                updatedAt = maxOf(now, (existing?.updatedAt ?: 0L) + 1L),
+                authorMemberSyncId = authorSid,
+                authorLabelSnapshot = authorLabel,
+                authorUpdatedAt = authorUpdatedAt,
             )
             val oldPhotos = if (stamped.id != 0L) dao.photosOf(Photo.DIARY, stamped.id) else emptyList()
             val id = dao.upsertDiary(stamped).let { if (it == -1L) stamped.id else it }
@@ -480,7 +739,10 @@ class BabyRepository(
             }
 
             unreferencedMedia = removedMediaCandidates.distinct().filter { p ->
-                dao.photoReferenceCount(p) == 0 && dao.avatarReferenceCount(p) == 0 && dao.videoReferenceCount(p) == 0
+                dao.photoReferenceCount(p) == 0 &&
+                    dao.avatarReferenceCount(p) == 0 &&
+                    dao.videoReferenceCount(p) == 0 &&
+                    dao.memberAvatarReferenceCount(p) == 0
             }
             true
         }
@@ -498,7 +760,10 @@ class BabyRepository(
         if (unique.isEmpty()) return
         val unreferenced = db.withTransaction {
             unique.filter { p ->
-                dao.photoReferenceCount(p) == 0 && dao.avatarReferenceCount(p) == 0 && dao.videoReferenceCount(p) == 0
+                dao.photoReferenceCount(p) == 0 &&
+                    dao.avatarReferenceCount(p) == 0 &&
+                    dao.videoReferenceCount(p) == 0 &&
+                    dao.memberAvatarReferenceCount(p) == 0
             }
         }
         if (unreferenced.isNotEmpty()) {
@@ -526,6 +791,11 @@ class BabyRepository(
             } else {
                 emptyList()
             }
+            val comments = if (existing != null && existing.syncId.isNotBlank()) {
+                dao.diaryCommentsByDiarySyncIdNow(existing.syncId)
+            } else {
+                emptyList()
+            }
             if (existing != null && existing.syncId.isNotBlank()) {
                 dao.putTombstone(SyncTombstone(SyncTombstone.DIARY, existing.syncId, maxOf(now, existing.updatedAt + 1L)))
             }
@@ -534,6 +804,14 @@ class BabyRepository(
                     dao.putTombstone(SyncTombstone(SyncTombstone.DIARY_VIDEO, v.syncId, maxOf(now, v.updatedAt + 1L)))
                 }
                 dao.deleteDiaryVideoBySyncId(v.syncId)
+            }
+            for (c in comments) {
+                if (c.syncId.isNotBlank()) {
+                    dao.putTombstone(SyncTombstone(SyncTombstone.DIARY_COMMENT, c.syncId, maxOf(now, c.updatedAt + 1L)))
+                }
+            }
+            if (existing != null && existing.syncId.isNotBlank()) {
+                dao.deleteCommentsOfDiarySyncId(existing.syncId)
             }
             dao.deletePhotosOf(Photo.DIARY, entryId)
             dao.deleteDiary(entryId)
@@ -821,16 +1099,44 @@ class BabyRepository(
                 }
             }
 
+            val addingMedForFirstTime = isEdit &&
+                existing?.illnessDetails?.medName.isNullOrBlank() &&
+                !record.illnessDetails?.medName.isNullOrBlank()
+            val (recSid, recLabel, recUpdatedAt) = if (!isEdit || addingMedForFirstTime) {
+                val (sid, lbl) = resolveMemberAttribution()
+                if (sid != null || lbl.isNotBlank()) {
+                    Triple(sid, lbl, maxOf(now, (existing?.recordedByUpdatedAt ?: 0L) + 1L))
+                } else {
+                    Triple(
+                        existing?.recordedBySyncId,
+                        existing?.recordedBySnapshot ?: "",
+                        existing?.recordedByUpdatedAt ?: 0L,
+                    )
+                }
+            } else {
+                Triple(
+                    existing?.recordedBySyncId,
+                    existing?.recordedBySnapshot ?: "",
+                    existing?.recordedByUpdatedAt ?: 0L,
+                )
+            }
             val normalizedIllness = record.illnessDetails?.let { raw ->
                 val clean = IllnessCodec.sanitize(raw)
                 val prevRev = existing?.illnessDetails?.revisedAt ?: 0L
-                clean.copy(revisedAt = maxOf(now, prevRev + 1L))
+                clean.copy(
+                    revisedAt = maxOf(now, prevRev + 1L),
+                    recordedBySyncId = recSid,
+                    recordedBySnapshot = recLabel,
+                )
             }
             val stamped = record.copy(
                 illnessDetails = normalizedIllness,
                 linkedGrowthSyncId = resolvedGrowthSyncId,
                 syncId = newSyncId(targetSyncId),
                 updatedAt = now,
+                recordedBySyncId = recSid,
+                recordedBySnapshot = recLabel,
+                recordedByUpdatedAt = recUpdatedAt,
             )
             val oldPhotos = if (stamped.id != 0L) dao.photosOf(Photo.MEDICAL, stamped.id) else emptyList()
             val id = dao.upsertMedical(stamped).let { if (it == -1L) stamped.id else it }
@@ -887,11 +1193,56 @@ class BabyRepository(
             }
             val prevRev = existing?.illnessDetails?.revisedAt ?: 0L
             val nextRev = maxOf(now, prevRev + 1L)
+            val (recSid, recLabel, recUpdatedAt) = if (!isEdit) {
+                val (sid, lbl) = resolveMemberAttribution()
+                Triple(sid, lbl, if (sid != null || lbl.isNotBlank()) now else 0L)
+            } else {
+                Triple(
+                    existing?.recordedBySyncId,
+                    existing?.recordedBySnapshot ?: "",
+                    existing?.recordedByUpdatedAt ?: 0L,
+                )
+            }
+            val prevIllness = existing?.illnessDetails
+            val nextDetails = rawDetails.let { d ->
+                if (d.medName.isNullOrBlank()) {
+                    d.copy(
+                        revisedAt = nextRev,
+                        recordedBySyncId = recSid,
+                        recordedBySnapshot = recLabel,
+                        medRecordedBySyncId = null,
+                        medRecordedBySnapshot = "",
+                        hasMedAttribution = false,
+                    )
+                } else if (!isEdit || prevIllness?.medName != d.medName || prevIllness?.medDose != d.medDose) {
+                    val (medSid, medLbl) = resolveMemberAttribution()
+                    d.copy(
+                        revisedAt = nextRev,
+                        recordedBySyncId = recSid,
+                        recordedBySnapshot = recLabel,
+                        medRecordedBySyncId = medSid,
+                        medRecordedBySnapshot = medLbl,
+                        hasMedAttribution = true,
+                    )
+                } else {
+                    d.copy(
+                        revisedAt = nextRev,
+                        recordedBySyncId = recSid,
+                        recordedBySnapshot = recLabel,
+                        medRecordedBySyncId = prevIllness.medRecordedBySyncId,
+                        medRecordedBySnapshot = prevIllness.medRecordedBySnapshot,
+                        hasMedAttribution = prevIllness.hasMedAttribution,
+                    )
+                }
+            }
             val stamped = record.copy(
                 kind = MedicalRecord.ILLNESS,
-                illnessDetails = rawDetails.copy(revisedAt = nextRev),
+                illnessDetails = nextDetails,
                 syncId = newSyncId(targetSyncId),
                 updatedAt = maxOf(now, (existing?.updatedAt ?: 0L) + 1L),
+                recordedBySyncId = recSid,
+                recordedBySnapshot = recLabel,
+                recordedByUpdatedAt = recUpdatedAt,
             )
             dao.upsertMedical(stamped)
             dao.clearTombstone(SyncTombstone.MEDICAL, stamped.syncId)
@@ -977,6 +1328,7 @@ class BabyRepository(
                     if (note.isNotBlank()) append("\n${note.trim()}")
                 }
                 val diarySyncId = UUID.randomUUID().toString()
+                val (toothAuthorSid, toothAuthorLabel) = resolveMemberAttribution()
                 dao.upsertDiary(
                     DiaryEntry(
                         childId = childId,
@@ -986,6 +1338,9 @@ class BabyRepository(
                         milestone = if (isFirstTooth) "第一颗乳牙" else "萌出新乳牙",
                         syncId = diarySyncId,
                         updatedAt = now,
+                        authorMemberSyncId = toothAuthorSid,
+                        authorLabelSnapshot = toothAuthorLabel,
+                        authorUpdatedAt = if (toothAuthorSid != null || toothAuthorLabel.isNotBlank()) now else 0L,
                     )
                 )
                 dao.clearTombstone(SyncTombstone.DIARY, diarySyncId)
@@ -1074,6 +1429,7 @@ class BabyRepository(
             val existing = dao.checkupQuestionsOfChildNow(childId)
             if (existing.size >= AppPrefs.MAX_CHECKUP_QUESTIONS) return@withTransaction false
             val sid = UUID.randomUUID().toString()
+            val (askedSid, askedLabel) = resolveMemberAttribution()
             dao.upsertCheckupQuestion(
                 CheckupQuestionEntity(
                     childId = childId,
@@ -1082,6 +1438,9 @@ class BabyRepository(
                     checked = false,
                     createdAt = now,
                     updatedAt = now,
+                    askedBySyncId = askedSid,
+                    askedBySnapshot = askedLabel,
+                    askedByUpdatedAt = if (askedSid != null || askedLabel.isNotBlank()) now else 0L,
                 )
             )
             dao.clearTombstone(SyncTombstone.CHECKUP_QUESTION, sid)

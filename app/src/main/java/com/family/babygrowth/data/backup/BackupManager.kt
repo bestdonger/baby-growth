@@ -11,8 +11,10 @@ import com.family.babygrowth.data.db.CareLog
 import com.family.babygrowth.data.db.CheckupQuestionEntity
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.db.ChildVaccineOption
+import com.family.babygrowth.data.db.DiaryComment
 import com.family.babygrowth.data.db.DiaryEntry
 import com.family.babygrowth.data.db.DiaryVideo
+import com.family.babygrowth.data.db.FamilyMember
 import com.family.babygrowth.data.db.GrowthRecord
 import com.family.babygrowth.data.db.MedicalRecord
 import com.family.babygrowth.data.db.Photo
@@ -65,6 +67,10 @@ data class BackupPayload(
     val hasCheckupQuestionsSection: Boolean = false,
     val diaryVideos: List<DiaryVideo> = emptyList(),
     val hasDiaryVideosSection: Boolean = false,
+    val familyMembers: List<FamilyMember> = emptyList(),
+    val hasFamilyMembersSection: Boolean = false,
+    val diaryComments: List<DiaryComment> = emptyList(),
+    val hasDiaryCommentsSection: Boolean = false,
 ) {
     fun hasV39OnlyData(): Boolean =
         teeth.isNotEmpty() || medical.any { it.illnessDetails != null }
@@ -78,8 +84,16 @@ data class BackupPayload(
         diaryVideos.isNotEmpty() ||
             tombstones.any { it.entityType == SyncTombstone.DIARY_VIDEO }
 
+    fun hasV51FamilyData(): Boolean =
+        familyMembers.isNotEmpty() ||
+            diaryComments.isNotEmpty() ||
+            diary.any { it.authorUpdatedAt > 0L || !it.authorMemberSyncId.isNullOrBlank() || it.authorLabelSnapshot.isNotBlank() } ||
+            medical.any { it.recordedByUpdatedAt > 0L || !it.recordedBySyncId.isNullOrBlank() || it.recordedBySnapshot.isNotBlank() } ||
+            checkupQuestions.any { it.askedByUpdatedAt > 0L || !it.askedBySyncId.isNullOrBlank() || it.askedBySnapshot.isNotBlank() } ||
+            tombstones.any { it.entityType == SyncTombstone.FAMILY_MEMBER || it.entityType == SyncTombstone.DIARY_COMMENT }
+
     companion object {
-        const val CURRENT_VERSION = 6
+        const val CURRENT_VERSION = 7
         /**
          * 云同步 state.json.gz 维持协议版本 2：
          * v3.5–v4.9 端校验 version in 1..2 且开启 ignoreUnknownKeys，可平滑读取并忽略新字段；
@@ -133,6 +147,8 @@ data class BackupPreviewInfo(
     val toothCount: Int,
     val questionCount: Int,
     val videoCount: Int = 0,
+    val memberCount: Int = 0,
+    val commentCount: Int = 0,
     val extractedPhotoCount: Int,
     val verifiedPhotoCount: Int,
     val corruptedPhotoCount: Int,
@@ -170,8 +186,11 @@ object BackupCodec {
             )
         }.distinct()
 
+    fun referencedAvatarPaths(payload: BackupPayload): List<String> =
+        payload.familyMembers.mapNotNull { it.avatarPath?.takeIf { p -> p.isNotBlank() } }.distinct()
+
     fun referencedMediaPaths(payload: BackupPayload): List<String> =
-        (referencedPhotoPaths(payload) + referencedVideoPaths(payload)).distinct()
+        (referencedPhotoPaths(payload) + referencedVideoPaths(payload) + referencedAvatarPaths(payload)).distinct()
 
     /** 恢复前校验主键唯一性与外键引用完整性，防止损坏包在 Room 事务阶段才回滚 */
     fun validatePayloadIntegrity(payload: BackupPayload) {
@@ -211,6 +230,28 @@ object BackupCodec {
             }
             if (v.posterPath.isNotBlank() && !PhotoStore.isValidMediaPath(v.posterPath)) {
                 throw IllegalArgumentException("备份包包含非法视频封面路径 (${v.posterPath})")
+            }
+        }
+        val memberSyncIds = HashSet<String>(payload.familyMembers.size)
+        for (m in payload.familyMembers) {
+            if (m.syncId.isBlank() || !memberSyncIds.add(m.syncId)) {
+                throw IllegalArgumentException("备份包包含非法或重复的家庭成员标识 (${m.syncId})")
+            }
+            if (!m.avatarPath.isNullOrBlank() && !PhotoStore.isValidAvatarPath(m.avatarPath)) {
+                throw IllegalArgumentException("备份包包含非法成员头像路径 (${m.avatarPath})")
+            }
+        }
+        payload.diaryComments.forEach { requireValidChild("日记评论", it.childId) }
+        val diaryChildBySyncId = payload.diary
+            .filter { it.syncId.isNotBlank() }
+            .associate { it.syncId to it.childId }
+        val commentSyncIds = HashSet<String>(payload.diaryComments.size)
+        for (c in payload.diaryComments) {
+            if (c.syncId.isNotBlank() && !commentSyncIds.add(c.syncId)) {
+                throw IllegalArgumentException("备份包包含重复的评论标识 (${c.syncId})")
+            }
+            if (c.diarySyncId.isBlank() || diaryChildBySyncId[c.diarySyncId] != c.childId) {
+                throw IllegalArgumentException("备份包包含无效的日记评论引用 (${c.diarySyncId})")
             }
         }
     }
@@ -373,6 +414,8 @@ object BackupCodec {
         val canonicalPhotosDir = stagedPhotosDir.canonicalFile
         val stagedVideosDir = File(stagingRoot, "videos").apply { mkdirs() }
         val canonicalVideosDir = stagedVideosDir.canonicalFile
+        val stagedAvatarsDir = File(stagingRoot, "avatars").apply { mkdirs() }
+        val canonicalAvatarsDir = stagedAvatarsDir.canonicalFile
         val effectiveBudget = maxTotalBytes ?: StorageBudgetPolicy.computeExtractBudgetBytes(availableSpaceProvider())
         val enforceLiveHeadroom = maxTotalBytes == null
         if (effectiveBudget <= 0L) {
@@ -492,6 +535,33 @@ object BackupCodec {
                             extractedHashes[name] = md.digest().joinToString("") { "%02x".format(it) }
                         }
 
+                        name.startsWith("avatars/") -> {
+                            if (!PhotoStore.isValidAvatarPath(name)) {
+                                throw IllegalArgumentException("备份中包含非法成员头像路径: $name")
+                            }
+                            val target = File(stagingRoot, name).canonicalFile
+                            if (target.parentFile != canonicalAvatarsDir) {
+                                throw IllegalArgumentException("成员头像路径越界: $name")
+                            }
+                            var entryBytes = 0L
+                            val md = MessageDigest.getInstance("SHA-256")
+                            target.outputStream().use { fos ->
+                                while (true) {
+                                    val n = zis.read(buffer)
+                                    if (n <= 0) break
+                                    entryBytes += n
+                                    accountBytes(n)
+                                    if (entryBytes > PhotoStore.MAX_AVATAR_BYTES) {
+                                        throw IllegalArgumentException("备份成员头像超出大小限制（10 MB）")
+                                    }
+                                    md.update(buffer, 0, n)
+                                    fos.write(buffer, 0, n)
+                                }
+                            }
+                            extractedPaths.add(name)
+                            extractedHashes[name] = md.digest().joinToString("") { "%02x".format(it) }
+                        }
+
                         else -> {
                             throw IllegalArgumentException("备份压缩包包含未识别的条目: $name")
                         }
@@ -589,6 +659,10 @@ class BackupManager(
                 hasCheckupQuestionsSection = true,
                 diaryVideos = dao.allDiaryVideos(),
                 hasDiaryVideosSection = true,
+                familyMembers = dao.allFamilyMembers(),
+                hasFamilyMembersSection = true,
+                diaryComments = dao.allDiaryComments(),
+                hasDiaryCommentsSection = true,
             )
         }
     }
@@ -674,6 +748,10 @@ class BackupManager(
             hasCheckupQuestionsSection = true,
             diaryVideos = dao.allDiaryVideos(),
             hasDiaryVideosSection = true,
+            familyMembers = dao.allFamilyMembers(),
+            hasFamilyMembersSection = true,
+            diaryComments = dao.allDiaryComments(),
+            hasDiaryCommentsSection = true,
         )
     }
 
@@ -687,6 +765,13 @@ class BackupManager(
     /** 列出本机实际存在的引用视频与封面海报路径 */
     fun existingReferencedVideos(payload: BackupPayload): Set<String> =
         BackupCodec.referencedVideoPaths(payload).filter { rel ->
+            val f = photoStore.fileOfOrNull(rel)
+            f != null && f.exists() && f.isFile && f.length() > 0L
+        }.toSet()
+
+    /** 列出本机实际存在的引用家庭成员自定义头像路径 */
+    fun existingReferencedAvatars(payload: BackupPayload): Set<String> =
+        BackupCodec.referencedAvatarPaths(payload).filter { rel ->
             val f = photoStore.fileOfOrNull(rel)
             f != null && f.exists() && f.isFile && f.length() > 0L
         }.toSet()
@@ -705,7 +790,18 @@ class BackupManager(
             f == null || !f.exists() || !f.isFile || f.length() <= 0L
         }
 
+    /** 列出数据库已引用但本机尚未落盘的家庭成员头像路径 */
+    fun missingReferencedAvatars(payload: BackupPayload): List<String> =
+        BackupCodec.referencedAvatarPaths(payload).filter { rel ->
+            val f = photoStore.fileOfOrNull(rel)
+            f == null || !f.exists() || !f.isFile || f.length() <= 0L
+        }
+
     fun photoFileOrNull(relativePath: String): File? = photoStore.fileOfOrNull(relativePath)
+
+    fun notifyAvatarDownloaded() {
+        photoStore.notifyAvatarDownloaded()
+    }
 
     fun sha256OfMediaCached(relativePath: String, file: File): String = photoStore.sha256OfCached(relativePath, file)
 
@@ -769,6 +865,8 @@ class BackupManager(
                 dao.insertTeeth(mergeRes.merged.teeth)
                 dao.insertCheckupQuestions(mergeRes.merged.checkupQuestions)
                 dao.insertDiaryVideos(mergeRes.merged.diaryVideos)
+                dao.insertFamilyMembers(mergeRes.merged.familyMembers)
+                dao.insertDiaryComments(mergeRes.merged.diaryComments)
                 dao.insertPhotos(mergeRes.merged.photos)
                 dao.insertTombstones(mergeRes.merged.tombstones)
                 nextActiveId = mergeRes.merged.children.firstOrNull { it.syncId == currentActiveSyncId }?.id
@@ -800,9 +898,16 @@ class BackupManager(
             .flatMap { listOf(it.videoPath, it.posterPath) }
             .filter { it.isNotBlank() }
             .toSet()
-        val dir = photoStore.videosDir
-        dir.listFiles()?.forEach { f ->
+        photoStore.videosDir.listFiles()?.forEach { f ->
             if (f.isFile && "videos/${f.name}" !in keep) {
+                runCatching { f.delete() }
+            }
+        }
+        val keepAvatars = db.dao().allFamilyMembers()
+            .mapNotNull { it.avatarPath?.takeIf { p -> p.isNotBlank() } }
+            .toSet()
+        photoStore.avatarsDir.listFiles()?.forEach { f ->
+            if (f.isFile && "avatars/${f.name}" !in keepAvatars) {
                 runCatching { f.delete() }
             }
         }
@@ -965,6 +1070,8 @@ class BackupManager(
                     toothCount = p.teeth.size,
                     questionCount = if (p.hasCheckupQuestionsSection) p.checkupQuestions.size else preservedQuestionCount,
                     videoCount = p.diaryVideos.size,
+                    memberCount = p.familyMembers.count { !it.archived },
+                    commentCount = p.diaryComments.size,
                     extractedPhotoCount = staged.extractedPhotoCount,
                     verifiedPhotoCount = staged.verifiedPhotoCount,
                     corruptedPhotoCount = staged.corruptedPhotos.size,
@@ -1145,10 +1252,12 @@ class BackupManager(
                 try {
                     runCatching { cursorMarker.writeText("pending") }
 
-                    db.withTransaction {
+                    val restoredMemberSyncIds = db.withTransaction {
                         val dao = db.dao()
                         val txFinalQuestions: List<CheckupQuestionEntity>
                         val txFinalVideos: List<DiaryVideo>
+                        val txFinalMembers: List<FamilyMember>
+                        val txFinalComments: List<DiaryComment>
                         val txFinalTombstones: List<SyncTombstone>
                         val preservedTombstones = mutableListOf<SyncTombstone>()
                         val allLocalTombstones = dao.allTombstones()
@@ -1158,9 +1267,60 @@ class BackupManager(
                         val localChildSyncById = dao.childrenNow()
                             .filter { it.syncId.isNotBlank() }
                             .associate { it.id to it.syncId }
+                        val isSameHousehold = localChildSyncById.values.any { it in restoredChildIdBySyncId }
+
+                        // 若恢复的是同一家庭的 v6 及更早备份（无 v5.1 成员/署名段），保留匹配 syncId 的本机署名
+                        val localDiaryAttrBySyncId = if (!rawPayload.hasFamilyMembersSection && isSameHousehold) {
+                            dao.allDiary().filter { it.syncId.isNotBlank() }.associate {
+                                it.syncId to Triple(it.authorMemberSyncId, it.authorLabelSnapshot, it.authorUpdatedAt)
+                            }
+                        } else emptyMap()
+                        val localMedicalAttrBySyncId = if (!rawPayload.hasFamilyMembersSection && isSameHousehold) {
+                            dao.allMedical().filter { it.syncId.isNotBlank() }.associate {
+                                it.syncId to Triple(it.recordedBySyncId, it.recordedBySnapshot, it.recordedByUpdatedAt)
+                            }
+                        } else emptyMap()
+                        val localQuestionAttrBySyncId = if (!rawPayload.hasFamilyMembersSection && isSameHousehold) {
+                            dao.allCheckupQuestions().filter { it.syncId.isNotBlank() }.associate {
+                                it.syncId to Triple(it.askedBySyncId, it.askedBySnapshot, it.askedByUpdatedAt)
+                            }
+                        } else emptyMap()
+
+                        val txFinalDiary = if (localDiaryAttrBySyncId.isEmpty()) p.diary else p.diary.map { d ->
+                            val prevAttr = if (d.authorUpdatedAt == 0L && d.authorMemberSyncId.isNullOrBlank() && d.authorLabelSnapshot.isBlank()) {
+                                localDiaryAttrBySyncId[d.syncId]
+                            } else null
+                            if (prevAttr != null && (prevAttr.first != null || prevAttr.second.isNotBlank() || prevAttr.third > 0L)) {
+                                d.copy(authorMemberSyncId = prevAttr.first, authorLabelSnapshot = prevAttr.second, authorUpdatedAt = prevAttr.third)
+                            } else d
+                        }
+                        val txFinalMedical = if (localMedicalAttrBySyncId.isEmpty()) p.medical else p.medical.map { m ->
+                            val prevAttr = if (m.recordedByUpdatedAt == 0L && m.recordedBySyncId.isNullOrBlank() && m.recordedBySnapshot.isBlank()) {
+                                localMedicalAttrBySyncId[m.syncId]
+                            } else null
+                            if (prevAttr != null && (prevAttr.first != null || prevAttr.second.isNotBlank() || prevAttr.third > 0L)) {
+                                m.copy(
+                                    recordedBySyncId = prevAttr.first,
+                                    recordedBySnapshot = prevAttr.second,
+                                    recordedByUpdatedAt = prevAttr.third,
+                                    illnessDetails = m.illnessDetails?.let { d ->
+                                        if (d.recordedBySyncId.isNullOrBlank() && d.recordedBySnapshot.isBlank()) {
+                                            d.copy(recordedBySyncId = prevAttr.first, recordedBySnapshot = prevAttr.second)
+                                        } else d
+                                    },
+                                )
+                            } else m
+                        }
 
                         if (rawPayload.hasCheckupQuestionsSection) {
-                            txFinalQuestions = rawPayload.checkupQuestions
+                            txFinalQuestions = if (localQuestionAttrBySyncId.isEmpty()) rawPayload.checkupQuestions else rawPayload.checkupQuestions.map { q ->
+                                val prevAttr = if (q.askedByUpdatedAt == 0L && q.askedBySyncId.isNullOrBlank() && q.askedBySnapshot.isBlank()) {
+                                    localQuestionAttrBySyncId[q.syncId]
+                                } else null
+                                if (prevAttr != null && (prevAttr.first != null || prevAttr.second.isNotBlank() || prevAttr.third > 0L)) {
+                                    q.copy(askedBySyncId = prevAttr.first, askedBySnapshot = prevAttr.second, askedByUpdatedAt = prevAttr.third)
+                                } else q
+                            }
                         } else {
                             val localQuestionTombstones = allLocalTombstones
                                 .filter { it.entityType == SyncTombstone.CHECKUP_QUESTION }
@@ -1178,6 +1338,7 @@ class BackupManager(
                             }
                         }
 
+                        val restoredDiarySyncIds = rawPayload.diary.map { it.syncId }.filter { it.isNotBlank() }.toSet()
                         if (rawPayload.hasDiaryVideosSection) {
                             txFinalVideos = rawPayload.diaryVideos
                         } else {
@@ -1185,7 +1346,6 @@ class BackupManager(
                                 .filter { it.entityType == SyncTombstone.DIARY_VIDEO }
                             preservedTombstones.addAll(localVideoTombstones)
                             val videoTombKeys = localVideoTombstones.map { it.syncKey }.toSet()
-                            val restoredDiarySyncIds = rawPayload.diary.map { it.syncId }.filter { it.isNotBlank() }.toSet()
                             txFinalVideos = if (restoredChildIdBySyncId.isEmpty() || restoredDiarySyncIds.isEmpty()) {
                                 emptyList()
                             } else {
@@ -1195,6 +1355,47 @@ class BackupManager(
                                     val childSyncId = localChildSyncById[v.childId] ?: return@mapNotNull null
                                     val restoredChildId = restoredChildIdBySyncId[childSyncId] ?: return@mapNotNull null
                                     v.copy(id = 0L, childId = restoredChildId)
+                                }
+                            }
+                        }
+
+                        if (rawPayload.hasFamilyMembersSection) {
+                            txFinalMembers = rawPayload.familyMembers
+                        } else if (isSameHousehold) {
+                            val localMemberTombstones = allLocalTombstones
+                                .filter { it.entityType == SyncTombstone.FAMILY_MEMBER }
+                            preservedTombstones.addAll(localMemberTombstones)
+                            txFinalMembers = dao.allFamilyMembers()
+                        } else {
+                            txFinalMembers = emptyList()
+                        }
+
+                        if (rawPayload.hasDiaryCommentsSection) {
+                            txFinalComments = rawPayload.diaryComments
+                        } else {
+                            val localCommentTombstones = allLocalTombstones
+                                .filter { it.entityType == SyncTombstone.DIARY_COMMENT }
+                            preservedTombstones.addAll(localCommentTombstones)
+                            val commentTombByKey = buildMap<String, Long> {
+                                for (t in localCommentTombstones) {
+                                    put(t.syncKey, maxOf(get(t.syncKey) ?: 0L, t.deletedAt))
+                                }
+                                for (t in rawPayload.tombstones) {
+                                    if (t.entityType == SyncTombstone.DIARY_COMMENT) {
+                                        put(t.syncKey, maxOf(get(t.syncKey) ?: 0L, t.deletedAt))
+                                    }
+                                }
+                            }
+                            txFinalComments = if (restoredChildIdBySyncId.isEmpty() || restoredDiarySyncIds.isEmpty()) {
+                                emptyList()
+                            } else {
+                                dao.allDiaryComments().mapNotNull { c ->
+                                    val tombAt = commentTombByKey[c.syncId]
+                                    if (tombAt != null && tombAt >= c.updatedAt) return@mapNotNull null
+                                    if (c.diarySyncId !in restoredDiarySyncIds) return@mapNotNull null
+                                    val childSyncId = localChildSyncById[c.childId] ?: return@mapNotNull null
+                                    val restoredChildId = restoredChildIdBySyncId[childSyncId] ?: return@mapNotNull null
+                                    c.copy(id = 0L, childId = restoredChildId)
                                 }
                             }
                         }
@@ -1216,12 +1417,16 @@ class BackupManager(
                             merged.values.toList()
                         }
 
-                        // 在事务内按「实际即将提交的最终载荷（含跨旧版保留的待问问题/视频/墓碑）」写入预提交标记，
-                        // 确保崩溃发生在 Room 提交与 dbCommitted=true 标记之间时，签名 100% 匹配并正确前滚照片与视频目录
+                        // 在事务内按「实际即将提交的最终载荷（含跨旧版保留的待问问题/视频/成员/评论/墓碑）」写入预提交标记，
+                        // 确保崩溃发生在 Room 提交与 dbCommitted=true 标记之间时，签名 100% 匹配并正确前滚媒体目录
                         if (!isTextOnly) {
                             val exactCommittedPayload = p.copy(
+                                diary = txFinalDiary,
+                                medical = txFinalMedical,
                                 checkupQuestions = txFinalQuestions,
                                 diaryVideos = txFinalVideos,
+                                familyMembers = txFinalMembers,
+                                diaryComments = txFinalComments,
                                 tombstones = txFinalTombstones,
                             )
                             expectedSig = FamilySyncMerger.semanticSignature(exactCommittedPayload)
@@ -1241,14 +1446,21 @@ class BackupManager(
                         dao.insertGrowth(p.growth)
                         dao.insertVaccinations(p.vaccinations)
                         dao.insertOptions(p.vaccineOptions)
-                        dao.insertDiary(p.diary)
+                        dao.insertDiary(txFinalDiary)
                         dao.insertCare(p.careLogs)
-                        dao.insertMedical(p.medical)
+                        dao.insertMedical(txFinalMedical)
                         dao.insertTeeth(p.teeth)
                         dao.insertCheckupQuestions(txFinalQuestions)
                         dao.insertDiaryVideos(txFinalVideos)
+                        dao.insertFamilyMembers(txFinalMembers)
+                        dao.insertDiaryComments(txFinalComments)
                         dao.insertPhotos(p.photos)
                         dao.insertTombstones(txFinalTombstones)
+                        txFinalMembers.filter { !it.archived }.map { it.syncId }.toSet()
+                    }
+                    val curMemberId = prefs.currentMemberSyncId.value
+                    if (curMemberId != null && curMemberId !in restoredMemberSyncIds) {
+                        prefs.setCurrentMemberSyncId(null)
                     }
                     dbCommitted = true
                     if (!isTextOnly) {

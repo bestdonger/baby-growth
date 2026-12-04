@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -97,6 +98,7 @@ import com.family.babygrowth.data.SolidReaction
 import com.family.babygrowth.data.ThemeMode
 import com.family.babygrowth.data.ThemePalette
 import com.family.babygrowth.data.db.Child
+import com.family.babygrowth.data.db.FamilyMember
 import com.family.babygrowth.data.sync.QiniuPresets
 import com.family.babygrowth.data.sync.SyncProvider
 import com.family.babygrowth.data.sync.SyncResult
@@ -107,6 +109,8 @@ import com.family.babygrowth.data.update.AppUpdateCheckOutcome
 import com.family.babygrowth.data.update.AppUpdateState
 import com.family.babygrowth.ui.child.ChildFormDialogContent
 import com.family.babygrowth.ui.components.BabyAvatar
+import com.family.babygrowth.ui.components.FamilyIdentityPickerSheet
+import com.family.babygrowth.ui.components.FamilyMemberAvatar
 import com.family.babygrowth.ui.theme.AppTheme
 import com.family.babygrowth.ui.theme.ThemePalettes
 import com.family.babygrowth.ui.vaccine.VaccineOptionsSheet
@@ -135,12 +139,18 @@ fun MeScreen(
     val isSyncing by container.webDavSync.isSyncing.collectAsState()
     val updateState by container.appUpdateManager.state.collectAsState()
     val latestAvailableUpdate by container.appUpdateManager.latestAvailable.collectAsState()
+    val familyMembers by container.repo.familyMembers.collectAsState(initial = emptyList())
+    val activeMember by container.repo.activeFamilyMember.collectAsState(initial = null)
+    val activeFamilyMembers = remember(familyMembers) { familyMembers.filter { !it.archived } }
 
     var editingChild by remember { mutableStateOf<Child?>(null) }
     var editingAvatarPath by remember { mutableStateOf<String?>(null) }
     var showChildSheet by remember { mutableStateOf(false) }
     var deletingChild by remember { mutableStateOf<Child?>(null) }
     var avatarPickingChildId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var avatarPickingMemberSyncId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showFamilyPickerSheet by remember { mutableStateOf(false) }
+    var editingMember by remember { mutableStateOf<FamilyMember?>(null) }
     var showWebDavSheet by remember { mutableStateOf(false) }
     var showAppearanceSheet by remember { mutableStateOf(false) }
     var showLocalBackupSheet by remember { mutableStateOf(false) }
@@ -180,6 +190,29 @@ fun MeScreen(
                     }
                 } else {
                     snackbar.showSnackbar("读取图片失败，请换一张重试")
+                }
+            }
+        }
+    }
+
+    val memberAvatarPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        val targetSyncId = avatarPickingMemberSyncId
+        avatarPickingMemberSyncId = null
+        if (uri != null && !targetSyncId.isNullOrBlank()) {
+            scope.launch {
+                val path = container.photoStore.importAvatarFromUri(uri)
+                if (path != null) {
+                    val ok = container.repo.updateFamilyMemberProfile(syncId = targetSyncId, newAvatarPath = path)
+                    if (ok) {
+                        editingMember = editingMember?.takeIf { it.syncId == targetSyncId }?.copy(avatarPath = path)
+                        snackbar.showSnackbar("已更新成员头像")
+                    } else {
+                        container.photoStore.delete(path)
+                    }
+                } else {
+                    snackbar.showSnackbar("读取头像图片失败，请换一张重试")
                 }
             }
         }
@@ -295,6 +328,74 @@ fun MeScreen(
                     ) {
                         Icon(Icons.Default.Add, contentDescription = null)
                         Text(" 添加一位宝宝")
+                    }
+                }
+            }
+
+            // 1.5 家庭成员与本机身份
+            item(key = "family_members") {
+                SectionCard(title = "家庭成员与我的身份") {
+                    Text(
+                        text = if (activeMember != null) {
+                            "本机当前身份：${activeMember!!.displayName}（用于日记署名、评论、退烧药与儿保待问）"
+                        } else {
+                            "尚未设置本机身份（点下方角色即可设为本机身份，不影响喂奶/睡眠快速记录）"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (activeFamilyMembers.isNotEmpty()) {
+                        activeFamilyMembers.forEachIndexed { idx, m ->
+                            if (idx > 0) HorizontalDivider()
+                            val isCurrent = activeMember?.syncId == m.syncId
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        container.repo.selectLocalMember(m.syncId)
+                                        scope.launch { snackbar.showSnackbar("已将本机身份切换为「${m.displayName}」") }
+                                    }
+                                    .padding(vertical = 6.dp),
+                            ) {
+                                FamilyMemberAvatar(
+                                    member = m,
+                                    photoStore = container.photoStore,
+                                    size = 38.dp,
+                                    modifier = Modifier.clickable {
+                                        avatarPickingMemberSyncId = m.syncId
+                                        memberAvatarPickerLauncher.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                        )
+                                    },
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (isCurrent) "${m.displayName}（本机当前）" else m.displayName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = if (m.avatarPath.isNullOrBlank()) "内置暖色头像 · 点头像可换照片" else "已设照片头像 · 点头像可更换",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                IconButton(onClick = { editingMember = m }) {
+                                    Icon(Icons.Default.Edit, contentDescription = "编辑成员资料")
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider()
+                    TextButton(
+                        onClick = { showFamilyPickerSheet = true },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null)
+                        Text(if (activeFamilyMembers.isEmpty()) " 选择或添加家庭身份" else " 切换 / 添加家庭成员")
                     }
                 }
             }
@@ -586,8 +687,10 @@ fun MeScreen(
                     Text("备份类型：$modeLabel", style = MaterialTheme.typography.bodySmall)
                     Text("宝宝档案：$babiesText", style = MaterialTheme.typography.bodySmall)
                     val videoPart = if (preview.videoCount > 0) " · 视频 ${preview.videoCount}" else ""
+                    val memberPart = if (preview.memberCount > 0) " · 成员 ${preview.memberCount}" else ""
+                    val commentPart = if (preview.commentCount > 0) " · 评论 ${preview.commentCount}" else ""
                     Text(
-                        text = "包含记录：照护 ${preview.careCount} · 日记 ${preview.diaryCount} · 生长 ${preview.growthCount} · 疫苗 ${preview.vaccineCount} · 就医 ${preview.medicalCount} · 乳牙 ${preview.toothCount} · 待问 ${preview.questionCount}$videoPart",
+                        text = "包含记录：照护 ${preview.careCount} · 日记 ${preview.diaryCount} · 生长 ${preview.growthCount} · 疫苗 ${preview.vaccineCount} · 就医 ${preview.medicalCount} · 乳牙 ${preview.toothCount} · 待问 ${preview.questionCount}$videoPart$memberPart$commentPart",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Text(photoLine, style = MaterialTheme.typography.bodySmall)
@@ -648,6 +751,123 @@ fun MeScreen(
                 importLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
             },
             onDismiss = { showLocalBackupSheet = false },
+        )
+    }
+
+    if (showFamilyPickerSheet) {
+        FamilyIdentityPickerSheet(
+            members = familyMembers,
+            activeMemberSyncId = activeMember?.syncId,
+            photoStore = container.photoStore,
+            onSelectExisting = { m ->
+                container.repo.selectLocalMember(m.syncId)
+                showFamilyPickerSheet = false
+                scope.launch { snackbar.showSnackbar("已切换为「${m.displayName}」") }
+            },
+            onSelectPresetRole = { role ->
+                showFamilyPickerSheet = false
+                scope.launch {
+                    val m = container.repo.selectOrEnsureRole(role)
+                    snackbar.showSnackbar("已设置本机身份为「${m.displayName}」")
+                }
+            },
+            onCreateCustomRole = { role, customName ->
+                showFamilyPickerSheet = false
+                scope.launch {
+                    val m = container.repo.selectOrEnsureRole(role, customName)
+                    snackbar.showSnackbar("已添加并切换为「${m.displayName}」")
+                }
+            },
+            onClearIdentity = {
+                container.repo.selectLocalMember(null)
+                showFamilyPickerSheet = false
+            },
+            onDismiss = { showFamilyPickerSheet = false },
+        )
+    }
+
+    editingMember?.let { target ->
+        var nameInput by remember(target.syncId) { mutableStateOf(target.displayName) }
+        AlertDialog(
+            onDismissRequest = { editingMember = null },
+            title = { Text("编辑家庭成员") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        FamilyMemberAvatar(member = target, photoStore = container.photoStore, size = 48.dp)
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(
+                                onClick = {
+                                    avatarPickingMemberSyncId = target.syncId
+                                    memberAvatarPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                },
+                            ) {
+                                Text("从相册换头像")
+                            }
+                            if (!target.avatarPath.isNullOrBlank()) {
+                                TextButton(
+                                    onClick = {
+                                        val sid = target.syncId
+                                        scope.launch {
+                                            val ok = container.repo.updateFamilyMemberProfile(syncId = sid, clearAvatar = true)
+                                            if (ok) {
+                                                editingMember = editingMember?.copy(avatarPath = null)
+                                                snackbar.showSnackbar("已恢复内置暖色头像")
+                                            } else {
+                                                editingMember = null
+                                                snackbar.showSnackbar("操作未生效：该家庭成员可能已被停用")
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Text("恢复默认头像", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = nameInput,
+                        onValueChange = { if (it.length <= 16) nameInput = it },
+                        label = { Text("称呼") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    TextButton(
+                        onClick = {
+                            val sid = target.syncId
+                            editingMember = null
+                            scope.launch {
+                                container.repo.archiveFamilyMember(sid)
+                                snackbar.showSnackbar("已停用「${target.displayName}」，历史署名仍会保留")
+                            }
+                        },
+                    ) {
+                        Text("停用此成员（保留历史署名）", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = nameInput.trim().isNotEmpty(),
+                    onClick = {
+                        val sid = target.syncId
+                        val newName = nameInput.trim()
+                        editingMember = null
+                        scope.launch {
+                            val ok = container.repo.updateFamilyMemberProfile(syncId = sid, newDisplayName = newName)
+                            snackbar.showSnackbar(if (ok) "已保存「$newName」" else "保存未生效：该家庭成员可能已被停用")
+                        }
+                    },
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingMember = null }) { Text("取消") }
+            },
         )
     }
 }

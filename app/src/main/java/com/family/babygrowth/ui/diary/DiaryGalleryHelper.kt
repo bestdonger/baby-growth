@@ -1,8 +1,11 @@
 package com.family.babygrowth.ui.diary
 
+import com.family.babygrowth.data.FamilyRole
 import com.family.babygrowth.data.Formatters
+import com.family.babygrowth.data.db.DiaryComment
 import com.family.babygrowth.data.db.DiaryEntry
 import com.family.babygrowth.data.db.DiaryVideo
+import com.family.babygrowth.data.db.FamilyMember
 import com.family.babygrowth.data.db.Photo
 import java.time.Instant
 import java.time.LocalDate
@@ -286,6 +289,8 @@ object DiarySearchHelper {
         entries: List<Pair<DiaryEntry, List<Photo>>>,
         rawQuery: String,
         zone: ZoneId = ZoneId.systemDefault(),
+        commentsByDiarySyncId: Map<String, List<DiaryComment>> = emptyMap(),
+        membersBySyncId: Map<String, FamilyMember> = emptyMap(),
     ): List<Pair<DiaryEntry, List<Photo>>> {
         val tokens = rawQuery.trim()
             .split(Regex("\\s+"))
@@ -294,12 +299,26 @@ object DiarySearchHelper {
         if (tokens.isEmpty()) return entries
         return entries.filter { (entry, _) ->
             val date = Instant.ofEpochMilli(entry.time).atZone(zone).toLocalDate()
+            val authorName = FamilyRole.resolveDisplayName(
+                member = entry.authorMemberSyncId?.let { membersBySyncId[it] },
+                snapshotLabel = entry.authorLabelSnapshot,
+            )
+            val entryComments = if (entry.syncId.isNotBlank()) commentsByDiarySyncId[entry.syncId].orEmpty() else emptyList()
             val haystack = buildString {
                 append(entry.title).append('\n')
                 append(entry.content).append('\n')
                 append(entry.milestone.orEmpty()).append('\n')
+                append(authorName).append('\n')
+                append(entry.authorLabelSnapshot).append('\n')
                 append(Formatters.date(date)).append('\n')
-                append("${date.monthValue}月${date.dayOfMonth}日")
+                append("${date.monthValue}月${date.dayOfMonth}日").append('\n')
+                for (c in entryComments) {
+                    val cAuthor = FamilyRole.resolveDisplayName(
+                        member = c.authorMemberSyncId?.let { membersBySyncId[it] },
+                        snapshotLabel = c.authorLabelSnapshot,
+                    )
+                    append(cAuthor).append(' ').append(c.authorLabelSnapshot).append(' ').append(c.body).append('\n')
+                }
             }.lowercase()
             tokens.all { token -> haystack.contains(token) }
         }
