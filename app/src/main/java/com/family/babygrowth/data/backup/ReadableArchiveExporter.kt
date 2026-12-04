@@ -167,6 +167,7 @@ object ReadableArchiveExporter {
             streamTextEntry("csv/growth_records.csv") { w -> writeGrowthCsv(w, payload, childNameById, cancellationCheck) }
             streamTextEntry("csv/vaccinations.csv") { w -> writeVaccineCsv(w, payload, childNameById, vaccineNameById, cancellationCheck) }
             streamTextEntry("csv/diary_entries.csv") { w -> writeDiaryCsv(w, payload, childNameById, photosByOwner, archivePathByRawPath, zoneId, cancellationCheck) }
+            streamTextEntry("csv/diary_comments.csv") { w -> writeDiaryCommentsCsv(w, payload, childNameById, zoneId, cancellationCheck) }
             streamTextEntry("csv/medical_records.csv") { w -> writeMedicalCsv(w, payload, childNameById, photosByOwner, archivePathByRawPath, zoneId, cancellationCheck) }
             streamTextEntry("csv/teeth.csv") { w -> writeTeethCsv(w, payload, childNameById, cancellationCheck) }
 
@@ -221,8 +222,9 @@ object ReadableArchiveExporter {
         w.write("- `csv/care_logs.csv`：喂奶、睡眠、尿布、辅食与排敏记录（UTF-8 BOM，Excel / Numbers 双击直开）\n")
         w.write("- `csv/growth_records.csv`：身高、体重、头围测量记录\n")
         w.write("- `csv/vaccinations.csv`：疫苗接种记录与预约日期\n")
-        w.write("- `csv/diary_entries.csv`：成长日记、里程碑与关联照片相对路径\n")
-        w.write("- `csv/medical_records.csv`：体检、就医与发烧/给药病程时间线\n")
+        w.write("- `csv/diary_entries.csv`：成长日记、里程碑、发布人与关联照片/视频相对路径\n")
+        w.write("- `csv/diary_comments.csv`：日记家庭评论与回复记录\n")
+        w.write("- `csv/medical_records.csv`：体检、就医与发烧/给药病程时间线（含记录人）\n")
         w.write("- `csv/teeth.csv`：20 颗乳牙萌出日期与备注\n")
         w.write("- `photos/YYYY-MM/`：按记录月份整理的普通图片文件\n\n")
         w.write("> 说明：本压缩包专为长期保存与跨设备直接阅读设计；如需在「宝宝成长记」新手机一键完整恢复，请使用应用内的「备份恢复 .zip」。\n")
@@ -340,12 +342,17 @@ object ReadableArchiveExporter {
         cancellationCheck: () -> Unit,
     ) {
         w.write(UTF8_BOM)
-        w.write(csvRow("宝宝", "时间", "里程碑", "内容", "关联照片", "关联视频"))
+        w.write(csvRow("宝宝", "时间", "发布人", "里程碑", "内容", "关联照片", "关联视频"))
         w.newLine()
+        val membersBySyncId = payload.familyMembers.associateBy { it.syncId }
         val videosByDiarySyncId = payload.diaryVideos.groupBy { it.diarySyncId }
         payload.diary.sortedBy { it.time }.forEach { entry ->
             cancellationCheck()
             val timeText = Instant.ofEpochMilli(entry.time).atZone(zoneId).format(DATETIME_FMT)
+            val authorName = com.family.babygrowth.data.FamilyRole.resolveDisplayName(
+                member = entry.authorMemberSyncId?.let { membersBySyncId[it] },
+                snapshotLabel = entry.authorLabelSnapshot,
+            )
             val photos = photosByOwner[Photo.DIARY to entry.id]
                 .orEmpty()
                 .sortedBy { it.sort }
@@ -360,7 +367,42 @@ object ReadableArchiveExporter {
                     }
                 }
                 .joinToString(" ; ")
-            w.write(csvRow(childNameById[entry.childId] ?: "", timeText, entry.milestone.orEmpty(), entry.content, photos, videos))
+            w.write(csvRow(childNameById[entry.childId] ?: "", timeText, authorName, entry.milestone.orEmpty(), entry.content, photos, videos))
+            w.newLine()
+        }
+    }
+
+    private fun writeDiaryCommentsCsv(
+        w: BufferedWriter,
+        payload: BackupPayload,
+        childNameById: Map<Long, String>,
+        zoneId: ZoneId,
+        cancellationCheck: () -> Unit,
+    ) {
+        w.write(UTF8_BOM)
+        w.write(csvRow("宝宝", "日记ID", "评论时间", "评论人", "回复对象", "评论内容"))
+        w.newLine()
+        val membersBySyncId = payload.familyMembers.associateBy { it.syncId }
+        val commentsBySyncId = payload.diaryComments.associateBy { it.syncId }
+        payload.diaryComments.sortedWith(compareBy({ it.diarySyncId }, { it.createdAt }, { it.id })).forEach { c ->
+            cancellationCheck()
+            val timeText = Instant.ofEpochMilli(c.createdAt).atZone(zoneId).format(DATETIME_FMT)
+            val authorName = com.family.babygrowth.data.FamilyRole.resolveDisplayName(
+                member = c.authorMemberSyncId?.let { membersBySyncId[it] },
+                snapshotLabel = c.authorLabelSnapshot,
+            )
+            val replyTarget = c.replyToSyncId?.let { parentId ->
+                val parent = commentsBySyncId[parentId]
+                if (parent == null) {
+                    "原评论已删除"
+                } else {
+                    com.family.babygrowth.data.FamilyRole.resolveDisplayName(
+                        member = parent.authorMemberSyncId?.let { membersBySyncId[it] },
+                        snapshotLabel = parent.authorLabelSnapshot,
+                    )
+                }
+            }.orEmpty()
+            w.write(csvRow(childNameById[c.childId] ?: "", c.diarySyncId, timeText, authorName, replyTarget, c.body))
             w.newLine()
         }
     }
@@ -375,8 +417,9 @@ object ReadableArchiveExporter {
         cancellationCheck: () -> Unit,
     ) {
         w.write(UTF8_BOM)
-        w.write(csvRow("宝宝", "日期", "类型", "标题/医院", "体温(℃)", "用药与症状", "医生建议/备注", "关联照片"))
+        w.write(csvRow("宝宝", "日期", "类型", "记录人", "标题/医院", "体温(℃)", "用药与症状", "医生建议/备注", "关联照片"))
         w.newLine()
+        val membersBySyncId = payload.familyMembers.associateBy { it.syncId }
         payload.medical.sortedBy { it.day }.forEach { rec ->
             cancellationCheck()
             val kindLabel = when (rec.kind) {
@@ -384,6 +427,10 @@ object ReadableArchiveExporter {
                 MedicalRecord.ILLNESS -> "发烧/病程"
                 else -> "就医"
             }
+            val recorderName = com.family.babygrowth.data.FamilyRole.resolveDisplayName(
+                member = (rec.recordedBySyncId ?: rec.illnessDetails?.recordedBySyncId)?.let { membersBySyncId[it] },
+                snapshotLabel = rec.recordedBySnapshot.ifBlank { rec.illnessDetails?.recordedBySnapshot.orEmpty() },
+            )
             val ill = rec.illnessDetails
             val tempStr = ill?.tempC?.let { String.format(Locale.US, "%.1f", it) } ?: ""
             val illSummary = if (ill != null) {
@@ -403,6 +450,7 @@ object ReadableArchiveExporter {
                     childNameById[rec.childId] ?: "",
                     LocalDate.ofEpochDay(rec.day).toString(),
                     kindLabel,
+                    recorderName,
                     listOf(rec.title, rec.hospital).filter { it.isNotBlank() }.joinToString(" / "),
                     tempStr,
                     illSummary,

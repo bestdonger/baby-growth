@@ -73,6 +73,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.family.babygrowth.AppContainer
 import com.family.babygrowth.data.BabyRepository
+import com.family.babygrowth.data.FamilyRole
 import com.family.babygrowth.data.Formatters
 import com.family.babygrowth.data.IllnessHelper
 import com.family.babygrowth.data.IllnessPreset
@@ -114,6 +115,8 @@ fun MedicalScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val records by container.repo.medicalWithPhotos(child.id).collectAsState(initial = emptyList())
     val growthRecords by container.repo.growth(child.id).collectAsState(initial = emptyList())
+    val familyMembers by container.repo.familyMembers.collectAsState(initial = emptyList())
+    val membersBySyncId = remember(familyMembers) { familyMembers.associateBy { it.syncId } }
 
     var filterKind by rememberSaveable(child.id) { mutableStateOf<String?>(null) }
     var rangeHours by rememberSaveable(child.id) { mutableIntStateOf(72) }
@@ -156,6 +159,33 @@ fun MedicalScreen(
         IllnessHelper.activeHandoverSummary(allMedicalRecords, nowMillis) != null
     }
     val latestWeightKg = remember(growthRecords) { growthRecords.firstOrNull { it.weightKg != null }?.weightKg }
+    val latestMedHint = remember(allMedicalRecords, membersBySyncId, nowMillis) {
+        val cutoff = nowMillis - 24L * 3_600_000L
+        val latestMedRec = allMedicalRecords
+            .filter { rec ->
+                val d = rec.illnessDetails
+                d != null && !d.medName.isNullOrBlank() && IllnessHelper.effectiveEventTime(rec) in cutoff..nowMillis
+            }
+            .maxByOrNull { IllnessHelper.effectiveEventTime(it) }
+        latestMedRec?.let { rec ->
+            val d = rec.illnessDetails!!
+            val timeStr = Formatters.time(IllnessHelper.effectiveEventTime(rec))
+            val dosePart = d.medDose?.takeIf { it.isNotBlank() }?.let { " $it" } ?: ""
+            val recLabel = if (d.hasMedAttribution) {
+                FamilyRole.resolveDisplayName(
+                    member = d.medRecordedBySyncId?.let(membersBySyncId::get),
+                    snapshotLabel = d.medRecordedBySnapshot,
+                )
+            } else if (d.tempC == null) {
+                FamilyRole.resolveDisplayName(
+                    member = (rec.recordedBySyncId ?: d.recordedBySyncId)?.let(membersBySyncId::get),
+                    snapshotLabel = rec.recordedBySnapshot.ifBlank { d.recordedBySnapshot },
+                )
+            } else ""
+            val whoPart = if (recLabel.isNotBlank()) "（${recLabel}记）" else ""
+            "最近给药：$timeStr ${d.medName}$dosePart$whoPart"
+        }
+    }
 
     val filtered = remember(records, filterKind) {
         val list = when (filterKind) {
@@ -377,6 +407,17 @@ fun MedicalScreen(
                                             Text(Formatters.date(rec.day), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                                         }
                                     }
+                                    val recorderLabel = FamilyRole.resolveDisplayName(
+                                        member = (rec.recordedBySyncId ?: illness?.recordedBySyncId)?.let(membersBySyncId::get),
+                                        snapshotLabel = rec.recordedBySnapshot.ifBlank { illness?.recordedBySnapshot.orEmpty() },
+                                    )
+                                    if (recorderLabel.isNotBlank()) {
+                                        Text(
+                                            text = "· ${recorderLabel}记",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                 }
                                 IconButton(onClick = { deletingRecord = rec to photos }) {
                                     Icon(Icons.Default.Delete, contentDescription = "删除", tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -490,6 +531,7 @@ fun MedicalScreen(
             childId = child.id,
             initial = editingIllness,
             initialFocusMed = illnessEditorFocusMed,
+            latestMedHint = latestMedHint,
             isSaving = isSavingIllness,
             saveErrorText = illnessSaveError,
             onDismiss = { showIllnessEditor = false },

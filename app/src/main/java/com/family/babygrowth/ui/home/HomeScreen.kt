@@ -108,6 +108,8 @@ import com.family.babygrowth.data.vaccine.VaccineScheduler
 import com.family.babygrowth.ui.care.CareAddSheet
 import com.family.babygrowth.ui.components.AppIcons
 import com.family.babygrowth.ui.components.BabyAvatar
+import com.family.babygrowth.ui.components.FamilyIdentityPickerSheet
+import com.family.babygrowth.ui.components.FamilyIdentitySwitcherChip
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.components.rememberCurrentDate
 import com.family.babygrowth.ui.components.startOfDayMillis
@@ -329,6 +331,10 @@ fun HomeScreen(
     val wetCount = todayDiapers.count { it.diaper == "WET" || it.diaper == "BOTH" }
     val dirtyCount = todayDiapers.count { it.diaper == "DIRTY" || it.diaper == "BOTH" }
 
+    val familyMembers by container.repo.familyMembers.collectAsState(initial = emptyList())
+    val activeMember by container.repo.activeFamilyMember.collectAsState(initial = null)
+    var showIdentityPicker by remember { mutableStateOf(false) }
+
     val cardBorder = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
 
     Box(
@@ -338,10 +344,31 @@ fun HomeScreen(
             .statusBarsPadding(),
     ) {
         LazyColumn(
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 36.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 36.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
+            item(key = "top_identity_bar") {
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "宝宝成长记",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                    )
+                    FamilyIdentitySwitcherChip(
+                        activeMember = activeMember,
+                        photoStore = container.photoStore,
+                        onClick = { showIdentityPicker = true },
+                    )
+                }
+            }
+
             // 1. 宝宝暖萌 Hero 卡片
             item(key = "hero") {
                 BabyHeroCard(
@@ -918,6 +945,31 @@ fun HomeScreen(
             },
         )
     }
+
+    if (showIdentityPicker) {
+        FamilyIdentityPickerSheet(
+            members = familyMembers,
+            activeMemberSyncId = activeMember?.syncId,
+            photoStore = container.photoStore,
+            onSelectExisting = { m ->
+                container.repo.selectLocalMember(m.syncId)
+                showIdentityPicker = false
+            },
+            onSelectPresetRole = { role ->
+                showIdentityPicker = false
+                scope.launch { container.repo.selectOrEnsureRole(role) }
+            },
+            onCreateCustomRole = { role, customName ->
+                showIdentityPicker = false
+                scope.launch { container.repo.selectOrEnsureRole(role, customName) }
+            },
+            onClearIdentity = {
+                container.repo.selectLocalMember(null)
+                showIdentityPicker = false
+            },
+            onDismiss = { showIdentityPicker = false },
+        )
+    }
 }
 
 private fun measureDateTag(measureDay: Long, birthDay: Long): String {
@@ -1264,8 +1316,9 @@ private fun IllnessHandoverCard(
             summary.latestMedName?.let { medName ->
                 val elapsedMin = summary.elapsedMedMinutes(nowMillis) ?: 0L
                 val doseSuffix = summary.latestMedDose?.let { " $it" } ?: ""
+                val recSuffix = summary.latestMedRecordedBy.takeIf { it.isNotBlank() }?.let { " · ${it}记" }.orEmpty()
                 Text(
-                    text = "距上次用药（$medName$doseSuffix）已过 ${Formatters.durationMinutes(elapsedMin)}",
+                    text = "距上次用药（$medName$doseSuffix）已过 ${Formatters.durationMinutes(elapsedMin)}$recSuffix",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
@@ -1277,8 +1330,9 @@ private fun IllnessHandoverCard(
                 val site = MeasureSite.label(summary.latestTempSite)
                 val siteSuffix = if (site.isNotEmpty()) "（$site）" else ""
                 val agoText = if (elapsedMin == 0L) "刚刚" else "${Formatters.durationMinutes(elapsedMin)}前"
+                val recSuffix = summary.latestTempRecordedBy.takeIf { it.isNotBlank() }?.let { " · ${it}记" }.orEmpty()
                 Text(
-                    text = "最近体温 ${"%.1f".format(temp)}℃$siteSuffix · $agoText",
+                    text = "最近体温 ${"%.1f".format(temp)}℃$siteSuffix · $agoText$recSuffix",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

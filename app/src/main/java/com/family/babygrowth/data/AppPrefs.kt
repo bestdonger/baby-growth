@@ -100,6 +100,18 @@ class AppPrefs(context: Context) {
     private val _localMutationGeneration = MutableStateFlow(sp.getLong(KEY_LOCAL_MUTATION_GEN, 0L))
     val localMutationGeneration: StateFlow<Long> = _localMutationGeneration.asStateFlow()
 
+    private val _currentMemberSyncId = MutableStateFlow(sp.getString(KEY_CURRENT_MEMBER_SYNC_ID, null)?.ifBlank { null })
+    val currentMemberSyncId: StateFlow<String?> = _currentMemberSyncId.asStateFlow()
+
+    fun setCurrentMemberSyncId(syncId: String?) {
+        val clean = syncId?.trim()?.ifEmpty { null }
+        sp.edit {
+            if (clean == null) remove(KEY_CURRENT_MEMBER_SYNC_ID)
+            else putString(KEY_CURRENT_MEMBER_SYNC_ID, clean)
+        }
+        _currentMemberSyncId.value = clean
+    }
+
     fun bumpLocalMutationGeneration(): Long = synchronized(this) {
         val v = sp.getLong(KEY_LOCAL_MUTATION_GEN, 0L) + 1L
         sp.edit(commit = true) { putLong(KEY_LOCAL_MUTATION_GEN, v) }
@@ -259,6 +271,14 @@ class AppPrefs(context: Context) {
         private const val KEY_CHECKUP_QUESTIONS_MIGRATED_DB = "checkup_questions_migrated_to_db_v1"
         private const val KEY_LOCAL_MUTATION_GEN = "local_mutation_generation_v1"
         private const val KEY_PENDING_MEDIA_GC = "pending_media_gc_v1"
+        private const val KEY_CURRENT_MEMBER_SYNC_ID = "current_member_sync_id_v1"
+        private const val KEY_SYNC_PROTOCOL_LEVEL = "sync_protocol_level_v1"
+    }
+
+    fun syncProtocolLevel(): Int = sp.getInt(KEY_SYNC_PROTOCOL_LEVEL, 0)
+
+    fun setSyncProtocolLevel(level: Int) {
+        sp.edit { putInt(KEY_SYNC_PROTOCOL_LEVEL, level) }
     }
 }
 
@@ -276,8 +296,17 @@ class PhotoStore(private val context: Context) {
     val rootDir: File get() = context.filesDir
     private val cachedPhotosDir: File by lazy { File(context.filesDir, "photos").apply { mkdirs() } }
     private val cachedVideosDir: File by lazy { File(context.filesDir, "videos").apply { mkdirs() } }
+    private val cachedAvatarsDir: File by lazy { File(context.filesDir, "avatars").apply { mkdirs() } }
     val photosDir: File get() = cachedPhotosDir.also { if (!it.exists()) it.mkdirs() }
     val videosDir: File get() = cachedVideosDir.also { if (!it.exists()) it.mkdirs() }
+    val avatarsDir: File get() = cachedAvatarsDir.also { if (!it.exists()) it.mkdirs() }
+
+    private val _avatarRefreshEpoch = MutableStateFlow(0)
+    val avatarRefreshEpoch: StateFlow<Int> = _avatarRefreshEpoch.asStateFlow()
+
+    fun notifyAvatarDownloaded() {
+        _avatarRefreshEpoch.value = _avatarRefreshEpoch.value + 1
+    }
 
     private val shaCache = java.util.concurrent.ConcurrentHashMap<String, Triple<Long, Long, String>>()
 
@@ -306,6 +335,12 @@ class PhotoStore(private val context: Context) {
                 val base = videosDir.canonicalFile
                 val target = File(context.filesDir, relativePath).canonicalFile
                 require(target.parentFile == base) { "视频路径超出允许目录: $relativePath" }
+                target
+            }
+            isValidAvatarPath(relativePath) -> {
+                val base = avatarsDir.canonicalFile
+                val target = File(context.filesDir, relativePath).canonicalFile
+                require(target.parentFile == base) { "头像路径超出允许目录: $relativePath" }
                 target
             }
             else -> throw IllegalArgumentException("非法的媒体路径: $relativePath")
@@ -630,6 +665,99 @@ class PhotoStore(private val context: Context) {
         }
     }
 
+    /**
+     * 导入家庭成员自定义头像：按 EXIF 矫正方向、居中裁为正方形（<=512px）并保存至独立 avatars/ 目录，
+     * 与 photos/、videos/ 隔离，确保旧版 v5.0 的 S3 孤儿清理器永不误删 v5.1 家庭成员头像。
+     */
+    suspend fun importAvatarFromUri(uri: Uri): String? = withContext(Dispatchers.IO) {
+        val baseUuid = UUID.randomUUID().toString()
+        val tmp = File(avatarsDir, "$baseUuid.part")
+        var dest: File? = null
+        runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+
+            val orientation = runCatching {
+                context.contentResolver.openInputStream(uri)?.use {
+                    ExifInterface(it).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL,
+                    )
+                }
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+            val sample = computeSafeSampleSize(bounds.outWidth, bounds.outHeight, AVATAR_MAX_EDGE_PX, MAX_DECODE_PIXELS)
+            val decoded = context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+            } ?: return@runCatching null
+
+            var oriented: Bitmap = decoded
+            var squared: Bitmap? = null
+            try {
+                val matrix = Matrix()
+                when (orientation) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                    ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                    ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                    ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                    ExifInterface.ORIENTATION_TRANSPOSE -> {
+                        matrix.postRotate(90f); matrix.postScale(-1f, 1f)
+                    }
+                    ExifInterface.ORIENTATION_TRANSVERSE -> {
+                        matrix.postRotate(270f); matrix.postScale(-1f, 1f)
+                    }
+                }
+                if (!matrix.isIdentity) {
+                    oriented = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+                }
+                val side = minOf(oriented.width, oriented.height).coerceAtLeast(1)
+                val x = ((oriented.width - side) / 2).coerceAtLeast(0)
+                val y = ((oriented.height - side) / 2).coerceAtLeast(0)
+                val cropped = Bitmap.createBitmap(oriented, x, y, side, side)
+                squared = if (side > AVATAR_MAX_EDGE_PX) {
+                    val scaled = cropped.scale(AVATAR_MAX_EDGE_PX, AVATAR_MAX_EDGE_PX, true)
+                    if (scaled !== cropped) cropped.recycle()
+                    scaled
+                } else {
+                    cropped
+                }
+                val ok = FileOutputStream(tmp).use { out ->
+                    val written = squared.compress(Bitmap.CompressFormat.JPEG, AVATAR_JPEG_QUALITY, out)
+                    if (written) out.flush()
+                    written
+                }
+                if (!ok || !tmp.exists() || tmp.length() !in 1..MAX_AVATAR_BYTES) {
+                    tmp.delete()
+                    return@runCatching null
+                }
+            } finally {
+                if (squared != null && squared !== oriented && squared !== decoded) squared.recycle()
+                if (oriented !== decoded) oriented.recycle()
+                decoded.recycle()
+            }
+
+            val finalFile = File(avatarsDir, "$baseUuid.jpg")
+            dest = finalFile
+            if (!tmp.renameTo(finalFile)) {
+                tmp.copyTo(finalFile, overwrite = true)
+                tmp.delete()
+            }
+            if (!finalFile.exists() || finalFile.length() <= 0L) {
+                finalFile.delete()
+                return@runCatching null
+            }
+            val rel = "avatars/$baseUuid.jpg"
+            sha256OfCached(rel, finalFile)
+            rel
+        }.onFailure {
+            tmp.delete()
+            dest?.delete()
+            if (it is CancellationException) throw it
+        }.getOrNull()
+    }
+
     fun delete(relativePath: String) {
         shaCache.remove(relativePath)
         runCatching { fileOfOrNull(relativePath)?.delete() }
@@ -643,9 +771,13 @@ class PhotoStore(private val context: Context) {
         const val MAX_DECODE_PIXELS = 16_000_000L
         const val MAX_VIDEO_BYTES = 80L * 1024L * 1024L
         const val VIDEO_POSTER_MAX_EDGE_PX = 1920
+        const val AVATAR_MAX_EDGE_PX = 512
+        const val AVATAR_JPEG_QUALITY = 90
+        const val MAX_AVATAR_BYTES = 10L * 1024L * 1024L
 
         private val SAFE_PHOTO_PATH = Regex("^photos/[A-Za-z0-9._-]+$")
         private val SAFE_VIDEO_PATH = Regex("^videos/[A-Za-z0-9._-]+$")
+        private val SAFE_AVATAR_PATH = Regex("^avatars/[A-Za-z0-9._-]+$")
 
         fun computeSafeSampleSize(width: Int, height: Int, maxEdge: Int, maxDecodePixels: Long = MAX_DECODE_PIXELS): Int {
             var sample = 1
@@ -670,7 +802,13 @@ class PhotoStore(private val context: Context) {
                 relativePath != "videos/." &&
                 relativePath != "videos/.."
 
+        fun isValidAvatarPath(relativePath: String): Boolean =
+            SAFE_AVATAR_PATH.matches(relativePath) &&
+                !relativePath.contains("..") &&
+                relativePath != "avatars/." &&
+                relativePath != "avatars/.."
+
         fun isValidMediaPath(relativePath: String): Boolean =
-            isValidRelativePath(relativePath) || isValidVideoPath(relativePath)
+            isValidRelativePath(relativePath) || isValidVideoPath(relativePath) || isValidAvatarPath(relativePath)
     }
 }

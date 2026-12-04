@@ -178,6 +178,30 @@ object RestorePhotoSwapJournal {
                 }
             }
         }
+        val stagedAvatarsDir = File(stagedRoot, "avatars")
+        if (stagedAvatarsDir.exists() && stagedAvatarsDir.isDirectory) {
+            val liveAvatarsDir = File(rootDir, "avatars").apply { mkdirs() }
+            stagedAvatarsDir.listFiles()?.forEach { src ->
+                if (src.isFile) {
+                    val dest = File(liveAvatarsDir, src.name)
+                    val sameContent = dest.exists() &&
+                        dest.isFile &&
+                        dest.length() == src.length() &&
+                        com.family.babygrowth.data.sync.S3SigV4.sha256Hex(dest) == com.family.babygrowth.data.sync.S3SigV4.sha256Hex(src)
+                    if (sameContent) {
+                        src.delete()
+                    } else if (!src.renameTo(dest)) {
+                        val tmp = File(liveAvatarsDir, "${src.name}.part")
+                        src.copyTo(tmp, overwrite = true)
+                        if (!tmp.renameTo(dest)) {
+                            tmp.copyTo(dest, overwrite = true)
+                            tmp.delete()
+                        }
+                        src.delete()
+                    }
+                }
+            }
+        }
         markerFile(rootDir).delete()
         if (oldPhotosBackup.exists()) oldPhotosBackup.deleteRecursively()
         if (stagedRoot.exists()) stagedRoot.deleteRecursively()

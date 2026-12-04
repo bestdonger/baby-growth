@@ -125,6 +125,52 @@ val MIGRATION_6_7 = object : Migration(6, 7) {
     }
 }
 
+val MIGRATION_7_8 = object : Migration(7, 8) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `diary` ADD COLUMN `authorMemberSyncId` TEXT")
+        db.execSQL("ALTER TABLE `diary` ADD COLUMN `authorLabelSnapshot` TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE `diary` ADD COLUMN `authorUpdatedAt` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE `medical` ADD COLUMN `recordedBySyncId` TEXT")
+        db.execSQL("ALTER TABLE `medical` ADD COLUMN `recordedBySnapshot` TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE `medical` ADD COLUMN `recordedByUpdatedAt` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE `checkup_question` ADD COLUMN `askedBySyncId` TEXT")
+        db.execSQL("ALTER TABLE `checkup_question` ADD COLUMN `askedBySnapshot` TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE `checkup_question` ADD COLUMN `askedByUpdatedAt` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS `family_member` (
+                `syncId` TEXT NOT NULL,
+                `roleCode` TEXT NOT NULL,
+                `displayName` TEXT NOT NULL,
+                `avatarPath` TEXT,
+                `avatarUpdatedAt` INTEGER NOT NULL,
+                `avatarClearedAt` INTEGER NOT NULL,
+                `archived` INTEGER NOT NULL,
+                `sort` INTEGER NOT NULL,
+                `updatedAt` INTEGER NOT NULL,
+                PRIMARY KEY(`syncId`)
+            )"""
+        )
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS `diary_comment` (
+                `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                `childId` INTEGER NOT NULL,
+                `diarySyncId` TEXT NOT NULL,
+                `syncId` TEXT NOT NULL,
+                `authorMemberSyncId` TEXT,
+                `authorLabelSnapshot` TEXT NOT NULL,
+                `body` TEXT NOT NULL,
+                `replyToSyncId` TEXT,
+                `createdAt` INTEGER NOT NULL,
+                `updatedAt` INTEGER NOT NULL,
+                FOREIGN KEY(`childId`) REFERENCES `child`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+            )"""
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_diary_comment_childId` ON `diary_comment` (`childId`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_diary_comment_childId_diarySyncId_createdAt_id` ON `diary_comment` (`childId`, `diarySyncId`, `createdAt`, `id`)")
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_diary_comment_syncId` ON `diary_comment` (`syncId`)")
+    }
+}
+
 class BabyTypeConverters {
     @TypeConverter
     fun fromSolidDetails(value: SolidDetails?): String? = SolidFoodCodec.encodeToJson(value)
@@ -143,9 +189,10 @@ class BabyTypeConverters {
     entities = [
         Child::class, GrowthRecord::class, VaccinationRecord::class, ChildVaccineOption::class,
         DiaryEntry::class, CareLog::class, MedicalRecord::class, ToothRecord::class,
-        CheckupQuestionEntity::class, DiaryVideo::class, Photo::class, SyncTombstone::class,
+        CheckupQuestionEntity::class, DiaryVideo::class, FamilyMember::class, DiaryComment::class,
+        Photo::class, SyncTombstone::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = true,
 )
 @TypeConverters(BabyTypeConverters::class)
@@ -156,7 +203,8 @@ abstract class AppDatabase : RoomDatabase() {
     fun allTableChanges(): Flow<Unit> = callbackFlow {
         val tables = arrayOf(
             "child", "growth", "vaccination", "vaccine_option",
-            "diary", "care_log", "medical", "tooth_record", "checkup_question", "diary_video", "photo", "sync_tombstone",
+            "diary", "care_log", "medical", "tooth_record", "checkup_question", "diary_video",
+            "family_member", "diary_comment", "photo", "sync_tombstone",
         )
         val observer = object : InvalidationTracker.Observer(tables) {
             override fun onInvalidated(tables: Set<String>) {
@@ -495,6 +543,46 @@ interface BabyDao {
     @Query("DELETE FROM checkup_question WHERE syncId = :syncId")
     suspend fun deleteCheckupQuestionBySyncId(syncId: String)
 
+    // ---- 家庭成员与日记评论 ----
+    @Query("SELECT * FROM family_member ORDER BY sort ASC, syncId ASC")
+    fun familyMembers(): Flow<List<FamilyMember>>
+
+    @Query("SELECT * FROM family_member ORDER BY sort ASC, syncId ASC")
+    suspend fun allFamilyMembers(): List<FamilyMember>
+
+    @Query("SELECT * FROM family_member WHERE syncId = :syncId LIMIT 1")
+    suspend fun familyMemberBySyncId(syncId: String): FamilyMember?
+
+    @Upsert
+    suspend fun upsertFamilyMember(member: FamilyMember)
+
+    @Query("DELETE FROM family_member WHERE syncId = :syncId")
+    suspend fun deleteFamilyMemberBySyncId(syncId: String)
+
+    @Query("SELECT COUNT(*) FROM family_member WHERE avatarPath = :path")
+    suspend fun memberAvatarReferenceCount(path: String): Int
+
+    @Query("SELECT * FROM diary_comment WHERE childId = :childId ORDER BY createdAt ASC, id ASC")
+    fun diaryCommentsOfChild(childId: Long): Flow<List<DiaryComment>>
+
+    @Query("SELECT * FROM diary_comment WHERE diarySyncId = :diarySyncId ORDER BY createdAt ASC, id ASC")
+    suspend fun diaryCommentsByDiarySyncIdNow(diarySyncId: String): List<DiaryComment>
+
+    @Query("SELECT * FROM diary_comment WHERE childId = :childId ORDER BY createdAt ASC, id ASC")
+    suspend fun diaryCommentsOfChildNow(childId: Long): List<DiaryComment>
+
+    @Query("SELECT * FROM diary_comment WHERE syncId = :syncId LIMIT 1")
+    suspend fun diaryCommentBySyncId(syncId: String): DiaryComment?
+
+    @Upsert
+    suspend fun upsertDiaryComment(comment: DiaryComment): Long
+
+    @Query("DELETE FROM diary_comment WHERE syncId = :syncId")
+    suspend fun deleteDiaryCommentBySyncId(syncId: String)
+
+    @Query("DELETE FROM diary_comment WHERE diarySyncId = :diarySyncId")
+    suspend fun deleteCommentsOfDiarySyncId(diarySyncId: String)
+
     // ---- 备份 ----
     @Query("SELECT * FROM growth") suspend fun allGrowth(): List<GrowthRecord>
     @Query("SELECT * FROM vaccination") suspend fun allVaccinations(): List<VaccinationRecord>
@@ -505,6 +593,7 @@ interface BabyDao {
     @Query("SELECT * FROM tooth_record") suspend fun allTeeth(): List<ToothRecord>
     @Query("SELECT * FROM checkup_question ORDER BY createdAt ASC, id ASC") suspend fun allCheckupQuestions(): List<CheckupQuestionEntity>
     @Query("SELECT * FROM diary_video ORDER BY sort ASC, id ASC") suspend fun allDiaryVideos(): List<DiaryVideo>
+    @Query("SELECT * FROM diary_comment ORDER BY createdAt ASC, id ASC") suspend fun allDiaryComments(): List<DiaryComment>
     @Query("SELECT * FROM photo") suspend fun allPhotos(): List<Photo>
 
     @Insert suspend fun insertChildren(l: List<Child>)
@@ -517,4 +606,6 @@ interface BabyDao {
     @Insert suspend fun insertTeeth(l: List<ToothRecord>)
     @Insert suspend fun insertCheckupQuestions(l: List<CheckupQuestionEntity>)
     @Insert suspend fun insertDiaryVideos(l: List<DiaryVideo>)
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun insertFamilyMembers(l: List<FamilyMember>)
+    @Insert suspend fun insertDiaryComments(l: List<DiaryComment>)
 }

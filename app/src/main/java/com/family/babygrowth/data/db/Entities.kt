@@ -94,6 +94,9 @@ data class DiaryEntry(
     val milestone: String? = null,
     val syncId: String = "",
     val updatedAt: Long = 0L,
+    val authorMemberSyncId: String? = null,
+    val authorLabelSnapshot: String = "",
+    val authorUpdatedAt: Long = 0L,
 )
 
 @Serializable
@@ -139,6 +142,9 @@ data class MedicalRecord(
     val updatedAt: Long = 0L,
     val illnessDetails: IllnessDetails? = null,
     val linkedGrowthSyncId: String? = null,
+    val recordedBySyncId: String? = null,
+    val recordedBySnapshot: String = "",
+    val recordedByUpdatedAt: Long = 0L,
 ) {
     companion object {
         const val CHECKUP = "CHECKUP"
@@ -198,6 +204,9 @@ data class CheckupQuestionEntity(
     val checked: Boolean = false,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
+    val askedBySyncId: String? = null,
+    val askedBySnapshot: String = "",
+    val askedByUpdatedAt: Long = 0L,
 )
 
 /** 日记高清短视频附件（通过 diarySyncId 独立关联与合并，避免旧版 v4.9 同步覆盖日记时误删视频） */
@@ -226,6 +235,45 @@ data class DiaryVideo(
     val updatedAt: Long = 0L,
 )
 
+/** 家庭成员档案（全家庭多宝共享，核心角色采用确定性 syncId 防跨机重复；自定义头像存放在独立 avatars/ 目录防旧端 GC） */
+@Serializable
+@Entity(tableName = "family_member")
+data class FamilyMember(
+    @PrimaryKey val syncId: String,
+    val roleCode: String,
+    val displayName: String,
+    val avatarPath: String? = null, // 相对 filesDir，如 "avatars/<uuid>.jpg"
+    val avatarUpdatedAt: Long = 0L, // 独立追踪头像上传时间，与改名/停用 updatedAt 彻底解耦
+    val avatarClearedAt: Long = 0L, // 显式重置回内置头像的时间戳，防同步旧照片复活
+    val archived: Boolean = false,
+    val sort: Int = 0,
+    val updatedAt: Long = 0L,
+)
+
+/** 日记家庭评论（按 diarySyncId 独立关联与合并，单层回复，删除写入 DIARY_COMMENT 墓碑） */
+@Serializable
+@Entity(
+    tableName = "diary_comment",
+    foreignKeys = [ForeignKey(Child::class, ["id"], ["childId"], onDelete = ForeignKey.CASCADE)],
+    indices = [
+        Index("childId"),
+        Index(value = ["childId", "diarySyncId", "createdAt", "id"]),
+        Index(value = ["syncId"], unique = true),
+    ],
+)
+data class DiaryComment(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val childId: Long,
+    val diarySyncId: String,
+    val syncId: String,
+    val authorMemberSyncId: String? = null,
+    val authorLabelSnapshot: String = "",
+    val body: String,
+    val replyToSyncId: String? = null,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+)
+
 /** 软删除墓碑表：保证某位家人删除的记录同步到其他家人手机时不会“复活” */
 @Serializable
 @Entity(tableName = "sync_tombstone", primaryKeys = ["entityType", "syncKey"])
@@ -245,5 +293,7 @@ data class SyncTombstone(
         const val TOOTH = "TOOTH"
         const val CHECKUP_QUESTION = "CHECKUP_QUESTION"
         const val DIARY_VIDEO = "DIARY_VIDEO"
+        const val FAMILY_MEMBER = "FAMILY_MEMBER"
+        const val DIARY_COMMENT = "DIARY_COMMENT"
     }
 }

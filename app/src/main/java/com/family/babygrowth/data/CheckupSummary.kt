@@ -22,6 +22,8 @@ data class CheckupQuestion(
     val id: String,
     val text: String,
     val checked: Boolean = false,
+    val askedBySyncId: String? = null,
+    val askedByLabel: String = "",
 )
 
 data class GrowthTrendSnapshot(
@@ -216,7 +218,8 @@ object CheckupSummaryBuilder {
             appendLine()
             appendLine("五、本次待问医生清单")
             pendingQuestions.forEachIndexed { idx, q ->
-                appendLine("${idx + 1}. ${q.text.trim()}")
+                val askerSuffix = if (q.askedByLabel.isNotBlank()) "（${q.askedByLabel}问）" else ""
+                appendLine("${idx + 1}. ${q.text.trim()}$askerSuffix")
             }
         }
     }.trimEnd()

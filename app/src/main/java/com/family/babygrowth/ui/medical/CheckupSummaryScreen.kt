@@ -69,6 +69,7 @@ import com.family.babygrowth.AppContainer
 import com.family.babygrowth.data.AppPrefs
 import com.family.babygrowth.data.CheckupQuestion
 import com.family.babygrowth.data.CheckupSummaryBuilder
+import com.family.babygrowth.data.FamilyRole
 import com.family.babygrowth.data.Formatters
 import com.family.babygrowth.data.ToothCatalog
 import com.family.babygrowth.data.db.Child
@@ -135,10 +136,23 @@ fun CheckupSummaryScreen(
 
     val dbQuestionsFlow = remember(child.id) { container.repo.checkupQuestions(child.id) }
     val rawDbQuestions by dbQuestionsFlow.collectAsState(initial = emptyList())
-    val questions = remember(rawDbQuestions, child.id) {
+    val familyMembers by container.repo.familyMembers.collectAsState(initial = emptyList())
+    val membersBySyncId = remember(familyMembers) { familyMembers.associateBy { it.syncId } }
+    val questions = remember(rawDbQuestions, child.id, membersBySyncId) {
         rawDbQuestions
             .filter { it.childId == child.id }
-            .map { CheckupQuestion(id = it.syncId, text = it.text, checked = it.checked) }
+            .map {
+                CheckupQuestion(
+                    id = it.syncId,
+                    text = it.text,
+                    checked = it.checked,
+                    askedBySyncId = it.askedBySyncId,
+                    askedByLabel = FamilyRole.resolveDisplayName(
+                        member = it.askedBySyncId?.let(membersBySyncId::get),
+                        snapshotLabel = it.askedBySnapshot,
+                    ),
+                )
+            }
     }
     var draftQuestion by remember(child.id) { mutableStateOf("") }
     var previewSummaryText by remember(child.id) { mutableStateOf<String?>(null) }
@@ -525,12 +539,21 @@ fun CheckupSummaryScreen(
                                         onCheckedChange = null,
                                     )
                                     Spacer(Modifier.width(8.dp))
-                                    Text(
-                                        text = item.text,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        textDecoration = if (item.checked) TextDecoration.LineThrough else TextDecoration.None,
-                                        color = if (item.checked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                                    )
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = item.text,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            textDecoration = if (item.checked) TextDecoration.LineThrough else TextDecoration.None,
+                                            color = if (item.checked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                                        )
+                                        if (item.askedByLabel.isNotBlank()) {
+                                            Text(
+                                                text = "· ${item.askedByLabel}问",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
                                 }
                                 IconButton(
                                     onClick = {

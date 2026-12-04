@@ -79,6 +79,11 @@ data class IllnessDetails(
     val medDose: String? = null,
     val symptoms: List<String> = emptyList(),
     val revisedAt: Long = 0L,
+    val recordedBySyncId: String? = null,
+    val recordedBySnapshot: String = "",
+    val medRecordedBySyncId: String? = null,
+    val medRecordedBySnapshot: String = "",
+    val hasMedAttribution: Boolean = false,
 ) {
     fun hasAnyData(): Boolean =
         tempC != null || !medName.isNullOrBlank() || symptoms.isNotEmpty()
@@ -120,6 +125,11 @@ object IllnessCodec {
             medDose = cleanMedDose,
             symptoms = cleanSymptoms,
             revisedAt = details.revisedAt.coerceAtLeast(0L),
+            recordedBySyncId = details.recordedBySyncId?.trim()?.ifEmpty { null },
+            recordedBySnapshot = details.recordedBySnapshot.trim().take(24),
+            medRecordedBySyncId = if (cleanMedName != null) details.medRecordedBySyncId?.trim()?.ifEmpty { null } else null,
+            medRecordedBySnapshot = if (cleanMedName != null) details.medRecordedBySnapshot.trim().take(24) else "",
+            hasMedAttribution = cleanMedName != null && details.hasMedAttribution,
         )
     }
 
@@ -166,6 +176,8 @@ data class IllnessHandoverSummary(
     val latestMedDose: String?,
     val latestMedAt: Long?,
     val eventCount24h: Int,
+    val latestTempRecordedBy: String = "",
+    val latestMedRecordedBy: String = "",
 ) {
     fun elapsedMedMinutes(nowMillis: Long): Long? {
         val medAt = latestMedAt ?: return null
@@ -233,8 +245,23 @@ object IllnessHelper {
         }
         if (!hasFeverOrMed) return null
 
-        val latestTemp = recent.firstOrNull { it.second.tempC != null }?.second
-        val latestMed = recent.firstOrNull { !it.second.medName.isNullOrBlank() }?.second
+        val latestTempPair = recent.firstOrNull { it.second.tempC != null }
+        val latestMedPair = recent.firstOrNull { !it.second.medName.isNullOrBlank() }
+        val latestTemp = latestTempPair?.second
+        val latestMed = latestMedPair?.second
+        fun resolveTempRecLabel(pair: Pair<MedicalRecord, IllnessDetails>?): String =
+            pair?.first?.recordedBySnapshot?.trim()?.takeIf { it.isNotEmpty() }
+                ?: pair?.second?.recordedBySnapshot?.trim().orEmpty()
+        fun resolveMedRecLabel(pair: Pair<MedicalRecord, IllnessDetails>?): String {
+            if (pair == null) return ""
+            val (rec, det) = pair
+            if (det.hasMedAttribution) return det.medRecordedBySnapshot.trim()
+            return if (det.tempC == null) {
+                rec.recordedBySnapshot.trim().takeIf { it.isNotEmpty() } ?: det.recordedBySnapshot.trim()
+            } else {
+                ""
+            }
+        }
         return IllnessHandoverSummary(
             latestTempC = latestTemp?.tempC,
             latestTempAt = latestTemp?.eventTime,
@@ -243,6 +270,8 @@ object IllnessHelper {
             latestMedDose = latestMed?.medDose,
             latestMedAt = latestMed?.eventTime,
             eventCount24h = recent.size,
+            latestTempRecordedBy = resolveTempRecLabel(latestTempPair),
+            latestMedRecordedBy = resolveMedRecLabel(latestMedPair),
         )
     }
 
