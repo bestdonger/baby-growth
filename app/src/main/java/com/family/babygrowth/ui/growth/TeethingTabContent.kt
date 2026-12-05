@@ -82,6 +82,8 @@ import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.db.ToothRecord
 import com.family.babygrowth.ui.components.DatePickerField
 import com.family.babygrowth.ui.components.EmptyPlaceholder
+import com.family.babygrowth.ui.components.KeepsakePrimaryButton
+import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.components.rememberCurrentDate
 import com.family.babygrowth.ui.theme.AppTheme
@@ -108,14 +110,7 @@ internal fun TeethingArchCard(
     val selectedDef = remember(selectedToothKey) {
         selectedToothKey?.let(ToothCatalog::byKey)
     }
-    val cardBorder = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
-
-    Card(
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = cardBorder,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
+    KeepsakeSurfaceCard {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             FlowRow(
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -749,12 +744,9 @@ internal fun EruptedToothCard(
     val def = ToothCatalog.byKey(record.toothKey)
     val eruptedDate = LocalDate.ofEpochDay(record.eruptedDay)
     val ageAtEruption = Formatters.ageText(child.birthDay, eruptedDate)
-    Card(
+    KeepsakeSurfaceCard(
         onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
-        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -888,11 +880,11 @@ internal fun ToothEditorSheet(
                 }
             }
 
-            Button(
+            KeepsakePrimaryButton(
                 onClick = { onSave(selectedDate.toEpochDay(), note.trim(), alsoCreateDiary) },
                 enabled = !isSaving && !dateOutOfRange,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(14.dp),
             ) {
                 Text(if (existing == null) "标记为已萌出" else "保存修改")
             }

@@ -361,7 +361,7 @@ fun YearbookPosterSheet(
                     shape = RoundedCornerShape(14.dp),
                 ) { Text("保存到相册") }
 
-                Button(
+                com.family.babygrowth.ui.components.KeepsakePrimaryButton(
                     enabled = isLoaded && !isExporting,
                     onClick = {
                         exportFullRes { fullBmp ->

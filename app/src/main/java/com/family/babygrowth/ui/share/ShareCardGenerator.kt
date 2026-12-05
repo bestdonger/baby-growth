@@ -533,15 +533,15 @@ fun ShareCardSheet(
                     )
                 }
 
-                Button(
+                com.family.babygrowth.ui.components.KeepsakePrimaryButton(
                     onClick = {
-                        val bmp = previewBitmap ?: return@Button
+                        val bmp = previewBitmap ?: return@KeepsakePrimaryButton
                         scope.launch {
                             withContext(Dispatchers.IO) { ShareCardGenerator.shareBitmap(context, bmp) }
                         }
                     },
                     modifier = Modifier.weight(1f).sizeIn(minHeight = 48.dp),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(14.dp),
                 ) {
                     Text(
                         text = "分享给家人",

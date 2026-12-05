@@ -1,5 +1,7 @@
 package com.family.babygrowth.ui.health
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -19,7 +21,9 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import com.family.babygrowth.ui.components.AmbientTopWash
 import com.family.babygrowth.ui.components.KeepsakeSegmentedTabs
 import com.family.babygrowth.ui.components.LocalFloatingDockPadding
 import androidx.compose.runtime.Composable
@@ -86,28 +90,35 @@ fun HealthHubScreen(
 
     val dockPadding = LocalFloatingDockPadding.current
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = if (dockPadding > 0.dp) {
-            ScaffoldDefaults.contentWindowInsets.exclude(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
-        } else {
-            ScaffoldDefaults.contentWindowInsets
-        },
-        snackbarHost = { SnackbarHost(snackbar, modifier = Modifier.padding(bottom = dockPadding)) },
-        topBar = {
-            TopAppBar(
-                title = {
-                    ChildSwitcherChip(
-                        activeChild = child,
-                        allChildren = allChildren,
-                        onSelect = onSelectChild,
-                        photoStore = container.photoStore,
-                    )
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-            )
-        },
-    ) { innerPadding ->
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        AmbientTopWash(height = 180.dp)
+
+        Scaffold(
+            containerColor = Color.Transparent,
+            contentWindowInsets = if (dockPadding > 0.dp) {
+                ScaffoldDefaults.contentWindowInsets.exclude(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
+            } else {
+                ScaffoldDefaults.contentWindowInsets
+            },
+            snackbarHost = { SnackbarHost(snackbar, modifier = Modifier.padding(bottom = dockPadding)) },
+            topBar = {
+                TopAppBar(
+                    title = {
+                        ChildSwitcherChip(
+                            activeChild = child,
+                            allChildren = allChildren,
+                            onSelect = onSelectChild,
+                            photoStore = container.photoStore,
+                        )
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
+                )
+            },
+        ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -162,6 +173,7 @@ fun HealthHubScreen(
                 }
             }
         }
+    }
     }
 
     if (showReminderSheet) {

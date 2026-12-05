@@ -186,7 +186,7 @@ fun CheckupSummaryScreen(
     val cardBorder = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
     val dockPadding = if (embeddedInHub) com.family.babygrowth.ui.components.LocalFloatingDockPadding.current else 0.dp
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = if (embeddedInHub) androidx.compose.ui.graphics.Color.Transparent else MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState, modifier = Modifier.padding(bottom = dockPadding)) },
         contentWindowInsets = if (embeddedInHub) {
             androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0)
@@ -608,13 +608,7 @@ private fun CheckupSectionCard(
     title: String,
     content: @Composable () -> Unit,
 ) {
-    val cardBorder = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, cardBorder),
-    ) {
+    com.family.babygrowth.ui.components.KeepsakeSurfaceCard {
         Column(
             modifier = Modifier
                 .fillMaxWidth()

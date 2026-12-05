@@ -12,9 +12,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -25,13 +28,18 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -58,6 +66,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -216,6 +225,101 @@ fun KeepsakeSurfaceCard(
             modifier = modifier.fillMaxWidth(),
             content = innerBody,
         )
+    }
+}
+
+/**
+ * 统一悬浮主动作按钮（L2 流光渐变 + 顶部 28% 丝绸高光 + 柔光投影）：
+ * 与底栏 Dock 选中胶囊、日记顶栏「+」100% 同源，替换扁平纯色 FAB。
+ */
+@Composable
+fun KeepsakePrimaryFab(
+    onClick: () -> Unit,
+    contentDescription: String,
+    modifier: Modifier = Modifier,
+    icon: ImageVector = Icons.Default.Add,
+    shape: Shape = RoundedCornerShape(18.dp),
+) {
+    val sem = AppTheme.colors
+    val cs = MaterialTheme.colorScheme
+    val bgBrush = Brush.verticalGradient(listOf(sem.primaryTop, sem.primaryBottom))
+    Surface(
+        onClick = onClick,
+        shape = shape,
+        color = sem.primaryBottom,
+        shadowElevation = if (sem.isDark) 8.dp else 6.dp,
+        modifier = modifier
+            .size(56.dp)
+            .semantics { role = Role.Button },
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .background(bgBrush)
+                .specularTopRim(sem.specular, alpha = 0.28f, insetHorizontal = 12.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = cs.onPrimary,
+                modifier = Modifier.size(24.dp),
+            )
+        }
+    }
+}
+
+/**
+ * 统一主确认按钮（L2 流光渐变 + 顶部 26% 丝绸高光 + 轻盈投影）：
+ * - 启用态使用已通过 12 套配色 WCAG AA 校验的 primaryTop→primaryBottom + onPrimary；
+ * - 禁用态自动退回哑光 surfaceContainerHigh，无高光无阴影。
+ */
+@Composable
+fun KeepsakePrimaryButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    shape: Shape = RoundedCornerShape(AppRadius.Pill),
+    contentPadding: PaddingValues = PaddingValues(horizontal = 18.dp, vertical = 11.dp),
+    content: @Composable RowScope.() -> Unit,
+) {
+    val sem = AppTheme.colors
+    val cs = MaterialTheme.colorScheme
+    val bgBrush = Brush.verticalGradient(listOf(sem.primaryTop, sem.primaryBottom))
+    val contentColor = if (enabled) cs.onPrimary else cs.onSurfaceVariant
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = shape,
+        color = if (enabled) sem.primaryBottom else cs.surfaceContainerHigh,
+        shadowElevation = if (enabled) (if (sem.isDark) 4.dp else 2.5.dp) else 0.dp,
+        modifier = modifier
+            .defaultMinSize(minWidth = 64.dp, minHeight = 44.dp)
+            .semantics { role = Role.Button },
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .then(
+                    if (enabled) {
+                        Modifier
+                            .background(bgBrush)
+                            .specularTopRim(sem.specular, alpha = 0.26f, insetHorizontal = 14.dp)
+                    } else {
+                        Modifier
+                    },
+                )
+                .padding(contentPadding),
+        ) {
+            CompositionLocalProvider(LocalContentColor provides contentColor) {
+                ProvideTextStyle(
+                    value = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                ) {
+                    content()
+                }
+            }
+        }
     }
 }
 
