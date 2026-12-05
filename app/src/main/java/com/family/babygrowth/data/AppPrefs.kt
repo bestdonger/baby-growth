@@ -212,6 +212,21 @@ class AppPrefs(context: Context) {
         }
     }
 
+    fun updateProxySpeedStats(): List<com.family.babygrowth.data.update.ProxySpeedStat> {
+        return runCatching {
+            val raw = sp.getString(KEY_UPDATE_PROXY_SPEED_STATS, null) ?: return emptyList()
+            val decoded = checkupJson.decodeFromString<List<com.family.babygrowth.data.update.ProxySpeedStat>>(raw)
+            com.family.babygrowth.data.update.ProxySpeedRanking.sanitizeStats(decoded)
+        }.getOrDefault(emptyList())
+    }
+
+    fun setUpdateProxySpeedStats(stats: List<com.family.babygrowth.data.update.ProxySpeedStat>) {
+        sp.edit {
+            if (stats.isEmpty()) remove(KEY_UPDATE_PROXY_SPEED_STATS)
+            else putString(KEY_UPDATE_PROXY_SPEED_STATS, checkupJson.encodeToString(stats))
+        }
+    }
+
     fun highestVerifiedUpdateVersionCode(): Int = sp.getInt(KEY_HIGHEST_VERIFIED_UPDATE_CODE, 0)
 
     fun setHighestVerifiedUpdateVersionCode(versionCode: Int) {
@@ -264,6 +279,7 @@ class AppPrefs(context: Context) {
         private const val KEY_CACHED_UPDATE_MANIFEST = "cached_update_manifest_json"
         private const val KEY_IGNORED_UPDATE_CODE = "ignored_update_version_code"
         private const val KEY_LAST_WORKING_UPDATE_PROXY = "last_working_update_proxy"
+        private const val KEY_UPDATE_PROXY_SPEED_STATS = "update_proxy_speed_stats_v1"
         private const val KEY_HIGHEST_VERIFIED_UPDATE_CODE = "highest_verified_update_version_code"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_THEME_PALETTE = "theme_palette"

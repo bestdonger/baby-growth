@@ -48,6 +48,18 @@ data class UpdateMirrorList(
 )
 
 /**
+ * 单个 GitHub 加速代理的本地实测速率统计（持久化至 AppPrefs，自动按速度重排内置代理顺序）。
+ */
+@Serializable
+data class ProxySpeedStat(
+    val prefix: String,
+    val ewmaSpeedBps: Long = 0L,
+    val lastMeasuredAt: Long = 0L,
+    val consecutiveFailures: Int = 0,
+    val lastAbortedLowSpeed: Boolean = false,
+)
+
+/**
  * 发布清单数字签名校验器（纯 JVM 可单测）：
  * CI 用同一把家族签名私钥对规范化清单载荷签名，客户端用自身已安装 APK 证书公钥验签，
  * 防止第三方 GitHub Proxy 伪造版本弹窗或篡改清单字段。
@@ -96,11 +108,14 @@ object GitHubUpdatePolicy {
     const val MIRROR_LIST_TIMEOUT_MS = 3_500L
     const val FAST_CONNECT_TIMEOUT_MS = 5_000L
     const val HEADER_DEADLINE_MS = 6_000L
-    const val SPEED_WARMUP_MS = 4_000L
-    const val SPEED_WINDOW_MS = 4_000L
-    const val MIN_ACCEPTABLE_SPEED_BPS = 150L * 1024L
+    const val SPEED_WARMUP_MS = 2_000L
+    const val SPEED_WINDOW_MS = 1_500L
+    const val SUSTAINED_LOW_SPEED_MS = 3_000L
+    const val MIN_ACCEPTABLE_SPEED_BPS = 100L * 1024L
     const val MAX_MANIFEST_BYTES = 64 * 1024
     const val MAX_REMOTE_PROXIES = 16
+    const val MAX_TRACKED_PROXY_STATS = 24
+    const val PROXY_STAT_STALE_MS = 30L * 24L * 3600_000L
     const val MAX_APK_BYTES = 120L * 1024L * 1024L
 
     val BUILT_IN_PROXIES: List<String> = listOf(
@@ -170,9 +185,19 @@ object GitHubUpdatePolicy {
         if (host.isEmpty() || !host.contains('.')) return null
         if (isDisallowedHost(host)) return null
         val rawPath = uri.rawPath.orEmpty()
-        if (rawPath.contains("..") || rawPath.contains('\\')) return null
+        val lowerRawPath = rawPath.lowercase()
+        if (rawPath.contains("..") ||
+            rawPath.contains('\\') ||
+            lowerRawPath.contains("%2e") ||
+            lowerRawPath.contains("%2f") ||
+            lowerRawPath.contains("%5c")
+        ) {
+            return null
+        }
         val cleanPath = rawPath.trimEnd('/')
-        val portPart = if (uri.port in 1..65535 && uri.port != 443) ":${uri.port}" else ""
+        val port = uri.port
+        if (port != -1 && port !in 1..65535) return null
+        val portPart = if (port in 1..65535 && port != 443) ":$port" else ""
         return "https://$host$portPart$cleanPath/"
     }
 
@@ -194,18 +219,215 @@ object GitHubUpdatePolicy {
         cachedProxy: String?,
         extraProxies: List<String> = emptyList(),
         builtInProxies: List<String> = BUILT_IN_PROXIES,
+        speedStats: Collection<ProxySpeedStat> = emptyList(),
+        nowMs: Long = System.currentTimeMillis(),
     ): List<GitHubRoute> {
-        val seen = LinkedHashSet<GitHubRoute>()
-        if (preferred is GitHubRoute.Proxy) {
-            normalizeSafeProxyPrefix(preferred.prefix)?.let { seen.add(GitHubRoute.Proxy(it)) }
+        val preferredPrefix = (preferred as? GitHubRoute.Proxy)
+            ?.prefix
+            ?.let(::normalizeSafeProxyPrefix)
+        val cachedPrefix = cachedProxy?.let(::normalizeSafeProxyPrefix)
+        // 所有合法候选代理（含 preferred 与 cachedProxy）均进入完整候选集，绝不因历史统计存在而被丢弃；
+        // preferred/cached 仅作为同梯队内的优先偏好，不能绕过实测高速代理。
+        val allExtras = buildList {
+            preferredPrefix?.let(::add)
+            cachedPrefix?.let(::add)
+            addAll(extraProxies)
         }
-        cachedProxy?.let(::normalizeSafeProxyPrefix)?.let { seen.add(GitHubRoute.Proxy(it)) }
-        (extraProxies + builtInProxies)
-            .mapNotNull(::normalizeSafeProxyPrefix)
-            .forEach { seen.add(GitHubRoute.Proxy(it)) }
+        val rankedProxies = ProxySpeedRanking.rankProxies(
+            builtInProxies = builtInProxies,
+            extraProxies = allExtras,
+            stats = speedStats,
+            nowMs = nowMs,
+            preferredTieBreaker = preferredPrefix ?: cachedPrefix,
+        )
+        val seen = LinkedHashSet<GitHubRoute>()
+        rankedProxies.forEach { seen.add(GitHubRoute.Proxy(it)) }
         seen.add(GitHubRoute.Direct)
         return seen.toList()
     }
+}
+
+/**
+ * 代理速度自适应排序器（纯 JVM 可单测）：
+ * 按「实测达标高速降序 → 未测节点 → 已知低速(<100 KB/s 或曾低速掐断)降序 → 连续失败节点」自动重排代理列表。
+ */
+object ProxySpeedRanking {
+    private const val EWMA_NEW_WEIGHT = 0.7
+    private const val EWMA_OLD_WEIGHT = 0.3
+    private const val STALE_DECAY_FACTOR = 0.7
+    private const val MAX_CONSECUTIVE_FAILURES = 5
+
+    fun sanitizeStats(
+        stats: Collection<ProxySpeedStat>,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<ProxySpeedStat> = pruneStats(indexByNormalizedPrefix(stats, nowMs).values)
+
+    internal fun indexByNormalizedPrefix(
+        stats: Collection<ProxySpeedStat>,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Map<String, ProxySpeedStat> {
+        val map = LinkedHashMap<String, ProxySpeedStat>()
+        val safeNow = nowMs.coerceAtLeast(0L)
+        for (stat in stats) {
+            val normalized = GitHubUpdatePolicy.normalizeSafeProxyPrefix(stat.prefix) ?: continue
+            val sanitized = ProxySpeedStat(
+                prefix = normalized,
+                ewmaSpeedBps = stat.ewmaSpeedBps.coerceAtLeast(0L),
+                lastMeasuredAt = stat.lastMeasuredAt.coerceIn(0L, safeNow),
+                consecutiveFailures = stat.consecutiveFailures.coerceIn(0, MAX_CONSECUTIVE_FAILURES),
+                lastAbortedLowSpeed = stat.lastAbortedLowSpeed,
+            )
+            val existing = map[normalized]
+            if (existing == null || sanitized.lastMeasuredAt >= existing.lastMeasuredAt) {
+                map[normalized] = sanitized
+            }
+        }
+        return map
+    }
+
+    fun recordSuccess(
+        existing: Collection<ProxySpeedStat>,
+        rawPrefix: String,
+        measuredSpeedBps: Long,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<ProxySpeedStat> {
+        val prefix = GitHubUpdatePolicy.normalizeSafeProxyPrefix(rawPrefix) ?: return sanitizeStats(existing, nowMs)
+        val safeSpeed = measuredSpeedBps.coerceAtLeast(1L)
+        val map = indexByNormalizedPrefix(existing, nowMs).toMutableMap()
+        val prev = map[prefix]
+        val nextEwma = if (prev != null && prev.ewmaSpeedBps > 0L) {
+            (safeSpeed * EWMA_NEW_WEIGHT + prev.ewmaSpeedBps * EWMA_OLD_WEIGHT).toLong().coerceAtLeast(1L)
+        } else {
+            safeSpeed
+        }
+        map[prefix] = ProxySpeedStat(
+            prefix = prefix,
+            ewmaSpeedBps = nextEwma,
+            lastMeasuredAt = nowMs.coerceAtLeast(0L),
+            consecutiveFailures = 0,
+            lastAbortedLowSpeed = false,
+        )
+        return pruneStats(map.values)
+    }
+
+    fun recordLowSpeed(
+        existing: Collection<ProxySpeedStat>,
+        rawPrefix: String,
+        measuredSpeedBps: Long,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<ProxySpeedStat> {
+        val prefix = GitHubUpdatePolicy.normalizeSafeProxyPrefix(rawPrefix) ?: return sanitizeStats(existing, nowMs)
+        val safeSpeed = measuredSpeedBps.coerceAtLeast(1L)
+        val map = indexByNormalizedPrefix(existing, nowMs).toMutableMap()
+        val prev = map[prefix]
+        val nextEwma = if (prev != null && prev.ewmaSpeedBps > 0L) {
+            (safeSpeed * EWMA_NEW_WEIGHT + prev.ewmaSpeedBps * EWMA_OLD_WEIGHT).toLong().coerceAtLeast(1L)
+        } else {
+            safeSpeed
+        }
+        map[prefix] = ProxySpeedStat(
+            prefix = prefix,
+            ewmaSpeedBps = nextEwma,
+            lastMeasuredAt = nowMs.coerceAtLeast(0L),
+            consecutiveFailures = 0,
+            lastAbortedLowSpeed = true,
+        )
+        return pruneStats(map.values)
+    }
+
+    fun recordFailure(
+        existing: Collection<ProxySpeedStat>,
+        rawPrefix: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<ProxySpeedStat> {
+        val prefix = GitHubUpdatePolicy.normalizeSafeProxyPrefix(rawPrefix) ?: return sanitizeStats(existing, nowMs)
+        val map = indexByNormalizedPrefix(existing, nowMs).toMutableMap()
+        val prev = map[prefix]
+        val prevFailures = (prev?.consecutiveFailures ?: 0).coerceIn(0, MAX_CONSECUTIVE_FAILURES)
+        val nextFailures = (prevFailures + 1).coerceAtMost(MAX_CONSECUTIVE_FAILURES)
+        map[prefix] = ProxySpeedStat(
+            prefix = prefix,
+            ewmaSpeedBps = prev?.ewmaSpeedBps ?: 0L,
+            lastMeasuredAt = nowMs.coerceAtLeast(0L),
+            consecutiveFailures = nextFailures,
+            lastAbortedLowSpeed = prev?.lastAbortedLowSpeed ?: false,
+        )
+        return pruneStats(map.values)
+    }
+
+    fun rankProxies(
+        builtInProxies: List<String> = GitHubUpdatePolicy.BUILT_IN_PROXIES,
+        extraProxies: List<String> = emptyList(),
+        stats: Collection<ProxySpeedStat> = emptyList(),
+        nowMs: Long = System.currentTimeMillis(),
+        preferredTieBreaker: String? = null,
+    ): List<String> {
+        val candidates = LinkedHashSet<String>()
+        (extraProxies + builtInProxies)
+            .mapNotNull(GitHubUpdatePolicy::normalizeSafeProxyPrefix)
+            .forEach { candidates.add(it) }
+        if (candidates.isEmpty()) return emptyList()
+
+        val statMap = indexByNormalizedPrefix(stats, nowMs)
+        val defaultIndex = candidates.withIndex().associate { it.value to it.index }
+        val normalizedTieBreaker = preferredTieBreaker?.let(GitHubUpdatePolicy::normalizeSafeProxyPrefix)
+
+        fun effectiveSpeed(stat: ProxySpeedStat): Long {
+            val base = stat.ewmaSpeedBps.coerceAtLeast(0L)
+            val ageMs = (nowMs - stat.lastMeasuredAt).coerceAtLeast(0L)
+            return if (ageMs > GitHubUpdatePolicy.PROXY_STAT_STALE_MS) {
+                (base * STALE_DECAY_FACTOR).toLong()
+            } else {
+                base
+            }
+        }
+
+        val fast = mutableListOf<String>()
+        val untried = mutableListOf<String>()
+        val slow = mutableListOf<String>()
+        val failing = mutableListOf<String>()
+
+        for (prefix in candidates) {
+            val stat = statMap[prefix]
+            if (stat == null) {
+                untried.add(prefix)
+                continue
+            }
+            val effSpeed = effectiveSpeed(stat)
+            when {
+                stat.consecutiveFailures > 0 -> failing.add(prefix)
+                !stat.lastAbortedLowSpeed && effSpeed >= GitHubUpdatePolicy.MIN_ACCEPTABLE_SPEED_BPS -> fast.add(prefix)
+                stat.lastAbortedLowSpeed || effSpeed > 0L -> slow.add(prefix)
+                else -> untried.add(prefix)
+            }
+        }
+
+        fast.sortWith(
+            compareByDescending<String> { effectiveSpeed(statMap.getValue(it)) }
+                .thenBy { if (it == normalizedTieBreaker) 0 else 1 }
+                .thenBy { defaultIndex[it] ?: Int.MAX_VALUE },
+        )
+        untried.sortWith(
+            compareBy<String> { if (it == normalizedTieBreaker) 0 else 1 }
+                .thenBy { defaultIndex[it] ?: Int.MAX_VALUE },
+        )
+        slow.sortWith(
+            compareByDescending<String> { effectiveSpeed(statMap.getValue(it)) }
+                .thenBy { if (it == normalizedTieBreaker) 0 else 1 }
+                .thenBy { defaultIndex[it] ?: Int.MAX_VALUE },
+        )
+        failing.sortWith(
+            compareBy<String> { statMap.getValue(it).consecutiveFailures }
+                .thenBy { statMap.getValue(it).lastMeasuredAt }
+                .thenBy { defaultIndex[it] ?: Int.MAX_VALUE },
+        )
+
+        return fast + untried + slow + failing
+    }
+
+    private fun pruneStats(values: Collection<ProxySpeedStat>): List<ProxySpeedStat> =
+        values.sortedByDescending { it.lastMeasuredAt }
+            .take(GitHubUpdatePolicy.MAX_TRACKED_PROXY_STATS)
 }
 
 /**
@@ -257,6 +479,52 @@ object DownloadSpeedEvaluator {
         if (nowMs - first.first < warmupMs || nowMs - first.first < windowMs) return false
         val speedBps = evaluateWindowSpeedBps(samples, nowMs, windowMs) ?: return false
         return speedBps < minSpeedBps
+    }
+}
+
+/**
+ * 持续低速判定器（纯 JVM 可单测）：
+ * 仅在预热结束后、滑动窗口速率「连续」低于最低阈值达到指定时长（默认 3 秒 < 100 KB/s）才触发切线；
+ * 一旦期间速率恢复至达标线以上，立即清零低速计时，防止短时网络抖动误中断下载。
+ */
+class SustainedLowSpeedTracker(
+    private val warmupMs: Long = GitHubUpdatePolicy.SPEED_WARMUP_MS,
+    private val sustainedMs: Long = GitHubUpdatePolicy.SUSTAINED_LOW_SPEED_MS,
+    private val minSpeedBps: Long = GitHubUpdatePolicy.MIN_ACCEPTABLE_SPEED_BPS,
+    private val maxSampleGapMs: Long = 1_500L,
+) {
+    private var lowSpeedSinceMs: Long? = null
+    private var lastSampleAtMs: Long? = null
+
+    fun reset() {
+        lowSpeedSinceMs = null
+        lastSampleAtMs = null
+    }
+
+    fun onSample(
+        elapsedSinceStreamStartMs: Long,
+        windowSpeedBps: Long?,
+        nowMs: Long,
+    ): Boolean {
+        val prevSample = lastSampleAtMs
+        lastSampleAtMs = nowMs
+        if (prevSample != null && (nowMs < prevSample || nowMs - prevSample > maxSampleGapMs)) {
+            lowSpeedSinceMs = null
+        }
+        if (elapsedSinceStreamStartMs < warmupMs || windowSpeedBps == null) {
+            lowSpeedSinceMs = null
+            return false
+        }
+        if (windowSpeedBps >= minSpeedBps) {
+            lowSpeedSinceMs = null
+            return false
+        }
+        val since = lowSpeedSinceMs
+        if (since == null) {
+            lowSpeedSinceMs = nowMs
+            return false
+        }
+        return (nowMs - since) >= sustainedMs
     }
 }
 
