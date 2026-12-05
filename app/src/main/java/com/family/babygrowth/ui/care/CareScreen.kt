@@ -36,8 +36,6 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -374,35 +372,50 @@ fun CareScreen(
             // 进行中的睡眠计时器（1秒跳动严格隔离在子组件内部，外层列表零重组）
             items(activeSleepTimers, key = { "timer_${it.id}" }) { timer ->
                 val sem = AppTheme.colors
-                Card(
+                Surface(
                     shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = sem.accentSleepBg),
+                    color = sem.accentSleepBg,
+                    border = BorderStroke(0.8.dp, sem.accentSleep.copy(alpha = if (sem.isDark) 0.42f else 0.30f)),
+                    shadowElevation = if (sem.isDark) 3.dp else 2.dp,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        sem.accentSleepBg,
+                                        MaterialTheme.colorScheme.surface.copy(alpha = if (sem.isDark) 0.25f else 0.35f),
+                                    ),
+                                ),
+                            ),
                     ) {
-                        Column {
-                            Text("睡眠计时中", style = MaterialTheme.typography.titleSmall, color = sem.accentSleep)
-                            ActiveSleepElapsedText(
-                                startMs = timer.start,
-                                color = sem.accentSleep,
-                            )
-                            Text("开始于 ${Formatters.time(timer.start)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        Button(
-                            onClick = {
-                                val timerId = timer.id
-                                scope.launch {
-                                    container.repo.stopActiveSleepTimer(timerId, System.currentTimeMillis())
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = sem.accentSleep, contentColor = sem.onAccentSleep),
-                            shape = RoundedCornerShape(12.dp),
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth().padding(16.dp),
                         ) {
-                            Text("醒来了", fontWeight = FontWeight.SemiBold)
+                            Column {
+                                Text("睡眠计时中", style = MaterialTheme.typography.titleSmall, color = sem.accentSleep)
+                                ActiveSleepElapsedText(
+                                    startMs = timer.start,
+                                    color = sem.accentSleep,
+                                )
+                                Text("开始于 ${Formatters.time(timer.start)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Button(
+                                onClick = {
+                                    val timerId = timer.id
+                                    scope.launch {
+                                        container.repo.stopActiveSleepTimer(timerId, System.currentTimeMillis())
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = sem.accentSleep, contentColor = sem.onAccentSleep),
+                                shape = RoundedCornerShape(12.dp),
+                            ) {
+                                Text("醒来了", fontWeight = FontWeight.SemiBold)
+                            }
                         }
                     }
                 }

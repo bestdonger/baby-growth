@@ -106,8 +106,6 @@ class AppUpdateVerificationTest {
         val content = "fake-apk-bytes-v3.5".toByteArray()
         val sha = S3SigV4.sha256Hex(content)
         val manifest = sampleManifest(17, sha)
-        val cachedFile = File(dir, "baby-growth-v3.5-c17.apk").apply { writeBytes(content) }
-
         val downloadCalls = AtomicInteger(0)
         // 缓存 SHA 匹配但签名不一致 -> 必须立即拒绝并删除缓存，不触发下载也不放行
         val badGate = ApkInstallGate(
@@ -117,6 +115,7 @@ class AppUpdateVerificationTest {
                 archive = ApkIdentityMetadata(pkg, 17L, setOf(signerB)),
             ),
         )
+        val cachedFile = badGate.targetApkFile(manifest)!!.apply { writeBytes(content) }
         val badRes = badGate.acquireVerifiedApk(manifest) { downloadCalls.incrementAndGet() }
         assertTrue(badRes is ApkGateOutcome.Rejected)
         assertEquals(ApkVerificationFailureKind.SIGNER_MISMATCH, (badRes as ApkGateOutcome.Rejected).kind)
@@ -240,7 +239,53 @@ class AppUpdateVerificationTest {
         assertTrue(r2 is ApkGateOutcome.Ready)
         assertEquals(1, downloadCount.get())
         val remaining = dir.listFiles()?.map { it.name }.orEmpty()
-        assertEquals(listOf("baby-growth-v3.5-c17.apk"), remaining)
+        assertEquals(listOf(gate.targetApkFile(manifest)!!.name), remaining)
+    }
+
+    @Test
+    fun findVerifiedCachedApkValidatesHashAndSignerAndCleansStaleFiles() = runBlocking {
+        val dir = tempFolder.newFolder("updates_cached_probe")
+        val goodBytes = "verified-cached-apk".toByteArray()
+        val manifest = sampleManifest(18, S3SigV4.sha256Hex(goodBytes))
+        val goodGate = ApkInstallGate(
+            updatesDir = dir,
+            metadataReader = fakeReader(
+                installed = ApkIdentityMetadata(pkg, 17L, setOf(signerA)),
+                archive = ApkIdentityMetadata(pkg, 18L, setOf(signerA)),
+            ),
+        )
+        val target = goodGate.targetApkFile(manifest)!!
+        val stale = File(dir, "baby-growth-v3.4-c17.apk")
+        target.writeBytes(goodBytes)
+        stale.writeBytes("old".toByteArray())
+
+        // cleanupOthers = true 应在同一互斥锁内完成校验与旧包清理
+        val found = goodGate.findVerifiedCachedApk(manifest, cleanupOthers = true)
+        assertEquals(target, found)
+        assertTrue(target.exists())
+        assertFalse(stale.exists())
+
+        // ReadyAppUpdate.matches 必须按 versionCode + apkKey + sha256 全量匹配
+        val ready = com.family.babygrowth.data.update.ReadyAppUpdate(manifest, target)
+        assertTrue(ready.matches(manifest))
+        assertFalse(ready.matches(manifest.copy(sha256 = "f".repeat(64))))
+
+        // 篡改内容导致 SHA-256 不匹配 -> 返回 null 并自动删除坏包
+        target.writeBytes("corrupted".toByteArray())
+        assertEquals(null, goodGate.findVerifiedCachedApk(manifest))
+        assertFalse(target.exists())
+
+        // 签名不匹配 -> 返回 null 并自动删除
+        target.writeBytes(goodBytes)
+        val badSignerGate = ApkInstallGate(
+            updatesDir = dir,
+            metadataReader = fakeReader(
+                installed = ApkIdentityMetadata(pkg, 17L, setOf(signerA)),
+                archive = ApkIdentityMetadata(pkg, 18L, setOf(signerB)),
+            ),
+        )
+        assertEquals(null, badSignerGate.findVerifiedCachedApk(manifest))
+        assertFalse(target.exists())
     }
 
     private fun fakeReader(

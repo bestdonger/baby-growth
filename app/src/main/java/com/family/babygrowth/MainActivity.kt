@@ -64,6 +64,7 @@ import androidx.navigation.compose.rememberNavController
 import com.family.babygrowth.data.ThemeMode
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.sync.SyncResult
+import com.family.babygrowth.data.update.AppUpdateManager
 import com.family.babygrowth.ui.care.CareScreen
 import com.family.babygrowth.ui.care.SolidFoodLedgerScreen
 import com.family.babygrowth.ui.child.OnboardingScreen
@@ -191,13 +192,15 @@ private fun BabyGrowthAppRoot(
     onToggleTheme: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
 
-    // 多家人轻量增量双向同步引擎 + 按 1 天周期更新检测（通知权限延后至开启提醒时再按需申请，避免首屏打扰）：
+    // 多家人轻量增量双向同步引擎 + 按 1 天周期静默自动更新检测（通知权限延后至开启提醒时再按需申请，避免首屏打扰）：
     // 1. 按用户自定义间隔（默认 30 分钟）定时前台同步；
-    // 2. 切回前台且距上次同步 >= 5 分钟时自动拉取合并；距上次检查更新满 1 天（24 小时）自动检查 1 次新版本；
+    // 2. 切回前台且距上次同步 >= 5 分钟时自动拉取合并；距上次检查更新满 1 天（24 小时）静默检查并在后台下载校验新版本；
     // 3. 本地每次记录后防抖 15 秒自动合并上传（只传 ~15KB 压缩状态 + 新增媒体）。
     val syncConfig by container.webDavConfigStore.configFlow.collectAsState()
     val latestAvailableUpdate by container.appUpdateManager.latestAvailable.collectAsState()
+    val readyUpdate by container.appUpdateManager.readyUpdate.collectAsState()
     val lifecycleOwner = LocalLifecycleOwner.current
 
     DisposableEffect(lifecycleOwner, syncConfig.isConfigured, syncConfig.autoSyncEnabled) {
@@ -209,7 +212,7 @@ private fun BabyGrowthAppRoot(
                         scope.launch { container.webDavSync.syncNow(isBackgroundAuto = true) }
                     }
                 }
-                scope.launch { container.appUpdateManager.checkForUpdate(manual = false) }
+                scope.launch { container.appUpdateManager.checkAndAutoDownloadInBackground() }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -233,10 +236,13 @@ private fun BabyGrowthAppRoot(
         }
     }
 
-    // 启动后静默检查一次新版本（受自然日天级别节流控制，不阻塞首屏渲染）
+    // 启动时立即恢复已校验的本地安装包缓存；3 秒后静默检查并后台自动下载新版本（不弹窗打扰）
+    LaunchedEffect(Unit) {
+        container.appUpdateManager.restoreReadyUpdateFromCache()
+    }
     LaunchedEffect(syncConfig.isConfigured, syncConfig.provider, syncConfig.s3Bucket) {
         delay(3_000L)
-        container.appUpdateManager.checkForUpdate(manual = false)
+        container.appUpdateManager.checkAndAutoDownloadInBackground()
     }
 
     val children by container.repo.children.collectAsState(initial = null)
@@ -348,13 +354,14 @@ private fun BabyGrowthAppRoot(
     var measuredDockHeight by remember { mutableStateOf(78.dp) }
     val effectiveDockPadding = if (showBottomBar) measuredDockHeight + 8.dp else 0.dp
     val selectedDockIndex = TopTab.entries.indexOfFirst { it.route == currentRoute }.coerceAtLeast(0)
-    val dockItems = remember(latestAvailableUpdate != null) {
+    val hasAppUpdateBadge = latestAvailableUpdate != null || readyUpdate != null
+    val dockItems = remember(hasAppUpdateBadge) {
         TopTab.entries.map { tab ->
             DockTabItem(
                 label = tab.label,
                 icon = tab.icon(),
-                showBadge = tab == TopTab.ME && latestAvailableUpdate != null,
-                contentDescription = if (tab == TopTab.ME && latestAvailableUpdate != null) {
+                showBadge = tab == TopTab.ME && hasAppUpdateBadge,
+                contentDescription = if (tab == TopTab.ME && hasAppUpdateBadge) {
                     "${tab.label}（有新版本）"
                 } else {
                     tab.label
@@ -376,6 +383,23 @@ private fun BabyGrowthAppRoot(
                         child = child,
                         allChildren = loadedChildren,
                         isDarkTheme = isDarkTheme,
+                        readyUpdate = readyUpdate,
+                        onInstallReadyUpdate = { ready ->
+                            scope.launch {
+                                val canInstall = AppUpdateManager.canInstallPackages(context)
+                                val verifiedFile = container.appUpdateManager.prepareReadyInstall(
+                                    ready = ready,
+                                    showDialogIfReady = !canInstall,
+                                )
+                                if (verifiedFile != null && canInstall) {
+                                    runCatching {
+                                        context.startActivity(AppUpdateManager.buildInstallApkIntent(context, verifiedFile))
+                                    }.onFailure {
+                                        container.appUpdateManager.presentReadyInstall(ready)
+                                    }
+                                }
+                            }
+                        },
                         onToggleTheme = onToggleTheme,
                         onOpenCloudSync = { showHomeCloudSheet = true },
                         onSelectChild = container.repo::selectChild,

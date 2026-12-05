@@ -26,7 +26,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -55,7 +54,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -74,6 +72,9 @@ import com.family.babygrowth.data.Formatters
 import com.family.babygrowth.data.ToothCatalog
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.growth.GrowthMetric
+import com.family.babygrowth.ui.components.AppRadius
+import com.family.babygrowth.ui.components.KeepsakePrimaryButton
+import com.family.babygrowth.ui.components.specularTopRim
 import com.family.babygrowth.ui.theme.AppTheme
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -255,34 +256,45 @@ fun CheckupSummaryScreen(
                     }
                 }
             }
-            // 1. 顶部总览 Hero 卡
+            // 1. 顶部总览 Hero 卡（与首页宝宝卡片统一微光渐变、高光顶边与对比度语义）
             item(key = "hero") {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(Brush.linearGradient(listOf(sem.heroGradientStart, sem.heroGradientEnd)))
-                        .padding(18.dp),
+                Surface(
+                    shape = RoundedCornerShape(AppRadius.Hero),
+                    color = sem.heroGradientStart,
+                    border = BorderStroke(
+                        0.8.dp,
+                        sem.specular.copy(alpha = if (sem.isDark) 0.24f else 0.48f),
+                    ),
+                    shadowElevation = if (sem.isDark) 8.dp else 5.dp,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            "${readySummary.childName} · ${readySummary.genderLabel}",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        Text(
-                            "${readySummary.ageText}（第 ${readySummary.daysOld} 天） · 出生 ${readySummary.birthDate}",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Button(
-                            onClick = ::openSummaryPreview,
-                            modifier = Modifier.heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(14.dp),
-                        ) {
-                            Text("一键复制纯文本体检单", fontWeight = FontWeight.SemiBold)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Brush.linearGradient(listOf(sem.heroGradientStart, sem.heroGradientEnd)))
+                            .specularTopRim(sem.specular, alpha = 0.44f, insetHorizontal = 16.dp)
+                            .padding(18.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                "${readySummary.childName} · ${readySummary.genderLabel}",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = sem.heroOnBg,
+                            )
+                            Text(
+                                "${readySummary.ageText}（第 ${readySummary.daysOld} 天） · 出生 ${readySummary.birthDate}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = sem.heroMuted,
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            KeepsakePrimaryButton(
+                                onClick = ::openSummaryPreview,
+                                modifier = Modifier.heightIn(min = 48.dp),
+                                shape = RoundedCornerShape(14.dp),
+                            ) {
+                                Text("一键复制纯文本体检单", fontWeight = FontWeight.SemiBold)
+                            }
                         }
                     }
                 }

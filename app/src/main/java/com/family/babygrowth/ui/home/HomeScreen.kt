@@ -34,8 +34,6 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -71,7 +69,9 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -98,6 +98,7 @@ import com.family.babygrowth.data.growth.GrowthMetric
 import com.family.babygrowth.data.sync.SyncFreshnessDisplay
 import com.family.babygrowth.data.sync.SyncFreshnessPolicy
 import com.family.babygrowth.data.sync.SyncFreshnessTone
+import com.family.babygrowth.data.update.ReadyAppUpdate
 import com.family.babygrowth.data.vaccine.DoseStatus
 import com.family.babygrowth.data.vaccine.VaccineScheduler
 import com.family.babygrowth.ui.care.CareAddSheet
@@ -127,6 +128,8 @@ fun HomeScreen(
     child: Child,
     allChildren: List<Child>,
     isDarkTheme: Boolean,
+    readyUpdate: ReadyAppUpdate? = null,
+    onInstallReadyUpdate: (ReadyAppUpdate) -> Unit = {},
     onToggleTheme: () -> Unit,
     onOpenCloudSync: () -> Unit,
     onSelectChild: (Long) -> Unit,
@@ -340,7 +343,9 @@ fun HomeScreen(
     val homeCfg = LocalConfiguration.current
     val homeDensity = LocalDensity.current
     val homeWindowWidthDp = with(homeDensity) { LocalWindowInfo.current.containerSize.width.toDp().value }
-    val wrapHomeHeader = homeWindowWidthDp < 440f || homeCfg.fontScale >= 1.15f
+    val wrapHomeHeader = homeWindowWidthDp < 440f ||
+        readyUpdate != null ||
+        homeCfg.fontScale >= 1.15f
     val ultraCompactHeader = homeWindowWidthDp < 360f || homeCfg.fontScale >= 1.4f
 
     Box(
@@ -439,6 +444,12 @@ fun HomeScreen(
                                 display = syncFreshness,
                                 onClick = syncChipClick,
                             )
+                            readyUpdate?.let { ready ->
+                                UpdateReadyHeaderChip(
+                                    ready = ready,
+                                    onClick = { onInstallReadyUpdate(ready) },
+                                )
+                            }
                             if (ultraCompactHeader) {
                                 FamilyIdentitySwitcherChip(
                                     activeMember = activeMember,
@@ -472,6 +483,12 @@ fun HomeScreen(
                                 display = syncFreshness,
                                 onClick = syncChipClick,
                             )
+                            readyUpdate?.let { ready ->
+                                UpdateReadyHeaderChip(
+                                    ready = ready,
+                                    onClick = { onInstallReadyUpdate(ready) },
+                                )
+                            }
                         }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -1445,11 +1462,12 @@ private fun IllnessHandoverCard(
     val accentFg = if (isHighFever) sem.statusOverdue else sem.statusSoon
     val accentBg = if (isHighFever) sem.statusOverdueBg else sem.statusSoonBg
 
-    Card(
+    KeepsakeSurfaceCard(
         onClick = onOpenTimeline,
         shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.2.dp, accentFg.copy(alpha = 0.65f)),
+        accentWash = accentBg,
+        borderColor = accentFg.copy(alpha = 0.55f),
+        borderWidth = 1.2.dp,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1592,6 +1610,59 @@ private fun SyncFreshnessHeaderChip(
 }
 
 @Composable
+private fun UpdateReadyHeaderChip(
+    ready: ReadyAppUpdate,
+    onClick: () -> Unit,
+) {
+    val sem = AppTheme.colors
+    val versionLabel = ready.manifest.versionName.trim().removePrefix("v").removePrefix("V")
+    Box(
+        contentAlignment = Alignment.CenterStart,
+        modifier = Modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                contentDescription = "新版本 v$versionLabel 已下载就绪，点击开始安装"
+            },
+    ) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = sem.primaryTop,
+            shadowElevation = if (sem.isDark) 4.dp else 2.dp,
+        ) {
+            Box(
+                modifier = Modifier
+                    .background(Brush.verticalGradient(listOf(sem.primaryTop, sem.primaryBottom)))
+                    .specularTopRim(sem.specular, alpha = 0.26f, insetHorizontal = 8.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Icon(
+                        imageVector = AppIcons.UpdateInstall,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(12.dp),
+                    )
+                    Text(
+                        text = "安装 v$versionLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ActiveTimerBanner(
     timer: CareLog,
     elapsedMillis: Long,
@@ -1612,43 +1683,61 @@ private fun ActiveTimerBanner(
     }
     val sec = ((liveNowMillis - timer.start) / 1000L).coerceAtLeast(0L)
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         color = containerBg,
+        border = BorderStroke(0.8.dp, accent.copy(alpha = if (sem.isDark) 0.42f else 0.30f)),
+        shadowElevation = if (sem.isDark) 3.dp else 2.dp,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(
-                    imageVector = if (isSleep) AppIcons.SleepMoon else AppIcons.MilkBottle,
-                    contentDescription = null,
-                    tint = accent,
-                    modifier = Modifier.size(20.dp),
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            containerBg,
+                            MaterialTheme.colorScheme.surface.copy(alpha = if (sem.isDark) 0.25f else 0.35f),
+                        ),
+                    ),
                 )
-                Column {
-                    Text(
-                        "${CareKind.label(timer.kind)}${timer.side?.let { "（${CareKind.sideLabel(it)}）" } ?: ""} 进行中",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = accent,
-                    )
-                    Text(
-                        Formatters.timerSeconds(sec),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = accent,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
-            Button(
-                onClick = onStop,
-                colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = onAccent),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                shape = RoundedCornerShape(999.dp),
+                .specularTopRim(sem.specular, alpha = 0.24f, insetHorizontal = 12.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
             ) {
-                Text("结束", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(
+                        imageVector = if (isSleep) AppIcons.SleepMoon else AppIcons.MilkBottle,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Column {
+                        Text(
+                            "${CareKind.label(timer.kind)}${timer.side?.let { "（${CareKind.sideLabel(it)}）" } ?: ""} 进行中",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = accent,
+                        )
+                        Text(
+                            Formatters.timerSeconds(sec),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = accent,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+                Button(
+                    onClick = onStop,
+                    colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = onAccent),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    shape = RoundedCornerShape(999.dp),
+                ) {
+                    Text("结束", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                }
             }
         }
     }

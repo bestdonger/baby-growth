@@ -1,6 +1,7 @@
 package com.family.babygrowth.ui.child
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,8 +14,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -31,7 +30,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.family.babygrowth.data.db.Child
+import com.family.babygrowth.ui.components.AmbientTopWash
 import com.family.babygrowth.ui.components.DatePickerField
+import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
 import java.time.LocalDate
 
 internal data class BirthMetricParse(
@@ -69,13 +70,15 @@ fun OnboardingScreen(
     val hasMetricError = wParse.isInvalid || hParse.isInvalid
 
     Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 24.dp, vertical = 40.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            AmbientTopWash(height = 200.dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 24.dp, vertical = 40.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
             Text(
                 text = "欢迎来到宝宝成长记",
                 style = MaterialTheme.typography.headlineSmall,
@@ -172,9 +175,8 @@ fun OnboardingScreen(
             }
 
             // 已有家人云端记录或本地备份时，免新建假档案直接恢复
-            Card(
+            KeepsakeSurfaceCard(
                 shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
@@ -212,6 +214,7 @@ fun OnboardingScreen(
                     }
                 }
             }
+        }
         }
     }
 }
