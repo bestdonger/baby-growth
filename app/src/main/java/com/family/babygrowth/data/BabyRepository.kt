@@ -651,6 +651,8 @@ class BabyRepository(
     suspend fun saveDiary(
         entry: DiaryEntry,
         photoPaths: List<String>,
+        addedPhotoPaths: List<String> = emptyList(),
+        removedPhotoPaths: Set<String> = emptySet(),
         addedVideos: List<DiaryVideo> = emptyList(),
         removedVideoSyncIds: Set<String> = emptySet(),
         overrideAuthorMemberSyncId: String? = null,
@@ -697,17 +699,26 @@ class BabyRepository(
                 authorUpdatedAt = authorUpdatedAt,
             )
             val oldPhotos = if (stamped.id != 0L) dao.photosOf(Photo.DIARY, stamped.id) else emptyList()
+            val finalPhotoPaths = if (isEdit) {
+                mergeEditedPhotoPaths(
+                    currentDbPaths = oldPhotos.map { it.path },
+                    addedPhotoPaths = addedPhotoPaths,
+                    removedPhotoPaths = removedPhotoPaths,
+                )
+            } else {
+                photoPaths.filter { it.isNotBlank() }.distinct()
+            }
             val id = dao.upsertDiary(stamped).let { if (it == -1L) stamped.id else it }
             dao.clearTombstone(SyncTombstone.DIARY, stamped.syncId)
             dao.deletePhotosOf(Photo.DIARY, id)
-            if (photoPaths.isNotEmpty()) {
-                dao.insertPhotos(photoPaths.mapIndexed { idx, p ->
+            if (finalPhotoPaths.isNotEmpty()) {
+                dao.insertPhotos(finalPhotoPaths.mapIndexed { idx, p ->
                     Photo(ownerType = Photo.DIARY, ownerId = id, path = p, sort = idx)
                 })
             }
 
             val removedMediaCandidates = mutableListOf<String>()
-            val keepPhotos = photoPaths.toSet()
+            val keepPhotos = finalPhotoPaths.toSet()
             oldPhotos.map { it.path }.distinct().filterTo(removedMediaCandidates) { it !in keepPhotos }
 
             // 仅按显式增量（新增/移除）更新视频附件，避免编辑文字期间并发同步合入的视频被旧快照误删或已删视频被复活
@@ -1504,5 +1515,26 @@ class BabyRepository(
         const val SAVE_INVALID: Int = -1
         const val SAVE_CONFLICT: Int = -2
         const val SAVE_FUTURE_TIME: Int = -3
+
+        /**
+         * 严格按增量意图合并日记编辑态照片：
+         * - 以事务内数据库最新照片列表为基底（避免编辑文字期间复活其他设备已删除的照片，也完整保留并发同步合入的新照片）；
+         * - 移除本次编辑中用户显式删除的 removedPhotoPaths；
+         * - 追加本次编辑中用户新导入的 addedPhotoPaths。
+         */
+        fun mergeEditedPhotoPaths(
+            currentDbPaths: List<String>,
+            addedPhotoPaths: List<String>,
+            removedPhotoPaths: Set<String>,
+        ): List<String> {
+            val result = LinkedHashSet<String>()
+            for (p in currentDbPaths) {
+                if (p.isNotBlank() && p !in removedPhotoPaths) result.add(p)
+            }
+            for (p in addedPhotoPaths) {
+                if (p.isNotBlank() && p !in removedPhotoPaths) result.add(p)
+            }
+            return result.toList()
+        }
     }
 }
