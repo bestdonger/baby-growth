@@ -2,8 +2,10 @@ package com.family.babygrowth.data
 
 import android.content.Context
 import android.graphics.SurfaceTexture
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -35,16 +37,16 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * 纯 Kotlin 视频转码策略与预算计算（纯 JVM 可单测）。
+ * 兼容旧入口的视频转码策略委托层：全部口径统一收口至 [MediaCompressionPolicy]。
  */
 object VideoTranscodePolicy {
-    const val MAX_TARGET_EDGE_PX = 1920
+    const val MAX_TARGET_EDGE_PX = MediaCompressionPolicy.VIDEO_MAX_EDGE_PX
     const val PASSTHROUGH_MAX_BYTES = 15L * 1024L * 1024L
-    const val TARGET_MAX_BYTES = 72L * 1024L * 1024L
-    const val HARD_MAX_BYTES = PhotoStore.MAX_VIDEO_BYTES
-    const val DEFAULT_MAX_VIDEO_BITRATE = 6_000_000
-    const val MIN_VIDEO_BITRATE = 500_000
-    const val DEFAULT_AUDIO_BITRATE = 128_000L
+    const val TARGET_MAX_BYTES = MediaCompressionPolicy.VIDEO_TARGET_MAX_BYTES
+    const val HARD_MAX_BYTES = MediaCompressionPolicy.VIDEO_HARD_MAX_BYTES
+    const val DEFAULT_MAX_VIDEO_BITRATE = MediaCompressionPolicy.VIDEO_H264_1080P30_BPS.toInt()
+    const val MIN_VIDEO_BITRATE = MediaCompressionPolicy.VIDEO_MIN_BITRATE_BPS
+    const val DEFAULT_AUDIO_BITRATE = MediaCompressionPolicy.VIDEO_DEFAULT_AUDIO_STEREO_BPS
 
     fun shouldPassthrough(
         sizeBytes: Long,
@@ -58,34 +60,20 @@ object VideoTranscodePolicy {
         return mimeType.equals("video/mp4", ignoreCase = true)
     }
 
-    /**
-     * 按显示方向（烘焙旋转角）等比缩放至长边 <= maxEdge，不放大且按编码器对齐粒度（默认 16px）向下对齐。
-     */
     fun computeTargetDimensions(
         srcWidth: Int,
         srcHeight: Int,
         rotationDegrees: Int,
         maxEdge: Int = MAX_TARGET_EDGE_PX,
         align: Int = 16,
-    ): Pair<Int, Int> {
-        val normRot = ((rotationDegrees % 360) + 360) % 360
-        val dispW = if (normRot == 90 || normRot == 270) srcHeight else srcWidth
-        val dispH = if (normRot == 90 || normRot == 270) srcWidth else srcHeight
-        if (dispW <= 0 || dispH <= 0) return 1280 to 720
+    ): Pair<Int, Int> = MediaCompressionPolicy.computeVideoTargetDimensions(
+        srcWidth = srcWidth,
+        srcHeight = srcHeight,
+        rotationDegrees = rotationDegrees,
+        maxEdge = maxEdge,
+        align = align,
+    )
 
-        val longest = max(dispW, dispH)
-        val scale = if (longest > maxEdge) maxEdge.toDouble() / longest.toDouble() else 1.0
-        val safeAlign = align.coerceAtLeast(2)
-        val rawW = (dispW * scale).roundToInt().coerceAtLeast(safeAlign)
-        val rawH = (dispH * scale).roundToInt().coerceAtLeast(safeAlign)
-        val alignedW = (rawW / safeAlign) * safeAlign
-        val alignedH = (rawH / safeAlign) * safeAlign
-        return alignedW.coerceAtLeast(safeAlign) to alignedH.coerceAtLeast(safeAlign)
-    }
-
-    /**
-     * 按目标总体积（默认 72 MiB）扣除音频与 4% MP4 容器开销后，自适应计算安全视频码率。
-     */
     fun computeTargetVideoBitrate(
         durationMs: Long,
         targetTotalBytes: Long = TARGET_MAX_BYTES,
@@ -94,7 +82,7 @@ object VideoTranscodePolicy {
     ): Int {
         if (durationMs <= 0L) return maxVideoBitrateBps
         val durationSec = (durationMs / 1000.0).coerceAtLeast(1.0)
-        val usableBits = (targetTotalBytes * 0.96 * 8.0) - (audioBitrateBps * durationSec)
+        val usableBits = (targetTotalBytes * 0.95 * 8.0) - (audioBitrateBps * durationSec)
         val videoBps = (usableBits / durationSec).toLong()
         return videoBps.coerceIn(MIN_VIDEO_BITRATE.toLong(), maxVideoBitrateBps.toLong()).toInt()
     }
@@ -106,15 +94,162 @@ sealed interface VideoTranscodeOutcome {
     data class Failed(val reason: String) : VideoTranscodeOutcome
 }
 
+private class HdrToneMappingUnsupportedException : IllegalStateException("设备解码器不支持硬件 HDR→SDR 色调映射")
+
+private data class SelectedVideoEncoder(
+    val codecName: String?,
+    val mime: String,
+    val isHevc: Boolean,
+    val supportsVbr: Boolean,
+    val profile: Int,
+    val level: Int,
+)
+
+private data class TranscodedAudioStaging(
+    val file: File,
+    val bitrateBps: Long,
+    val startPtsUs: Long,
+)
+
 /**
  * 零第三方依赖的 Android 原生硬件视频转码器（minSdk 26+）：
- * - 直接从可 seek ParcelFileDescriptor 读取，支持将 >80 MiB 的 4K60fps 手机原视频压缩为 1080p H.264 MP4；
- * - 单 EGL 线程 SurfaceTexture -> COLOR_FormatSurface 烘焙旋转角（muxer orientationHint = 0），杜绝二次旋转；
- * - 无 B 帧 H.264 保证单调 PTS，AAC 音轨直通，HDR/10-bit 自动回退原件保护防灰片。
+ * - 嗅探真实容器（ftyp）并探测完整音视频轨道后再决策直通/转码，避免非 MP4 误直通，也避免紧凑视频二次损画质；
+ * - 首选硬件 HEVC Main 8-bit (1080p30 ≈ 3.5 Mbps)，能力校验后回退 H.264 High (5.2 Mbps)；
+ * - 采用误差累积 60 Hz 限帧器 + 严格单调 PTS 守卫，保留 ≤60fps VFR 节奏并精准限帧 >60fps；
+ * - API 31+ 对 HLG/PQ 10-bit HDR 启用硬件 KEY_COLOR_TRANSFER_REQUEST=SDR，并强校验 inputFormat 与每次 outputFormat 防灰片；
+ * - 标准单轨 AAC-LC 原样直通；非 AAC 音轨基于真实解码器输出格式先行流式转为 AAC-LC 临时轨（支持多声道下混立体声与整帧对齐），多音轨绝不静默丢弃。
  */
 object NativeVideoTranscoder {
     private val transcodeMutex = Mutex()
     private const val TIMEOUT_US = 10_000L
+
+    /** 嗅探文件头是否为真实 ISO-BMFF MP4（排除 QuickTime qt 等非 MP4 容器，避免 provider 空 MIME 误判） */
+    private fun sniffIsMp4Container(context: Context, uri: Uri): Boolean {
+        return runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                val header = ByteArray(12)
+                var read = 0
+                while (read < header.size) {
+                    val n = input.read(header, read, header.size - read)
+                    if (n <= 0) break
+                    read += n
+                }
+                if (read < 12) return@use false
+                val isFtyp = header[4] == 'f'.code.toByte() &&
+                    header[5] == 't'.code.toByte() &&
+                    header[6] == 'y'.code.toByte() &&
+                    header[7] == 'p'.code.toByte()
+                if (!isFtyp) return@use false
+                val brand = String(header, 8, 4, Charsets.US_ASCII)
+                // QuickTime (.mov) 使用 "qt  "，其余主流 MP4/M4V/3GP 品牌兼容标准 MP4 直通
+                brand != "qt  "
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+    /** 校验音轨是否为标准 AAC-LC（audioObjectType == 2），避免把 HE-AAC/xHE-AAC 误当 AAC-LC 直通 */
+    private fun isAacLcFormat(fmt: MediaFormat): Boolean {
+        val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+        if (!mime.equals(MediaFormat.MIMETYPE_AUDIO_AAC, ignoreCase = true)) return false
+        if (fmt.containsKey(MediaFormat.KEY_AAC_PROFILE)) {
+            return fmt.getInteger(MediaFormat.KEY_AAC_PROFILE) == MediaCodecInfo.CodecProfileLevel.AACObjectLC
+        }
+        val csd0 = fmt.getByteBuffer("csd-0") ?: return false
+        if (csd0.remaining() < 2) return false
+        val firstByte = csd0.get(csd0.position()).toInt() and 0xFF
+        val audioObjectType = firstByte ushr 3
+        return audioObjectType == MediaCodecInfo.CodecProfileLevel.AACObjectLC
+    }
+
+    private fun selectVideoEncoderForMime(
+        codecList: Array<out MediaCodecInfo>,
+        mime: String,
+        isHevc: Boolean,
+        targetW: Int,
+        targetH: Int,
+        targetFps: Int,
+        targetBitrateBps: Int,
+    ): SelectedVideoEncoder? {
+        var best: SelectedVideoEncoder? = null
+        var bestScore = -1
+        for (info in codecList) {
+            if (!info.isEncoder) continue
+            if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
+            val isHardware = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                info.isHardwareAccelerated
+            } else {
+                !info.name.startsWith("OMX.google.", ignoreCase = true) &&
+                    !info.name.startsWith("c2.android.", ignoreCase = true)
+            }
+            // HEVC 仅允许硬件编码器，杜绝软件 HEVC 卡死手机
+            if (isHevc && !isHardware) continue
+
+            val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull() ?: continue
+            if (!caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)) continue
+            val vCaps = caps.videoCapabilities ?: continue
+            if (!vCaps.isSizeSupported(targetW, targetH)) continue
+            val rateSupported = vCaps.areSizeAndRateSupported(targetW, targetH, targetFps.toDouble())
+            if (isHevc && !rateSupported) continue
+            val bitrateSupported = vCaps.bitrateRange.contains(targetBitrateBps)
+            if (isHevc && !bitrateSupported) continue
+
+            val (chosenProfile, chosenLevel) = selectProfileAndLevel(caps.profileLevels, isHevc)
+            // HEVC 严格要求支持 8-bit Main Profile
+            if (isHevc && chosenProfile != MediaCodecInfo.CodecProfileLevel.HEVCProfileMain) continue
+
+            val supportsVbr = caps.encoderCapabilities?.isBitrateModeSupported(
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+            ) == true
+            var score = 0
+            if (isHardware) score += 100
+            if (rateSupported) score += 40
+            if (bitrateSupported) score += 20
+            if (supportsVbr) score += 10
+            if (!isHevc && chosenProfile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh) score += 15
+            else if (!isHevc && chosenProfile == MediaCodecInfo.CodecProfileLevel.AVCProfileMain) score += 8
+
+            if (score > bestScore) {
+                bestScore = score
+                best = SelectedVideoEncoder(
+                    codecName = info.name,
+                    mime = mime,
+                    isHevc = isHevc,
+                    supportsVbr = supportsVbr,
+                    profile = chosenProfile,
+                    level = chosenLevel,
+                )
+            }
+        }
+        return best
+    }
+
+    private fun selectProfileAndLevel(
+        profileLevels: Array<MediaCodecInfo.CodecProfileLevel>?,
+        isHevc: Boolean,
+    ): Pair<Int, Int> {
+        if (profileLevels.isNullOrEmpty()) return 0 to 0
+        val preferredProfiles = if (isHevc) {
+            intArrayOf(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
+        } else {
+            intArrayOf(
+                MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
+                MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
+                MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
+            )
+        }
+        for (wanted in preferredProfiles) {
+            var maxLevel = 0
+            var found = false
+            for (pl in profileLevels) {
+                if (pl.profile == wanted) {
+                    found = true
+                    if (pl.level > maxLevel) maxLevel = pl.level
+                }
+            }
+            if (found) return wanted to maxLevel
+        }
+        return 0 to 0
+    }
 
     suspend fun transcodeTo1080pMp4(
         context: Context,
@@ -125,322 +260,1077 @@ object NativeVideoTranscoder {
     ): VideoTranscodeOutcome = withContext(Dispatchers.Default) {
         transcodeMutex.withLock {
             currentCoroutineContext().ensureActive()
+            val isRealMp4Container = sniffIsMp4Container(context, sourceUri)
+            val effectiveContainerMime = when {
+                isRealMp4Container -> "video/mp4"
+                sourceMime.equals("video/mp4", ignoreCase = true) -> "application/octet-stream"
+                else -> sourceMime
+            }
+
             val pfd = runCatching { context.contentResolver.openFileDescriptor(sourceUri, "r") }.getOrNull()
                 ?: return@withLock VideoTranscodeOutcome.Failed("无法打开视频文件描述符")
 
-            pfd.use { fdHolder ->
-                val fd = fdHolder.fileDescriptor
-                var srcWidth = 0
-                var srcHeight = 0
-                var rotation = 0
-                var durationMs = 0L
-                val retriever = MediaMetadataRetriever()
-                try {
-                    retriever.setDataSource(fd)
-                    srcWidth = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-                    srcHeight = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-                    rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-                    durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                } catch (t: Throwable) {
-                    if (t is CancellationException) throw t
-                    return@withLock VideoTranscodeOutcome.Failed("读取视频元信息失败：${t.message}")
-                } finally {
-                    runCatching { retriever.release() }
-                }
+            var tempAudioStaging: TranscodedAudioStaging? = null
+            try {
+                pfd.use { fdHolder ->
+                    val fd = fdHolder.fileDescriptor
+                    var srcWidth = 0
+                    var srcHeight = 0
+                    var rotation = 0
+                    var durationMs = 0L
+                    var metaBitrate = 0L
+                    var metaFps = 0.0
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(fd)
+                        srcWidth = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                        srcHeight = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                        rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                        durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                        metaBitrate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toLongOrNull() ?: 0L
+                        metaFps = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)?.toDoubleOrNull() ?: 0.0
+                        if (metaFps <= 0.0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && durationMs > 0L) {
+                            val frameCount = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toLongOrNull() ?: 0L
+                            if (frameCount > 0L) {
+                                metaFps = frameCount.toDouble() / (durationMs / 1000.0)
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        return@withLock VideoTranscodeOutcome.Failed("读取视频元信息失败：${t.message}")
+                    } finally {
+                        runCatching { retriever.release() }
+                    }
 
-                if (VideoTranscodePolicy.shouldPassthrough(sourceSizeBytes, srcWidth, srcHeight, sourceMime)) {
-                    return@withLock VideoTranscodeOutcome.PassthroughRecommended
-                }
-
-                val extractor = MediaExtractor()
-                var decoder: MediaCodec? = null
-                var encoder: MediaCodec? = null
-                var encInputSurface: Surface? = null
-                var muxer: MediaMuxer? = null
-                var muxerStarted = false
-                var eglState: EglSurfaceContext? = null
-                var decoderSurface: Surface? = null
-                var surfaceTexture: SurfaceTexture? = null
-                var textureRenderer: OesTextureRenderer? = null
-
-                try {
-                    extractor.setDataSource(fd)
+                    // 探测完整轨道后再做直通/转码决策
+                    val probeExtractor = MediaExtractor()
                     var videoTrackIndex = -1
                     var audioTrackIndex = -1
-                    var videoFormat: MediaFormat? = null
-                    var audioFormat: MediaFormat? = null
+                    var audioTrackCount = 0
+                    var probedVideoFormat: MediaFormat? = null
+                    var probedAudioFormat: MediaFormat? = null
+                    try {
+                        probeExtractor.setDataSource(fd)
+                        for (i in 0 until probeExtractor.trackCount) {
+                            val fmt = probeExtractor.getTrackFormat(i)
+                            val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                            if (videoTrackIndex < 0 && mime.startsWith("video/")) {
+                                videoTrackIndex = i
+                                probedVideoFormat = fmt
+                            } else if (mime.startsWith("audio/")) {
+                                audioTrackCount++
+                                if (audioTrackIndex < 0) {
+                                    audioTrackIndex = i
+                                    probedAudioFormat = fmt
+                                }
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        return@withLock VideoTranscodeOutcome.Failed("解析视频轨道失败：${t.message}")
+                    } finally {
+                        runCatching { probeExtractor.release() }
+                    }
 
-                    for (i in 0 until extractor.trackCount) {
-                        val fmt = extractor.getTrackFormat(i)
-                        val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                        if (videoTrackIndex < 0 && mime.startsWith("video/")) {
-                            videoTrackIndex = i
-                            videoFormat = fmt
-                        } else if (audioTrackIndex < 0 && mime.startsWith("audio/")) {
-                            audioTrackIndex = i
-                            audioFormat = fmt
+                    val vFmtProbe = probedVideoFormat ?: return@withLock VideoTranscodeOutcome.Failed("未找到视频轨")
+                    val vMime = vFmtProbe.getString(MediaFormat.KEY_MIME).orEmpty()
+                    if (srcWidth <= 0 && vFmtProbe.containsKey(MediaFormat.KEY_WIDTH)) {
+                        srcWidth = vFmtProbe.getInteger(MediaFormat.KEY_WIDTH)
+                    }
+                    if (srcHeight <= 0 && vFmtProbe.containsKey(MediaFormat.KEY_HEIGHT)) {
+                        srcHeight = vFmtProbe.getInteger(MediaFormat.KEY_HEIGHT)
+                    }
+                    if (durationMs <= 0L && vFmtProbe.containsKey(MediaFormat.KEY_DURATION)) {
+                        durationMs = vFmtProbe.getLong(MediaFormat.KEY_DURATION) / 1000L
+                    }
+                    val trackFps = if (vFmtProbe.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                        runCatching { vFmtProbe.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble() }
+                            .recoverCatching { vFmtProbe.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble() }
+                            .getOrDefault(0.0)
+                    } else {
+                        0.0
+                    }
+                    val sourceFps = if (trackFps.isFinite() && trackFps > 0.0) trackFps else metaFps
+                    val targetFps = MediaCompressionPolicy.computeTargetFps(sourceFps)
+                    val reportedVideoBitrate = if (vFmtProbe.containsKey(MediaFormat.KEY_BIT_RATE)) {
+                        vFmtProbe.getInteger(MediaFormat.KEY_BIT_RATE).toLong()
+                    } else {
+                        metaBitrate
+                    }
+
+                    val colorTransfer = if (vFmtProbe.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                        vFmtProbe.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+                    } else {
+                        0
+                    }
+                    val isHdr = colorTransfer == MediaFormat.COLOR_TRANSFER_HLG ||
+                        colorTransfer == MediaFormat.COLOR_TRANSFER_ST2084
+
+                    // 多音轨视频绝不静默丢弃第 2..N 轨：在上限内保留原件，超限显式报错
+                    if (audioTrackCount > 1) {
+                        return@withLock if (sourceSizeBytes in 1..MediaCompressionPolicy.VIDEO_HARD_MAX_BYTES) {
+                            VideoTranscodeOutcome.PassthroughRecommended
+                        } else {
+                            VideoTranscodeOutcome.Failed("该视频包含多条音轨且超过 80 MB，为防止丢失音轨暂不支持压缩导入")
                         }
                     }
 
-                    val vFmt = videoFormat ?: return@withLock VideoTranscodeOutcome.Failed("未找到视频轨")
-                    val vMime = vFmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                    if (srcWidth <= 0 && vFmt.containsKey(MediaFormat.KEY_WIDTH)) {
-                        srcWidth = vFmt.getInteger(MediaFormat.KEY_WIDTH)
-                    }
-                    if (srcHeight <= 0 && vFmt.containsKey(MediaFormat.KEY_HEIGHT)) {
-                        srcHeight = vFmt.getInteger(MediaFormat.KEY_HEIGHT)
-                    }
-                    if (durationMs <= 0L && vFmt.containsKey(MediaFormat.KEY_DURATION)) {
-                        durationMs = vFmt.getLong(MediaFormat.KEY_DURATION) / 1000L
+                    val passthroughAudioFormat = probedAudioFormat?.takeIf { isAacLcFormat(it) }
+                    val needsAudioTranscode = audioTrackIndex >= 0 && passthroughAudioFormat == null
+                    val estimatedAudioChannels = probedAudioFormat?.takeIf { it.containsKey(MediaFormat.KEY_CHANNEL_COUNT) }
+                        ?.getInteger(MediaFormat.KEY_CHANNEL_COUNT)?.coerceIn(1, 2) ?: 2
+                    var audioBitrate = when {
+                        passthroughAudioFormat != null -> {
+                            if (passthroughAudioFormat.containsKey(MediaFormat.KEY_BIT_RATE)) {
+                                passthroughAudioFormat.getInteger(MediaFormat.KEY_BIT_RATE).toLong().coerceIn(32_000L, 320_000L)
+                            } else {
+                                MediaCompressionPolicy.VIDEO_DEFAULT_AUDIO_STEREO_BPS
+                            }
+                        }
+                        needsAudioTranscode -> MediaCompressionPolicy.targetAudioBitrateBps(estimatedAudioChannels).toLong()
+                        else -> 0L
                     }
 
-                    // HDR / 10-bit 保护：避免未做色调映射直接转 SDR 发灰；若原件在 80 MiB 内或未知体积交由上层有界直通拷贝，明确超限则报错
-                    if (vFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
-                        val transfer = vFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
-                        val isHdr = transfer == MediaFormat.COLOR_TRANSFER_HLG || transfer == MediaFormat.COLOR_TRANSFER_ST2084
-                        if (isHdr) {
-                            return@withLock if (sourceSizeBytes <= VideoTranscodePolicy.HARD_MAX_BYTES) {
+                    // 1. 探测后智能直通：已是真实合规紧凑 SDR MP4 时零二次编码
+                    if (MediaCompressionPolicy.shouldPassthroughVideoAfterProbe(
+                            containerMime = effectiveContainerMime,
+                            videoCodecMime = vMime,
+                            hasAudio = audioTrackIndex >= 0,
+                            audioIsAacLc = passthroughAudioFormat != null,
+                            audioTrackCount = audioTrackCount,
+                            isHdr = isHdr,
+                            width = srcWidth,
+                            height = srcHeight,
+                            fps = sourceFps,
+                            sizeBytes = sourceSizeBytes,
+                            durationMs = durationMs,
+                            reportedVideoBitrateBps = reportedVideoBitrate,
+                        )
+                    ) {
+                        return@withLock VideoTranscodeOutcome.PassthroughRecommended
+                    }
+
+                    // 2. API < 31 不支持解码器硬件 HDR->SDR 映射：原件在上限内则保留，超限显式报错防灰片
+                    if (isHdr && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                        return@withLock if (sourceSizeBytes in 1..MediaCompressionPolicy.VIDEO_HARD_MAX_BYTES) {
+                            VideoTranscodeOutcome.PassthroughRecommended
+                        } else {
+                            VideoTranscodeOutcome.Failed("当前系统版本不支持超过 80 MB 的 HDR 视频硬件转换，请先裁剪或转为 SDR 后再导入")
+                        }
+                    }
+
+                    // 3. 目标分辨率合法性校验与时长硬上限可行性预检（在耗时的编解码前快速止损）
+                    val (targetW, targetH) = MediaCompressionPolicy.computeVideoTargetDimensions(srcWidth, srcHeight, rotation)
+                    if (targetW <= 0 || targetH <= 0) {
+                        return@withLock VideoTranscodeOutcome.Failed("视频分辨率异常（${srcWidth}x${srcHeight}），无法转码")
+                    }
+                    if (!MediaCompressionPolicy.isVideoBudgetFeasible(durationMs, audioBitrate)) {
+                        return@withLock if (sourceSizeBytes in 1..MediaCompressionPolicy.VIDEO_HARD_MAX_BYTES) {
+                            VideoTranscodeOutcome.PassthroughRecommended
+                        } else {
+                            VideoTranscodeOutcome.Failed("视频时长过长，最低码率下仍超过 80 MB 上限，请分段裁剪后再导入")
+                        }
+                    }
+
+                    // 4. 非 AAC 音轨先行流式转为独立 AAC-LC 临时轨：读取真实解码器输出采样率/声道/PCM 位深，
+                    //    由 AAC 编码器产出真实 outputFormat(csd-0) 封装，杜绝静默声道错位或无声
+                    if (needsAudioTranscode) {
+                        val stagingAudioFile = File(outputMp4.parentFile, "${outputMp4.name}.audio.m4a")
+                        val staged = transcodeAudioTrackToTempM4a(
+                            fd = fd,
+                            audioTrackIndex = audioTrackIndex,
+                            outputM4a = stagingAudioFile,
+                        )
+                        if (staged == null) {
+                            stagingAudioFile.delete()
+                            return@withLock if (sourceSizeBytes in 1..MediaCompressionPolicy.VIDEO_HARD_MAX_BYTES) {
                                 VideoTranscodeOutcome.PassthroughRecommended
                             } else {
-                                VideoTranscodeOutcome.Failed("暂不支持对超过 80 MB 的 HDR 视频进行转码，请先裁剪或转为 SDR 后再导入")
+                                VideoTranscodeOutcome.Failed("非 AAC 音轨转码失败，为避免无声或音质损坏已中止导入")
+                            }
+                        }
+                        tempAudioStaging = staged
+                        audioBitrate = staged.bitrateBps
+                        if (!MediaCompressionPolicy.isVideoBudgetFeasible(durationMs, audioBitrate)) {
+                            return@withLock if (sourceSizeBytes in 1..MediaCompressionPolicy.VIDEO_HARD_MAX_BYTES) {
+                                VideoTranscodeOutcome.PassthroughRecommended
+                            } else {
+                                VideoTranscodeOutcome.Failed("视频时长过长，无法压缩至 80 MB 以内")
                             }
                         }
                     }
 
-                    // 音轨直通策略：MP4 原生兼容 AAC 音轨直接直通，避免音频重编码失真；无音轨也完整支持
-                    val passthroughAudioFormat = audioFormat?.takeIf { af ->
-                        val aMime = af.getString(MediaFormat.KEY_MIME).orEmpty()
-                        aMime.equals(MediaFormat.MIMETYPE_AUDIO_AAC, ignoreCase = true)
-                    }
-                    val audioBitrate = if (passthroughAudioFormat != null) {
-                        if (passthroughAudioFormat.containsKey(MediaFormat.KEY_BIT_RATE)) {
-                            passthroughAudioFormat.getInteger(MediaFormat.KEY_BIT_RATE).toLong().coerceIn(32_000L, 320_000L)
-                        } else {
-                            VideoTranscodePolicy.DEFAULT_AUDIO_BITRATE
-                        }
-                    } else {
-                        0L
-                    }
-                    // 若存在非 AAC 音轨：<= 80 MiB 或未知体积交由上层有界直通保留声音，明确超限则显式失败，绝不静默丢声音
-                    if (audioTrackIndex >= 0 && passthroughAudioFormat == null) {
-                        return@withLock if (sourceSizeBytes <= VideoTranscodePolicy.HARD_MAX_BYTES) {
-                            VideoTranscodeOutcome.PassthroughRecommended
-                        } else {
-                            VideoTranscodeOutcome.Failed("暂不支持对超过 80 MB 的非 AAC 音轨视频进行转码")
-                        }
-                    }
-
-                    val (targetW, targetH) = VideoTranscodePolicy.computeTargetDimensions(srcWidth, srcHeight, rotation)
-                    val targetBitrate = VideoTranscodePolicy.computeTargetVideoBitrate(
+                    val codecList = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }.getOrNull().orEmpty()
+                    val hevcBitrate = MediaCompressionPolicy.computeTargetVideoBitrateBps(
+                        width = targetW,
+                        height = targetH,
+                        fps = targetFps,
+                        isHevc = true,
                         durationMs = durationMs,
                         audioBitrateBps = audioBitrate,
                     )
+                    val avcBitrate = MediaCompressionPolicy.computeTargetVideoBitrateBps(
+                        width = targetW,
+                        height = targetH,
+                        fps = targetFps,
+                        isHevc = false,
+                        durationMs = durationMs,
+                        audioBitrateBps = audioBitrate,
+                    )
+                    val hevcCandidate = selectVideoEncoderForMime(
+                        codecList = codecList,
+                        mime = MediaFormat.MIMETYPE_VIDEO_HEVC,
+                        isHevc = true,
+                        targetW = targetW,
+                        targetH = targetH,
+                        targetFps = targetFps,
+                        targetBitrateBps = hevcBitrate,
+                    )
+                    val avcCandidate = selectVideoEncoderForMime(
+                        codecList = codecList,
+                        mime = MediaFormat.MIMETYPE_VIDEO_AVC,
+                        isHevc = false,
+                        targetW = targetW,
+                        targetH = targetH,
+                        targetFps = targetFps,
+                        targetBitrateBps = avcBitrate,
+                    ) ?: SelectedVideoEncoder(
+                        codecName = null,
+                        mime = MediaFormat.MIMETYPE_VIDEO_AVC,
+                        isHevc = false,
+                        supportsVbr = false,
+                        profile = 0,
+                        level = 0,
+                    )
 
-                    val encFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, targetW, targetH).apply {
-                        setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                        setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
-                        setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-                        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                        }
+                    // 执行转码（先首选 HEVC Main 8-bit，异常时按能力校验回退 H.264 High；每遍独立 staging 文件）
+                    val encodersToTry = buildList {
+                        if (hevcCandidate != null) add(hevcCandidate to hevcBitrate)
+                        add(avcCandidate to avcBitrate)
                     }
 
-                    encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                    encoder.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    encInputSurface = encoder.createInputSurface()
-                    encoder.start()
+                    var lastFailureReason = "硬件转码失败"
+                    for ((encIdx, pair) in encodersToTry.withIndex()) {
+                        val (encChoice, initialReqBitrate) = pair
+                        var reqBitrate = initialReqBitrate
 
-                    eglState = EglSurfaceContext(encInputSurface)
-                    eglState.makeCurrent()
-                    textureRenderer = OesTextureRenderer().apply { init() }
-                    surfaceTexture = SurfaceTexture(textureRenderer.textureId)
-                    val frameWaiter = SurfaceTextureFrameWaiter(surfaceTexture)
-                    decoderSurface = Surface(surfaceTexture)
-
-                    decoder = MediaCodec.createDecoderByType(vMime)
-                    decoder.configure(vFmt, decoderSurface, null, 0)
-                    decoder.start()
-
-                    outputMp4.delete()
-                    muxer = MediaMuxer(outputMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-                    // 旋转已通过 SurfaceTexture OES 矩阵烘焙进正向像素，muxer 恒写 0 杜绝二次旋转
-                    muxer.setOrientationHint(0)
-
-                    extractor.selectTrack(videoTrackIndex)
-                    val decBufInfo = MediaCodec.BufferInfo()
-                    val encBufInfo = MediaCodec.BufferInfo()
-                    var muxerVideoTrack = -1
-                    var muxerAudioTrack = -1
-                    var inputDone = false
-                    var decoderDone = false
-                    var encoderDone = false
-                    var lastProgressMs = android.os.SystemClock.elapsedRealtime()
-
-                    suspend fun drainEncoderOutput(): Boolean {
-                        var progressed = false
-                        var draining = true
-                        while (draining) {
-                            currentCoroutineContext().ensureActive()
-                            val encStatus = encoder.dequeueOutputBuffer(encBufInfo, TIMEOUT_US)
-                            when {
-                                encStatus == MediaCodec.INFO_TRY_AGAIN_LATER -> draining = false
-                                encStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                                    progressed = true
-                                    if (muxerVideoTrack < 0) {
-                                        muxerVideoTrack = muxer.addTrack(encoder.outputFormat)
-                                        if (passthroughAudioFormat != null) {
-                                            muxerAudioTrack = muxer.addTrack(passthroughAudioFormat)
+                        for (pass in 0..1) {
+                            val passStaging = File(outputMp4.parentFile, "${outputMp4.name}.p${encIdx}_${pass}.tmp")
+                            val passResult = runSingleTranscodePass(
+                                fd = fd,
+                                videoTrackIndex = videoTrackIndex,
+                                audioTrackIndex = audioTrackIndex,
+                                vMime = vMime,
+                                isHdr = isHdr,
+                                targetW = targetW,
+                                targetH = targetH,
+                                targetFps = targetFps,
+                                encoderChoice = encChoice,
+                                requestedBitrate = reqBitrate,
+                                passthroughAudioFormat = passthroughAudioFormat,
+                                stagedAudioFile = tempAudioStaging?.file,
+                                stagedAudioStartPtsUs = tempAudioStaging?.startPtsUs ?: 0L,
+                                outputStagingMp4 = passStaging,
+                            )
+                            when (passResult) {
+                                is PassResult.Success -> {
+                                    outputMp4.delete()
+                                    if (!passStaging.renameTo(outputMp4)) {
+                                        passStaging.copyTo(outputMp4, overwrite = true)
+                                        passStaging.delete()
+                                    }
+                                    return@withLock VideoTranscodeOutcome.Transcoded
+                                }
+                                is PassResult.Oversized -> {
+                                    passStaging.delete()
+                                    if (pass == 0 && passResult.actualBytes > 0L) {
+                                        val ratio = (MediaCompressionPolicy.VIDEO_TARGET_MAX_BYTES.toDouble() / passResult.actualBytes.toDouble()) * 0.92
+                                        val nextBitrate = (reqBitrate * ratio).roundToInt()
+                                            .coerceAtLeast(MediaCompressionPolicy.VIDEO_MIN_BITRATE_BPS)
+                                        if (nextBitrate < reqBitrate) {
+                                            reqBitrate = nextBitrate
+                                            continue
                                         }
-                                        muxer.start()
-                                        muxerStarted = true
+                                    }
+                                    lastFailureReason = "转码后视频体积仍超过 80 MB 上限"
+                                    break
+                                }
+                                is PassResult.HdrUnsupported -> {
+                                    passStaging.delete()
+                                    return@withLock if (sourceSizeBytes in 1..MediaCompressionPolicy.VIDEO_HARD_MAX_BYTES) {
+                                        VideoTranscodeOutcome.PassthroughRecommended
+                                    } else {
+                                        VideoTranscodeOutcome.Failed("当前设备解码器不支持 HDR→SDR 硬件色调映射，请先在相册转换或裁剪后再导入")
                                     }
                                 }
-                                encStatus >= 0 -> {
-                                    progressed = true
-                                    val encodedBuf = encoder.getOutputBuffer(encStatus)
-                                    if (encodedBuf != null && (encBufInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && encBufInfo.size > 0 && muxerStarted) {
-                                        encodedBuf.position(encBufInfo.offset)
-                                        encodedBuf.limit(encBufInfo.offset + encBufInfo.size)
-                                        muxer.writeSampleData(muxerVideoTrack, encodedBuf, encBufInfo)
-                                    }
-                                    val isEos = (encBufInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                                    encoder.releaseOutputBuffer(encStatus, false)
-                                    if (isEos) {
-                                        encoderDone = true
-                                        draining = false
-                                    }
+                                is PassResult.Failed -> {
+                                    passStaging.delete()
+                                    lastFailureReason = passResult.reason
+                                    break // 换下一个回退编码器（如 HEVC -> H.264）
                                 }
                             }
-                        }
-                        return progressed
-                    }
-
-                    while (!encoderDone) {
-                        currentCoroutineContext().ensureActive()
-                        var madeProgress = false
-
-                        // 先排空编码器输出，避免输入 Surface 因下游缓冲区满在 eglSwapBuffers 处阻塞
-                        if (drainEncoderOutput()) {
-                            madeProgress = true
-                        }
-                        if (encoderDone) break
-
-                        // 1. Feed extractor -> decoder
-                        if (!inputDone) {
-                            val inIdx = decoder.dequeueInputBuffer(TIMEOUT_US)
-                            if (inIdx >= 0) {
-                                madeProgress = true
-                                val buf = decoder.getInputBuffer(inIdx)!!
-                                val sampleSize = extractor.readSampleData(buf, 0)
-                                if (sampleSize < 0) {
-                                    decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                    inputDone = true
-                                } else {
-                                    decoder.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
-                                    extractor.advance()
-                                }
-                            }
-                        }
-
-                        // 2. Drain decoder -> SurfaceTexture -> EGL -> encoder input Surface
-                        if (!decoderDone) {
-                            val decStatus = decoder.dequeueOutputBuffer(decBufInfo, TIMEOUT_US)
-                            if (decStatus >= 0) {
-                                madeProgress = true
-                                val isEos = (decBufInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                                val doRender = decBufInfo.size > 0
-                                decoder.releaseOutputBuffer(decStatus, doRender)
-                                if (doRender) {
-                                    if (!frameWaiter.awaitNewFrame(2_500L)) {
-                                        throw IllegalStateException("视频解码帧等待超时")
-                                    }
-                                    surfaceTexture.updateTexImage()
-                                    textureRenderer.drawFrame(surfaceTexture, targetW, targetH)
-                                    eglState.setPresentationTime(decBufInfo.presentationTimeUs * 1_000L)
-                                    eglState.swapBuffers()
-                                }
-                                if (isEos) {
-                                    encoder.signalEndOfInputStream()
-                                    decoderDone = true
-                                }
-                            }
-                        }
-
-                        // 3. Drain encoder -> MediaMuxer
-                        if (drainEncoderOutput()) {
-                            madeProgress = true
-                        }
-
-                        val nowMs = android.os.SystemClock.elapsedRealtime()
-                        if (madeProgress) {
-                            lastProgressMs = nowMs
-                        } else if (nowMs - lastProgressMs > 15_000L) {
-                            throw IllegalStateException("视频转码长时间无进展，已中止")
                         }
                     }
+                    VideoTranscodeOutcome.Failed(lastFailureReason)
+                }
+            } finally {
+                tempAudioStaging?.file?.delete()
+            }
+        }
+    }
 
-                    // 4. Passthrough AAC audio track into muxer
-                    if (passthroughAudioFormat != null && muxerStarted && muxerAudioTrack >= 0 && audioTrackIndex >= 0) {
-                        extractor.unselectTrack(videoTrackIndex)
-                        extractor.selectTrack(audioTrackIndex)
-                        extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                        val audioBuf = ByteBuffer.allocateDirect(256 * 1024)
-                        val audioInfo = MediaCodec.BufferInfo()
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val sz = extractor.readSampleData(audioBuf, 0)
-                            if (sz < 0) break
-                            audioInfo.offset = 0
-                            audioInfo.size = sz
-                            audioInfo.presentationTimeUs = extractor.sampleTime
-                            val sampleFlags = extractor.sampleFlags
-                            var codecFlags = 0
-                            if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
-                                codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+    private sealed interface PassResult {
+        data object Success : PassResult
+        data class Oversized(val actualBytes: Long) : PassResult
+        data object HdrUnsupported : PassResult
+        data class Failed(val reason: String) : PassResult
+    }
+
+    private fun configureVideoEncoder(
+        encoderChoice: SelectedVideoEncoder,
+        targetW: Int,
+        targetH: Int,
+        targetFps: Int,
+        requestedBitrate: Int,
+    ): MediaCodec {
+        fun buildFormat(includeProfile: Boolean, includeLevel: Boolean): MediaFormat =
+            MediaFormat.createVideoFormat(encoderChoice.mime, targetW, targetH).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, requestedBitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                if (encoderChoice.supportsVbr) {
+                    setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
+                if (includeProfile && encoderChoice.profile > 0) {
+                    setInteger(MediaFormat.KEY_PROFILE, encoderChoice.profile)
+                    if (includeLevel && encoderChoice.level > 0) {
+                        setInteger(MediaFormat.KEY_LEVEL, encoderChoice.level)
+                    }
+                }
+            }
+
+        val attempts = buildList {
+            if (encoderChoice.profile > 0 && encoderChoice.level > 0) {
+                add(true to true)
+                add(true to false)
+            } else if (encoderChoice.profile > 0) {
+                add(true to false)
+            }
+            // AVC 兜底可省略 profile；HEVC 必须保留 Main 8-bit profile 以免误落 Main10
+            if (!encoderChoice.isHevc) {
+                add(false to false)
+            }
+        }
+        var lastError: Throwable? = null
+        for ((useProfile, useLevel) in attempts) {
+            val codec = if (encoderChoice.codecName != null) {
+                MediaCodec.createByCodecName(encoderChoice.codecName)
+            } else {
+                MediaCodec.createEncoderByType(encoderChoice.mime)
+            }
+            try {
+                codec.configure(buildFormat(useProfile, useLevel), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                return codec
+            } catch (t: Throwable) {
+                lastError = t
+                runCatching { codec.release() }
+            }
+        }
+        throw lastError ?: IllegalStateException("无法配置视频编码器 ${encoderChoice.mime}")
+    }
+
+    private suspend fun runSingleTranscodePass(
+        fd: java.io.FileDescriptor,
+        videoTrackIndex: Int,
+        audioTrackIndex: Int,
+        vMime: String,
+        isHdr: Boolean,
+        targetW: Int,
+        targetH: Int,
+        targetFps: Int,
+        encoderChoice: SelectedVideoEncoder,
+        requestedBitrate: Int,
+        passthroughAudioFormat: MediaFormat?,
+        stagedAudioFile: File?,
+        stagedAudioStartPtsUs: Long,
+        outputStagingMp4: File,
+    ): PassResult {
+        val extractor = MediaExtractor()
+        var stagedAudioExtractor: MediaExtractor? = null
+        var decoder: MediaCodec? = null
+        var encoder: MediaCodec? = null
+        var encInputSurface: Surface? = null
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+        var eglState: EglSurfaceContext? = null
+        var decoderSurface: Surface? = null
+        var surfaceTexture: SurfaceTexture? = null
+        var textureRenderer: OesTextureRenderer? = null
+        var result: PassResult = PassResult.Failed("硬件转码失败")
+        var passSucceeded = false
+
+        try {
+            extractor.setDataSource(fd)
+            val vFmt = extractor.getTrackFormat(videoTrackIndex)
+            if (isHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                vFmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+            }
+
+            // 若有先行转码好的 AAC-LC 音频 staging 文件，提前打开并读取其真实封装格式
+            var stagedAudioTrackIdx = -1
+            var stagedAudioFormat: MediaFormat? = null
+            if (stagedAudioFile != null && stagedAudioFile.exists()) {
+                val sae = MediaExtractor()
+                stagedAudioExtractor = sae
+                sae.setDataSource(stagedAudioFile.absolutePath)
+                for (i in 0 until sae.trackCount) {
+                    val f = sae.getTrackFormat(i)
+                    if (f.getString(MediaFormat.KEY_MIME).orEmpty().startsWith("audio/")) {
+                        stagedAudioTrackIdx = i
+                        stagedAudioFormat = f
+                        break
+                    }
+                }
+                if (stagedAudioFormat == null) {
+                    return PassResult.Failed("暂存 AAC 音轨无效")
+                }
+            }
+
+            encoder = configureVideoEncoder(
+                encoderChoice = encoderChoice,
+                targetW = targetW,
+                targetH = targetH,
+                targetFps = targetFps,
+                requestedBitrate = requestedBitrate,
+            )
+            encInputSurface = encoder.createInputSurface()
+            encoder.start()
+
+            eglState = EglSurfaceContext(encInputSurface)
+            eglState.makeCurrent()
+            textureRenderer = OesTextureRenderer().apply { init() }
+            surfaceTexture = SurfaceTexture(textureRenderer.textureId)
+            val frameWaiter = SurfaceTextureFrameWaiter(surfaceTexture)
+            decoderSurface = Surface(surfaceTexture)
+
+            decoder = MediaCodec.createDecoderByType(vMime)
+            decoder.configure(vFmt, decoderSurface, null, 0)
+            // API 31+ 按 Android 官方契约在 configure 后立即检查 inputFormat 是否接受了 HDR->SDR 请求
+            if (isHdr) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                    throw HdrToneMappingUnsupportedException()
+                }
+                val acceptedReq = runCatching {
+                    val inFmt = decoder.inputFormat
+                    if (inFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER_REQUEST)) {
+                        inFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST)
+                    } else {
+                        0
+                    }
+                }.getOrDefault(0)
+                if (acceptedReq != MediaFormat.COLOR_TRANSFER_SDR_VIDEO) {
+                    throw HdrToneMappingUnsupportedException()
+                }
+            }
+            decoder.start()
+
+            outputStagingMp4.delete()
+            val activeMuxer = MediaMuxer(outputStagingMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = activeMuxer
+            // 旋转已通过 SurfaceTexture OES 矩阵烘焙进正向像素，muxer 恒写 0 杜绝二次旋转
+            activeMuxer.setOrientationHint(0)
+
+            extractor.selectTrack(videoTrackIndex)
+            val decBufInfo = MediaCodec.BufferInfo()
+            val encBufInfo = MediaCodec.BufferInfo()
+            var muxerVideoTrack = -1
+            var muxerAudioTrack = -1
+            var inputDone = false
+            var decoderDone = false
+            var encoderDone = false
+            var videoSamplesWritten = 0
+            var lastProgressMs = android.os.SystemClock.elapsedRealtime()
+            val frameLimiter = MediaCompressionPolicy.FrameRateLimiter(MediaCompressionPolicy.VIDEO_MAX_FPS)
+            var sdrOutputConfirmed = !isHdr
+
+            fun verifyDecoderOutputColor(outFmt: MediaFormat) {
+                val outTransfer = if (outFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                    outFmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+                } else {
+                    0
+                }
+                // 无论 extractor 是否提前标出 HDR，只要解码器输出 HLG/PQ 一律中止防止产出灰片
+                if (outTransfer == MediaFormat.COLOR_TRANSFER_HLG ||
+                    outTransfer == MediaFormat.COLOR_TRANSFER_ST2084
+                ) {
+                    throw HdrToneMappingUnsupportedException()
+                }
+                // 已知 HDR 视频必须获得解码器明确的 SDR 色彩传输确认（不能把缺失字段 0 当成 SDR）
+                if (isHdr && outTransfer != MediaFormat.COLOR_TRANSFER_SDR_VIDEO) {
+                    throw HdrToneMappingUnsupportedException()
+                }
+                sdrOutputConfirmed = true
+            }
+
+            suspend fun drainEncoderOutput(): Boolean {
+                var progressed = false
+                var draining = true
+                while (draining) {
+                    currentCoroutineContext().ensureActive()
+                    val encStatus = encoder.dequeueOutputBuffer(encBufInfo, TIMEOUT_US)
+                    when {
+                        encStatus == MediaCodec.INFO_TRY_AGAIN_LATER -> draining = false
+                        encStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            progressed = true
+                            val outFmt = encoder.outputFormat
+                            val emittedMime = outFmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                            if (emittedMime.isNotBlank() && !emittedMime.equals(encoderChoice.mime, ignoreCase = true)) {
+                                throw IllegalStateException("编码器输出格式不符：期望 ${encoderChoice.mime}，实际 $emittedMime")
                             }
-                            if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME) != 0) {
-                                codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
+                            if (encoderChoice.isHevc && outFmt.containsKey(MediaFormat.KEY_PROFILE)) {
+                                val emittedProfile = outFmt.getInteger(MediaFormat.KEY_PROFILE)
+                                if (emittedProfile != MediaCodecInfo.CodecProfileLevel.HEVCProfileMain) {
+                                    throw IllegalStateException("HEVC 编码器未输出 8-bit Main Profile（profile=$emittedProfile）")
+                                }
                             }
-                            audioInfo.flags = codecFlags
-                            muxer.writeSampleData(muxerAudioTrack, audioBuf, audioInfo)
+                            if (muxerVideoTrack < 0) {
+                                muxerVideoTrack = activeMuxer.addTrack(outFmt)
+                                val audioMuxFmt = passthroughAudioFormat ?: stagedAudioFormat
+                                if (audioMuxFmt != null) {
+                                    muxerAudioTrack = activeMuxer.addTrack(audioMuxFmt)
+                                }
+                                activeMuxer.start()
+                                muxerStarted = true
+                            }
+                        }
+                        encStatus >= 0 -> {
+                            progressed = true
+                            val encodedBuf = encoder.getOutputBuffer(encStatus)
+                            if (encodedBuf != null && (encBufInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && encBufInfo.size > 0 && muxerStarted) {
+                                encodedBuf.position(encBufInfo.offset)
+                                encodedBuf.limit(encBufInfo.offset + encBufInfo.size)
+                                activeMuxer.writeSampleData(muxerVideoTrack, encodedBuf, encBufInfo)
+                                videoSamplesWritten++
+                            }
+                            val isEos = (encBufInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                            encoder.releaseOutputBuffer(encStatus, false)
+                            if (isEos) {
+                                encoderDone = true
+                                draining = false
+                            }
+                        }
+                    }
+                }
+                return progressed
+            }
+
+            while (!encoderDone) {
+                currentCoroutineContext().ensureActive()
+                var madeProgress = false
+
+                if (drainEncoderOutput()) madeProgress = true
+                if (encoderDone) break
+
+                if (!inputDone) {
+                    val inIdx = decoder.dequeueInputBuffer(TIMEOUT_US)
+                    if (inIdx >= 0) {
+                        madeProgress = true
+                        val buf = decoder.getInputBuffer(inIdx)!!
+                        val sampleSize = extractor.readSampleData(buf, 0)
+                        if (sampleSize < 0) {
+                            decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            decoder.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
                             extractor.advance()
                         }
                     }
-
-                    if (!muxerStarted) {
-                        outputMp4.delete()
-                        return@withLock VideoTranscodeOutcome.Failed("视频编码器未产出有效轨道")
-                    }
-                    muxer.stop()
-                    muxerStarted = false
-
-                    val outLen = outputMp4.length()
-                    if (outLen !in 1..VideoTranscodePolicy.HARD_MAX_BYTES) {
-                        outputMp4.delete()
-                        return@withLock VideoTranscodeOutcome.Failed("转码后视频体积仍超过 80 MB 上限")
-                    }
-                    VideoTranscodeOutcome.Transcoded
-                } catch (e: CancellationException) {
-                    outputMp4.delete()
-                    throw e
-                } catch (t: Throwable) {
-                    outputMp4.delete()
-                    VideoTranscodeOutcome.Failed(t.message ?: "硬件转码失败")
-                } finally {
-                    runCatching { decoder?.stop() }
-                    runCatching { decoder?.release() }
-                    runCatching { encoder?.stop() }
-                    runCatching { encoder?.release() }
-                    runCatching { if (muxerStarted) muxer?.stop() }
-                    runCatching { muxer?.release() }
-                    runCatching { extractor.release() }
-                    runCatching { decoderSurface?.release() }
-                    runCatching { surfaceTexture?.release() }
-                    runCatching { textureRenderer?.release() }
-                    runCatching { eglState?.release() }
-                    runCatching { encInputSurface?.release() }
                 }
+
+                if (!decoderDone) {
+                    val decStatus = decoder.dequeueOutputBuffer(decBufInfo, TIMEOUT_US)
+                    when {
+                        decStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            madeProgress = true
+                            verifyDecoderOutputColor(decoder.outputFormat)
+                        }
+                        decStatus >= 0 -> {
+                            madeProgress = true
+                            val isEos = (decBufInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                            if (decBufInfo.size > 0 && !sdrOutputConfirmed) {
+                                verifyDecoderOutputColor(decoder.outputFormat)
+                            }
+                            val doRender = decBufInfo.size > 0 && frameLimiter.shouldKeepFrame(decBufInfo.presentationTimeUs)
+                            decoder.releaseOutputBuffer(decStatus, doRender)
+                            if (doRender) {
+                                if (!frameWaiter.awaitNewFrame(2_500L)) {
+                                    throw IllegalStateException("视频解码帧等待超时")
+                                }
+                                surfaceTexture.updateTexImage()
+                                textureRenderer.drawFrame(surfaceTexture, targetW, targetH)
+                                eglState.setPresentationTime(decBufInfo.presentationTimeUs * 1_000L)
+                                eglState.swapBuffers()
+                            }
+                            if (isEos) {
+                                encoder.signalEndOfInputStream()
+                                decoderDone = true
+                            }
+                        }
+                    }
+                }
+
+                if (drainEncoderOutput()) madeProgress = true
+
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                if (madeProgress) {
+                    lastProgressMs = nowMs
+                } else if (nowMs - lastProgressMs > 15_000L) {
+                    throw IllegalStateException("视频转码长时间无进展，已中止")
+                }
+            }
+
+            // 音轨封装：标准 AAC-LC 直接拷贝原轨；非 AAC 音轨从已验证的 staging AAC-LC 文件拷贝并还原原始起始时间戳偏移
+            if (muxerStarted && muxerAudioTrack >= 0) {
+                val audioBuf = ByteBuffer.allocateDirect(256 * 1024)
+                val audioInfo = MediaCodec.BufferInfo()
+                val isFromStagedAudio: Boolean
+                val activeAudioExtractor = if (passthroughAudioFormat != null && audioTrackIndex >= 0) {
+                    isFromStagedAudio = false
+                    extractor.unselectTrack(videoTrackIndex)
+                    extractor.selectTrack(audioTrackIndex)
+                    extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                    extractor
+                } else if (stagedAudioExtractor != null && stagedAudioTrackIdx >= 0) {
+                    isFromStagedAudio = true
+                    stagedAudioExtractor.selectTrack(stagedAudioTrackIdx)
+                    stagedAudioExtractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                    stagedAudioExtractor
+                } else {
+                    isFromStagedAudio = false
+                    null
+                }
+                if (activeAudioExtractor != null) {
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val sz = activeAudioExtractor.readSampleData(audioBuf, 0)
+                        if (sz < 0) break
+                        audioInfo.offset = 0
+                        audioInfo.size = sz
+                        val rawSampleTime = activeAudioExtractor.sampleTime
+                        audioInfo.presentationTimeUs = if (isFromStagedAudio) {
+                            (rawSampleTime + stagedAudioStartPtsUs).coerceAtLeast(0L)
+                        } else {
+                            rawSampleTime
+                        }
+                        val sampleFlags = activeAudioExtractor.sampleFlags
+                        var codecFlags = 0
+                        if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                            codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+                        }
+                        if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME) != 0) {
+                            codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
+                        }
+                        audioInfo.flags = codecFlags
+                        muxer.writeSampleData(muxerAudioTrack, audioBuf, audioInfo)
+                        activeAudioExtractor.advance()
+                    }
+                }
+            }
+
+            if (!muxerStarted || videoSamplesWritten <= 0) {
+                result = PassResult.Failed("视频编码器未产出有效帧")
+                return result
+            }
+            muxer.stop()
+            muxerStarted = false
+            muxer.release()
+            muxer = null
+
+            val outLen = outputStagingMp4.length()
+            result = when {
+                outLen <= 0L -> PassResult.Failed("转码产物为空")
+                outLen > MediaCompressionPolicy.VIDEO_HARD_MAX_BYTES -> PassResult.Oversized(outLen)
+                else -> {
+                    passSucceeded = true
+                    PassResult.Success
+                }
+            }
+            return result
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: HdrToneMappingUnsupportedException) {
+            result = PassResult.HdrUnsupported
+            return result
+        } catch (t: Throwable) {
+            result = PassResult.Failed(t.message ?: "硬件转码失败")
+            return result
+        } finally {
+            runCatching { decoder?.stop() }
+            runCatching { decoder?.release() }
+            runCatching { encoder?.stop() }
+            runCatching { encoder?.release() }
+            runCatching { if (muxerStarted) muxer?.stop() }
+            runCatching { muxer?.release() }
+            runCatching { stagedAudioExtractor?.release() }
+            runCatching { extractor.release() }
+            runCatching { decoderSurface?.release() }
+            runCatching { surfaceTexture?.release() }
+            runCatching { textureRenderer?.release() }
+            runCatching { eglState?.release() }
+            runCatching { encInputSurface?.release() }
+            // 在 muxer 完全释放后再清理失败/取消的临时文件，确保文件句柄已关闭
+            if (!passSucceeded) {
+                runCatching { outputStagingMp4.delete() }
+            }
+        }
+    }
+
+    /**
+     * 将多声道 16-bit 小端交错 PCM 下混为立体声（逐帧取平均并钳位到 Short 范围），绝不直接截取或错位字节。
+     */
+    private fun downmixInterleavedPcm16ToStereo(src: ByteArray, srcChannels: Int): ByteArray {
+        val srcFrameBytes = srcChannels * 2
+        val frameCount = src.size / srcFrameBytes
+        if (frameCount <= 0) return ByteArray(0)
+        val out = ByteArray(frameCount * 4)
+        val inBuf = ByteBuffer.wrap(src).order(ByteOrder.LITTLE_ENDIAN)
+        val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        for (f in 0 until frameCount) {
+            val base = f * srcFrameBytes
+            var leftAcc = 0
+            var rightAcc = 0
+            var leftCount = 0
+            var rightCount = 0
+            for (ch in 0 until srcChannels) {
+                val sample = inBuf.getShort(base + ch * 2).toInt()
+                when {
+                    // 常见 5.1 / 7.1 布局：ch0=FL, ch1=FR, ch2=FC(同时混入左右), ch3=LFE(略减权重), 其余偶左奇右
+                    srcChannels >= 6 && ch == 2 -> {
+                        leftAcc += (sample * 7) / 10
+                        rightAcc += (sample * 7) / 10
+                        leftCount++
+                        rightCount++
+                    }
+                    srcChannels >= 6 && ch == 3 -> {
+                        // 跳过纯低频 LFE 避免失真削波
+                    }
+                    ch % 2 == 0 -> {
+                        leftAcc += sample
+                        leftCount++
+                    }
+                    else -> {
+                        rightAcc += sample
+                        rightCount++
+                    }
+                }
+            }
+            val l = (if (leftCount > 0) leftAcc / leftCount else 0).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            val r = (if (rightCount > 0) rightAcc / rightCount else l).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            outBuf.putShort(l.toShort())
+            outBuf.putShort(r.toShort())
+        }
+        return out
+    }
+
+    /**
+     * 将非 AAC 音轨独立流式转码为标准 AAC-LC 临时 .m4a：
+     * - 先解码取得解码器真实输出的 sampleRate / channelCount / pcmEncoding，再配置 AAC 编码器；
+     * - 严格校验 PCM_16BIT 与中途格式不变，超双声道显式下混立体声，只喂完整 PCM 帧；
+     * - 使用 AAC 编码器真实 INFO_OUTPUT_FORMAT_CHANGED 产出的 MediaFormat 添加 MediaMuxer 轨道，至少写出 1 帧才判成功。
+     */
+    private suspend fun transcodeAudioTrackToTempM4a(
+        fd: java.io.FileDescriptor,
+        audioTrackIndex: Int,
+        outputM4a: File,
+    ): TranscodedAudioStaging? {
+        val audioExtractor = MediaExtractor()
+        var audioDec: MediaCodec? = null
+        var audioEnc: MediaCodec? = null
+        var audioMuxer: MediaMuxer? = null
+        var audioMuxerStarted = false
+        var success = false
+        var configuredBitrateBps = MediaCompressionPolicy.VIDEO_DEFAULT_AUDIO_STEREO_BPS
+
+        try {
+            audioExtractor.setDataSource(fd)
+            val srcAudioFormat = audioExtractor.getTrackFormat(audioTrackIndex)
+            val srcMime = srcAudioFormat.getString(MediaFormat.KEY_MIME).orEmpty()
+            if (srcMime.isBlank()) return null
+            audioExtractor.selectTrack(audioTrackIndex)
+
+            audioDec = MediaCodec.createDecoderByType(srcMime)
+            audioDec.configure(srcAudioFormat, null, null, 0)
+            audioDec.start()
+
+            outputM4a.delete()
+            audioMuxer = MediaMuxer(outputM4a.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+
+            val decInfo = MediaCodec.BufferInfo()
+            val encInfo = MediaCodec.BufferInfo()
+            var extDone = false
+            var decDone = false
+            var encDone = false
+
+            var configuredSampleRate = 0
+            var configuredDecChannels = 0
+            var configuredOutChannels = 0
+            var configuredPcmEncoding = AudioFormat.ENCODING_PCM_16BIT
+            var muxerTrack = -1
+            var aacSamplesWritten = 0
+            var firstAacSamplePtsUs = Long.MIN_VALUE
+
+            var pendingPcm: ByteArray? = null
+            var pendingPcmOffset = 0
+            var pendingPcmPtsUs = 0L
+            var pendingPcmEos = false
+            var lastProgressMs = android.os.SystemClock.elapsedRealtime()
+
+            fun ensureAudioEncoderConfigured(decOutFmt: MediaFormat): Boolean {
+                val sr = if (decOutFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                    decOutFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                } else if (srcAudioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                    srcAudioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                } else {
+                    0
+                }
+                val ch = if (decOutFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                    decOutFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                } else if (srcAudioFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                    srcAudioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                } else {
+                    0
+                }
+                val pcmEnc = if (decOutFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                    decOutFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                } else {
+                    AudioFormat.ENCODING_PCM_16BIT
+                }
+                // 仅接受标准 16-bit PCM，拒绝浮点或 8-bit 字节错解
+                if (sr <= 0 || ch <= 0 || pcmEnc != AudioFormat.ENCODING_PCM_16BIT) return false
+
+                if (audioEnc != null) {
+                    // 拒绝流中途不兼容的采样率/声道/位深变化
+                    return sr == configuredSampleRate && ch == configuredDecChannels && pcmEnc == configuredPcmEncoding
+                }
+
+                configuredSampleRate = sr
+                configuredDecChannels = ch
+                configuredOutChannels = if (ch <= 1) 1 else 2
+                configuredPcmEncoding = pcmEnc
+                configuredBitrateBps = MediaCompressionPolicy.targetAudioBitrateBps(configuredOutChannels).toLong()
+
+                val aacEncFmt = MediaFormat.createAudioFormat(
+                    MediaFormat.MIMETYPE_AUDIO_AAC,
+                    configuredSampleRate,
+                    configuredOutChannels,
+                ).apply {
+                    setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                    setInteger(MediaFormat.KEY_BIT_RATE, configuredBitrateBps.toInt())
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 64 * 1024)
+                }
+                val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+                enc.configure(aacEncFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                enc.start()
+                audioEnc = enc
+                return true
+            }
+
+            while (!encDone) {
+                currentCoroutineContext().ensureActive()
+                var progressed = false
+
+                // 1. Feed extractor -> audio decoder
+                if (!extDone) {
+                    val inIdx = audioDec.dequeueInputBuffer(TIMEOUT_US)
+                    if (inIdx >= 0) {
+                        progressed = true
+                        val inBuf = audioDec.getInputBuffer(inIdx)!!
+                        val sz = audioExtractor.readSampleData(inBuf, 0)
+                        if (sz < 0) {
+                            audioDec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            extDone = true
+                        } else {
+                            audioDec.queueInputBuffer(inIdx, 0, sz, audioExtractor.sampleTime, 0)
+                            audioExtractor.advance()
+                        }
+                    }
+                }
+
+                // 2. Drain audio decoder -> verify real output format -> prepare aligned PCM
+                if (!decDone && pendingPcm == null) {
+                    val outIdx = audioDec.dequeueOutputBuffer(decInfo, TIMEOUT_US)
+                    when {
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            progressed = true
+                            if (!ensureAudioEncoderConfigured(audioDec.outputFormat)) return null
+                        }
+                        outIdx >= 0 -> {
+                            progressed = true
+                            val isEos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                            if (decInfo.size > 0) {
+                                if (!ensureAudioEncoderConfigured(audioDec.outputFormat)) {
+                                    audioDec.releaseOutputBuffer(outIdx, false)
+                                    return null
+                                }
+                                val outBuf = audioDec.getOutputBuffer(outIdx)
+                                if (outBuf != null) {
+                                    outBuf.position(decInfo.offset)
+                                    outBuf.limit(decInfo.offset + decInfo.size)
+                                    val rawPcm = ByteArray(decInfo.size)
+                                    outBuf.get(rawPcm)
+                                    val alignedPcm = if (configuredDecChannels > 2) {
+                                        downmixInterleavedPcm16ToStereo(rawPcm, configuredDecChannels)
+                                    } else {
+                                        val frameBytes = configuredOutChannels * 2
+                                        val validBytes = (rawPcm.size / frameBytes) * frameBytes
+                                        if (validBytes == rawPcm.size) rawPcm else rawPcm.copyOf(validBytes)
+                                    }
+                                    pendingPcm = alignedPcm
+                                    pendingPcmOffset = 0
+                                    pendingPcmPtsUs = decInfo.presentationTimeUs
+                                    pendingPcmEos = isEos
+                                }
+                            } else if (isEos) {
+                                if (audioEnc == null) {
+                                    // 整个音轨无任何有效解码 PCM 样本，直接失败防空音轨
+                                    audioDec.releaseOutputBuffer(outIdx, false)
+                                    return null
+                                }
+                                pendingPcm = ByteArray(0)
+                                pendingPcmOffset = 0
+                                pendingPcmPtsUs = decInfo.presentationTimeUs
+                                pendingPcmEos = true
+                            }
+                            audioDec.releaseOutputBuffer(outIdx, false)
+                            if (isEos) decDone = true
+                        }
+                    }
+                }
+
+                // 3. Feed whole PCM frames -> AAC encoder
+                val enc = audioEnc
+                val pcm = pendingPcm
+                if (enc != null && pcm != null) {
+                    val encInIdx = enc.dequeueInputBuffer(TIMEOUT_US)
+                    if (encInIdx >= 0) {
+                        progressed = true
+                        val encInBuf = enc.getInputBuffer(encInIdx)!!
+                        encInBuf.clear()
+                        val remaining = pcm.size - pendingPcmOffset
+                        val frameBytes = (configuredOutChannels * 2).coerceAtLeast(2)
+                        if (remaining < frameBytes) {
+                            enc.queueInputBuffer(
+                                encInIdx,
+                                0,
+                                0,
+                                pendingPcmPtsUs,
+                                if (pendingPcmEos) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0,
+                            )
+                            pendingPcm = null
+                        } else {
+                            val maxAligned = (minOf(remaining, encInBuf.capacity()) / frameBytes) * frameBytes
+                            val chunk = maxAligned.coerceAtLeast(frameBytes)
+                            encInBuf.put(pcm, pendingPcmOffset, chunk)
+                            val chunkPtsUs = pendingPcmPtsUs +
+                                ((pendingPcmOffset.toLong() / frameBytes.toLong()) * 1_000_000L / configuredSampleRate.coerceAtLeast(1))
+                            pendingPcmOffset += chunk
+                            val noMoreWholeFrames = (pcm.size - pendingPcmOffset) < frameBytes
+                            val isLastChunkEos = noMoreWholeFrames && pendingPcmEos
+                            enc.queueInputBuffer(
+                                encInIdx,
+                                0,
+                                chunk,
+                                chunkPtsUs,
+                                if (isLastChunkEos) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0,
+                            )
+                            if (noMoreWholeFrames) {
+                                pendingPcm = null
+                            }
+                        }
+                    }
+                }
+
+                // 4. Drain AAC encoder -> real outputFormat -> MediaMuxer
+                if (enc != null) {
+                    var draining = true
+                    while (draining) {
+                        val encOutIdx = enc.dequeueOutputBuffer(encInfo, TIMEOUT_US)
+                        when {
+                            encOutIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> draining = false
+                            encOutIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                progressed = true
+                                if (muxerTrack < 0) {
+                                    muxerTrack = audioMuxer.addTrack(enc.outputFormat)
+                                    audioMuxer.start()
+                                    audioMuxerStarted = true
+                                }
+                            }
+                            encOutIdx >= 0 -> {
+                                progressed = true
+                                val outBuf = enc.getOutputBuffer(encOutIdx)
+                                if (outBuf != null && (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && encInfo.size > 0 && audioMuxerStarted) {
+                                    outBuf.position(encInfo.offset)
+                                    outBuf.limit(encInfo.offset + encInfo.size)
+                                    if (firstAacSamplePtsUs == Long.MIN_VALUE) {
+                                        firstAacSamplePtsUs = encInfo.presentationTimeUs.coerceAtLeast(0L)
+                                    }
+                                    audioMuxer.writeSampleData(muxerTrack, outBuf, encInfo)
+                                    aacSamplesWritten++
+                                }
+                                val isEos = (encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                                enc.releaseOutputBuffer(encOutIdx, false)
+                                if (isEos) {
+                                    encDone = true
+                                    draining = false
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                if (progressed) {
+                    lastProgressMs = nowMs
+                } else if (nowMs - lastProgressMs > 15_000L) {
+                    return null
+                }
+            }
+
+            if (!audioMuxerStarted || aacSamplesWritten <= 0) return null
+            audioMuxer.stop()
+            audioMuxerStarted = false
+            audioMuxer.release()
+            audioMuxer = null
+
+            if (!outputM4a.exists() || outputM4a.length() <= 0L) return null
+            success = true
+            val startOffsetUs = if (firstAacSamplePtsUs == Long.MIN_VALUE) 0L else firstAacSamplePtsUs
+            return TranscodedAudioStaging(
+                file = outputM4a,
+                bitrateBps = configuredBitrateBps,
+                startPtsUs = startOffsetUs,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return null
+        } finally {
+            runCatching { audioDec?.stop() }
+            runCatching { audioDec?.release() }
+            runCatching { audioEnc?.stop() }
+            runCatching { audioEnc?.release() }
+            runCatching { if (audioMuxerStarted) audioMuxer?.stop() }
+            runCatching { audioMuxer?.release() }
+            runCatching { audioExtractor.release() }
+            if (!success) {
+                runCatching { outputM4a.delete() }
             }
         }
     }

@@ -129,6 +129,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -169,7 +170,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil3.compose.AsyncImage
+import coil3.memory.MemoryCache
+import coil3.request.CachePolicy
 import coil3.request.ImageRequest
+import coil3.size.Size as CoilSize
 import com.family.babygrowth.AppContainer
 import com.family.babygrowth.data.FamilyRole
 import com.family.babygrowth.data.Formatters
@@ -612,10 +616,16 @@ private fun ZoomablePhotoPage(
     onZoomedChanged: (Boolean) -> Unit,
     onSingleTap: () -> Unit,
 ) {
+    val context = LocalContext.current
     val file = remember(item.path) {
         photoStore.fileOfOrNull(item.path)?.takeIf { it.exists() && it.isFile && it.length() > 0L }
     }
     var loadFailed by remember(item.identity) { mutableStateOf(false) }
+    var baseLoaded by remember(item.identity) { mutableStateOf(false) }
+    var baseMemoryCacheKey by remember(item.identity) { mutableStateOf<MemoryCache.Key?>(null) }
+    var basePainter by remember(item.identity) { mutableStateOf<Painter?>(null) }
+    var loadFullRes by remember(item.identity) { mutableStateOf(false) }
+    var fullResFailed by remember(item.identity) { mutableStateOf(false) }
     var imageIntrinsicSize by remember(item.identity) { mutableStateOf(Size.Zero) }
     var scale by remember(item.identity) { mutableFloatStateOf(1f) }
     var offset by remember(item.identity) { mutableStateOf(Offset.Zero) }
@@ -646,9 +656,15 @@ private fun ZoomablePhotoPage(
     }
 
     LaunchedEffect(isCurrentPage) {
-        if (!isCurrentPage && scale != 1f) {
-            scale = 1f
-            offset = Offset.Zero
+        if (!isCurrentPage) {
+            if (scale != 1f) {
+                scale = 1f
+                offset = Offset.Zero
+            }
+            // 滑离当前页后释放 4K 原图解码缓冲，避免多页同时驻留高分辨率位图
+            if (loadFullRes) {
+                loadFullRes = false
+            }
         }
     }
 
@@ -689,6 +705,15 @@ private fun ZoomablePhotoPage(
         if (!transformableState.isTransformInProgress && scale < 1.03f && scale != 1f) {
             scale = 1f
             offset = Offset.Zero
+        }
+    }
+
+    // 仅在基础屏幕图加载成功后再按需升级 4K 原图；回到 1x 且手势结束后释放 4K 位图缓冲
+    LaunchedEffect(scale, isCurrentPage, baseLoaded, loadFailed, fullResFailed, transformableState.isTransformInProgress) {
+        if (isCurrentPage && baseLoaded && !loadFailed && !fullResFailed && scale > 1.25f && !loadFullRes) {
+            loadFullRes = true
+        } else if (loadFullRes && !transformableState.isTransformInProgress && scale <= 1.01f) {
+            loadFullRes = false
         }
     }
 
@@ -738,20 +763,45 @@ private fun ZoomablePhotoPage(
                 )
             }
         } else {
+            val imageRequest = remember(file, loadFullRes, baseMemoryCacheKey) {
+                ImageRequest.Builder(context)
+                    .data(file)
+                    .apply {
+                        if (loadFullRes) {
+                            size(CoilSize(PhotoStore.MAX_IMPORT_EDGE_PX, PhotoStore.MAX_IMPORT_EDGE_PX))
+                            // 复用已加载的屏幕尺寸缓存作占位图，避免切换原图时闪烁，且不把 4K 位图写入全局内存缓存挤占缩略图
+                            placeholderMemoryCacheKey(baseMemoryCacheKey)
+                            memoryCachePolicy(CachePolicy.READ_ONLY)
+                        }
+                    }
+                    .build()
+            }
             AsyncImage(
-                model = file,
+                model = imageRequest,
+                placeholder = if (loadFullRes) basePainter else null,
                 contentDescription = item.caption,
                 contentScale = ContentScale.Fit,
                 onSuccess = { state ->
+                    if (!loadFullRes) {
+                        baseLoaded = true
+                        baseMemoryCacheKey = state.result.memoryCacheKey
+                        basePainter = state.painter
+                    }
                     val sz = state.painter.intrinsicSize
                     if (sz.isSpecified && sz.width > 0f && sz.height > 0f) {
                         imageIntrinsicSize = sz
                     }
                 },
                 onError = {
-                    loadFailed = true
-                    scale = 1f
-                    offset = Offset.Zero
+                    if (loadFullRes) {
+                        // 原图升级失败时始终回退到基础屏幕图，绝不误判整张图不可用
+                        fullResFailed = true
+                        loadFullRes = false
+                    } else {
+                        loadFailed = true
+                        scale = 1f
+                        offset = Offset.Zero
+                    }
                 },
                 modifier = Modifier
                     .fillMaxSize()
