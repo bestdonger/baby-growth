@@ -591,10 +591,64 @@ class AppUpdateManager(
     private fun createProber(repo: String): GitHubUpdateProber =
         GitHubUpdateProber(
             repo = repo,
+            builtInProxies = ProxySpeedRanking.rankProxies(
+                builtInProxies = GitHubUpdatePolicy.BUILT_IN_PROXIES,
+                stats = prefs.updateProxySpeedStats(),
+            ),
             json = json,
             verifyManifest = ::verifySignedManifest,
             fetchText = ::fetchAnonymousText,
         )
+
+    private fun recordProxySuccess(prefix: String, measuredSpeedBps: Long, myAttempt: Long) {
+        synchronized(stateLock) {
+            if (!isAttemptCurrentAndUncancelled(myAttempt)) return
+            val now = System.currentTimeMillis()
+            val updated = ProxySpeedRanking.recordSuccess(
+                existing = prefs.updateProxySpeedStats(),
+                rawPrefix = prefix,
+                measuredSpeedBps = measuredSpeedBps,
+                nowMs = now,
+            )
+            prefs.setUpdateProxySpeedStats(updated)
+            if (measuredSpeedBps >= GitHubUpdatePolicy.MIN_ACCEPTABLE_SPEED_BPS) {
+                prefs.setLastWorkingUpdateProxy(prefix)
+            }
+        }
+    }
+
+    private fun recordProxyLowSpeed(prefix: String, measuredSpeedBps: Long, myAttempt: Long) {
+        synchronized(stateLock) {
+            if (!isAttemptCurrentAndUncancelled(myAttempt)) return
+            val now = System.currentTimeMillis()
+            val updated = ProxySpeedRanking.recordLowSpeed(
+                existing = prefs.updateProxySpeedStats(),
+                rawPrefix = prefix,
+                measuredSpeedBps = measuredSpeedBps,
+                nowMs = now,
+            )
+            prefs.setUpdateProxySpeedStats(updated)
+            if (prefs.lastWorkingUpdateProxy() == prefix) {
+                prefs.setLastWorkingUpdateProxy(null)
+            }
+        }
+    }
+
+    private fun recordProxyFailure(prefix: String, myAttempt: Long) {
+        synchronized(stateLock) {
+            if (!isAttemptCurrentAndUncancelled(myAttempt)) return
+            val now = System.currentTimeMillis()
+            val updated = ProxySpeedRanking.recordFailure(
+                existing = prefs.updateProxySpeedStats(),
+                rawPrefix = prefix,
+                nowMs = now,
+            )
+            prefs.setUpdateProxySpeedStats(updated)
+            if (prefs.lastWorkingUpdateProxy() == prefix) {
+                prefs.setLastWorkingUpdateProxy(null)
+            }
+        }
+    }
 
     private suspend fun fetchAnonymousText(url: String, timeoutMs: Long): String? {
         val probeClient = client.newBuilder()
@@ -866,8 +920,17 @@ class AppUpdateManager(
 
     private class LowSpeedRouteException(
         val measuredSpeedBps: Long,
+        val bytesReceived: Long = 0L,
+        val transferElapsedMs: Long = 0L,
         cause: Throwable? = null,
-    ) : IOException("当前线路速度过慢（<150 KB/s），自动切换下一加速线路", cause)
+    ) : IOException("当前线路持续 3 秒低于 100 KB/s，自动切换下一加速线路", cause) {
+        val observedThroughputBps: Long
+            get() = if (bytesReceived > 0L && transferElapsedMs > 0L) {
+                (bytesReceived * 1_000L) / transferElapsedMs
+            } else {
+                measuredSpeedBps.coerceAtLeast(0L)
+            }
+    }
 
     private fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
 
@@ -879,7 +942,7 @@ class AppUpdateManager(
         myAttempt: Long,
         enforceMinSpeed: Boolean,
         silent: Boolean,
-    ) {
+    ): Long {
         if (!isAttemptCurrentAndUncancelled(myAttempt)) throw CancellationException("下载已取消")
         stagingApk.delete()
         if (!silent) {
@@ -906,29 +969,33 @@ class AppUpdateManager(
         }
 
         val requestStartMs = monotonicNowMs()
+        val headersReceived = AtomicBoolean(false)
         val streamStartMs = AtomicLong(0L)
+        val transferEndMs = AtomicLong(0L)
         val totalBytesAtomic = AtomicLong(manifest.sizeBytes)
         val downloadedAtomic = AtomicLong(0L)
         val currentSpeedAtomic = AtomicLong(0L)
         val abortedForSlowSpeed = AtomicBoolean(false)
+        val abortedForHeaderTimeout = AtomicBoolean(false)
 
         try {
             coroutineScope {
                 val watchdogJob = if (enforceMinSpeed) {
                     launch {
                         val samples = ArrayDeque<Pair<Long, Long>>()
+                        val lowSpeedTracker = SustainedLowSpeedTracker()
                         while (true) {
                             delay(500L)
                             if (!isAttemptCurrentAndUncancelled(myAttempt)) break
                             val now = monotonicNowMs()
-                            val sStart = streamStartMs.get()
-                            if (sStart == 0L) {
+                            if (!headersReceived.get()) {
                                 if (now - requestStartMs > GitHubUpdatePolicy.HEADER_DEADLINE_MS) {
-                                    abortedForSlowSpeed.set(true)
+                                    abortedForHeaderTimeout.set(true)
                                     call.cancel()
                                     break
                                 }
                             } else {
+                                val sStart = streamStartMs.get()
                                 if (samples.isEmpty()) {
                                     samples.addLast(sStart to 0L)
                                 }
@@ -938,7 +1005,9 @@ class AppUpdateManager(
                                 while (samples.size > 2 && samples.first().first < pruneBefore) {
                                     samples.removeFirst()
                                 }
-                                val speedBps = DownloadSpeedEvaluator.evaluateWindowSpeedBps(samples, now) ?: 0L
+                                val elapsed = (now - sStart).coerceAtLeast(0L)
+                                val windowSpeed = DownloadSpeedEvaluator.evaluateWindowSpeedBps(samples, now)
+                                val speedBps = windowSpeed ?: 0L
                                 currentSpeedAtomic.set(speedBps)
                                 if (!silent) {
                                     synchronized(stateLock) {
@@ -953,7 +1022,13 @@ class AppUpdateManager(
                                         }
                                     }
                                 }
-                                if (DownloadSpeedEvaluator.isTooSlow(samples, now)) {
+                                val fullWindowSpeed = if (elapsed >= GitHubUpdatePolicy.SPEED_WINDOW_MS) windowSpeed else null
+                                if (lowSpeedTracker.onSample(
+                                        elapsedSinceStreamStartMs = elapsed,
+                                        windowSpeedBps = fullWindowSpeed,
+                                        nowMs = now,
+                                    )
+                                ) {
                                     abortedForSlowSpeed.set(true)
                                     call.cancel()
                                     break
@@ -974,7 +1049,13 @@ class AppUpdateManager(
                             }
 
                             override fun onResponse(call: Call, response: Response) {
-                                if (cont.isActive) cont.resume(response) else response.close()
+                                if (cont.isActive) {
+                                    streamStartMs.compareAndSet(0L, monotonicNowMs())
+                                    headersReceived.set(true)
+                                    cont.resume(response) { _, res, _ -> res.close() }
+                                } else {
+                                    response.close()
+                                }
                             }
                         })
                     }
@@ -989,7 +1070,8 @@ class AppUpdateManager(
                         }
                         val total = declaredLen.takeIf { it > 0L } ?: manifest.sizeBytes
                         totalBytesAtomic.set(total)
-                        streamStartMs.set(monotonicNowMs())
+                        streamStartMs.compareAndSet(0L, monotonicNowMs())
+                        headersReceived.set(true)
 
                         var downloaded = 0L
                         var lastEmit = 0L
@@ -1035,6 +1117,7 @@ class AppUpdateManager(
                                     }
                                 }
                                 out.flush()
+                                transferEndMs.set(monotonicNowMs())
                             }
                         }
                     }
@@ -1042,8 +1125,21 @@ class AppUpdateManager(
                     if (!isAttemptCurrentAndUncancelled(myAttempt)) {
                         throw CancellationException("下载已取消")
                     }
+                    if (abortedForHeaderTimeout.get()) {
+                        throw IOException("当前线路响应超时，自动切换下一加速线路", e)
+                    }
                     if (abortedForSlowSpeed.get()) {
-                        throw LowSpeedRouteException(currentSpeedAtomic.get(), e)
+                        val elapsed = if (headersReceived.get()) {
+                            (monotonicNowMs() - streamStartMs.get()).coerceAtLeast(1L)
+                        } else {
+                            0L
+                        }
+                        throw LowSpeedRouteException(
+                            measuredSpeedBps = currentSpeedAtomic.get(),
+                            bytesReceived = downloadedAtomic.get(),
+                            transferElapsedMs = elapsed,
+                            cause = e,
+                        )
                     }
                     throw e
                 } finally {
@@ -1051,9 +1147,25 @@ class AppUpdateManager(
                 }
             }
 
+            currentCoroutineContext().ensureActive()
+            if (!isAttemptCurrentAndUncancelled(myAttempt)) {
+                throw CancellationException("下载已取消")
+            }
             val actualSha = runCatching { S3SigV4.sha256Hex(stagingApk) }.getOrDefault("")
+            currentCoroutineContext().ensureActive()
+            if (!isAttemptCurrentAndUncancelled(myAttempt)) {
+                throw CancellationException("下载已取消")
+            }
             if (!actualSha.equals(manifest.sha256.trim(), ignoreCase = true)) {
                 throw IOException("当前线路返回安装包校验不匹配，切换下一线路")
+            }
+            val totalDownloaded = downloadedAtomic.get()
+            val endMs = transferEndMs.get().takeIf { it > 0L } ?: monotonicNowMs()
+            val elapsedMs = if (headersReceived.get()) (endMs - streamStartMs.get()).coerceAtLeast(1L) else 1L
+            return if (totalDownloaded > 0L) {
+                (totalDownloaded * 1_000L) / elapsedMs
+            } else {
+                currentSpeedAtomic.get()
             }
         } finally {
             cancelHandle?.dispose()
@@ -1100,41 +1212,54 @@ class AppUpdateManager(
                     preferred = activeRoute,
                     cachedProxy = prefs.lastWorkingUpdateProxy(),
                     extraProxies = lastDiscoveredProxies,
+                    speedStats = prefs.updateProxySpeedStats(),
                 ).filterIsInstance<GitHubRoute.Proxy>()
                 var lastDownloadError: Throwable? = null
                 var downloadedOk = false
                 var bestSlowProxy: Pair<GitHubRoute.Proxy, Long>? = null
                 val triedProxyPrefixes = LinkedHashSet<String>()
 
-                fun recordSlowProxy(route: GitHubRoute.Proxy, speedBps: Long) {
-                    if (speedBps > 0L && (bestSlowProxy == null || speedBps > bestSlowProxy!!.second)) {
-                        bestSlowProxy = route to speedBps
+                fun recordSlowProxy(route: GitHubRoute.Proxy, e: LowSpeedRouteException) {
+                    val observedBps = e.observedThroughputBps
+                    if ((e.bytesReceived > 0L || observedBps > 0L) &&
+                        (bestSlowProxy == null || observedBps > bestSlowProxy!!.second)
+                    ) {
+                        bestSlowProxy = route to observedBps
                     }
                 }
 
-                // 1. 优先依次尝试全部已知 Proxy（均开启 >=150 KB/s 低速自动切换监控）
+                // 1. 按实测速度排名依次尝试全部已知 Proxy（开启持续 3s < 100 KB/s 低速自动切换监控）
                 for (route in proxyRoutes) {
                     triedProxyPrefixes.add(route.prefix)
                     try {
-                        tryDownloadRoute(githubRepo, route, manifest, stagingApk, myAttempt, enforceMinSpeed = true, silent = silent)
+                        val measuredBps = tryDownloadRoute(
+                            githubRepo,
+                            route,
+                            manifest,
+                            stagingApk,
+                            myAttempt,
+                            enforceMinSpeed = true,
+                            silent = silent,
+                        )
                         activeRoute = route
-                        prefs.setLastWorkingUpdateProxy(route.prefix)
+                        recordProxySuccess(route.prefix, measuredBps, myAttempt)
                         downloadedOk = true
                         break
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: LowSpeedRouteException) {
                         stagingApk.delete()
-                        recordSlowProxy(route, e.measuredSpeedBps)
-                        if (prefs.lastWorkingUpdateProxy() == route.prefix) {
-                            prefs.setLastWorkingUpdateProxy(null)
+                        recordSlowProxy(route, e)
+                        val observedBps = e.observedThroughputBps
+                        if (e.bytesReceived > 0L || observedBps > 0L) {
+                            recordProxyLowSpeed(route.prefix, observedBps, myAttempt)
+                        } else {
+                            recordProxyFailure(route.prefix, myAttempt)
                         }
                         lastDownloadError = e
                     } catch (t: Throwable) {
                         stagingApk.delete()
-                        if (prefs.lastWorkingUpdateProxy() == route.prefix) {
-                            prefs.setLastWorkingUpdateProxy(null)
-                        }
+                        recordProxyFailure(route.prefix, myAttempt)
                         lastDownloadError = t
                     }
                 }
@@ -1148,19 +1273,34 @@ class AppUpdateManager(
                         for (prefix in freshProxies) {
                             val route = GitHubRoute.Proxy(prefix)
                             try {
-                                tryDownloadRoute(githubRepo, route, manifest, stagingApk, myAttempt, enforceMinSpeed = true, silent = silent)
+                                val measuredBps = tryDownloadRoute(
+                                    githubRepo,
+                                    route,
+                                    manifest,
+                                    stagingApk,
+                                    myAttempt,
+                                    enforceMinSpeed = true,
+                                    silent = silent,
+                                )
                                 activeRoute = route
-                                prefs.setLastWorkingUpdateProxy(prefix)
+                                recordProxySuccess(prefix, measuredBps, myAttempt)
                                 downloadedOk = true
                                 break
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: LowSpeedRouteException) {
                                 stagingApk.delete()
-                                recordSlowProxy(route, e.measuredSpeedBps)
+                                recordSlowProxy(route, e)
+                                val observedBps = e.observedThroughputBps
+                                if (e.bytesReceived > 0L || observedBps > 0L) {
+                                    recordProxyLowSpeed(prefix, observedBps, myAttempt)
+                                } else {
+                                    recordProxyFailure(prefix, myAttempt)
+                                }
                                 lastDownloadError = e
                             } catch (t: Throwable) {
                                 stagingApk.delete()
+                                recordProxyFailure(prefix, myAttempt)
                                 lastDownloadError = t
                             }
                         }
@@ -1185,13 +1325,23 @@ class AppUpdateManager(
                 val fallbackSlow = bestSlowProxy?.first
                 if (!downloadedOk && fallbackSlow != null && isAttemptCurrentAndUncancelled(myAttempt)) {
                     try {
-                        tryDownloadRoute(githubRepo, fallbackSlow, manifest, stagingApk, myAttempt, enforceMinSpeed = false, silent = silent)
+                        val measuredBps = tryDownloadRoute(
+                            githubRepo,
+                            fallbackSlow,
+                            manifest,
+                            stagingApk,
+                            myAttempt,
+                            enforceMinSpeed = false,
+                            silent = silent,
+                        )
                         activeRoute = fallbackSlow
+                        recordProxySuccess(fallbackSlow.prefix, measuredBps, myAttempt)
                         downloadedOk = true
                     } catch (e: CancellationException) {
                         throw e
                     } catch (t: Throwable) {
                         stagingApk.delete()
+                        recordProxyFailure(fallbackSlow.prefix, myAttempt)
                         lastDownloadError = t
                     }
                 }

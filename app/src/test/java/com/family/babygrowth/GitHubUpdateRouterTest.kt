@@ -3,6 +3,9 @@ package com.family.babygrowth
 import com.family.babygrowth.data.update.AppReleaseManifest
 import com.family.babygrowth.data.update.AppUpdatePolicy
 import com.family.babygrowth.data.update.DownloadSpeedEvaluator
+import com.family.babygrowth.data.update.ProxySpeedRanking
+import com.family.babygrowth.data.update.ProxySpeedStat
+import com.family.babygrowth.data.update.SustainedLowSpeedTracker
 import com.family.babygrowth.data.update.GitHubRoute
 import com.family.babygrowth.data.update.GitHubUpdatePolicy
 import com.family.babygrowth.data.update.GitHubUpdateProber
@@ -206,50 +209,189 @@ class GitHubUpdateRouterTest {
     @Test
     fun downloadSpeedEvaluator_handlesWarmupFastSlowAndMidStreamStall() {
         val t0 = 10_000L
-        // During warmup (< 4s), even 0 bytes must NOT trigger slow abort
-        val warmupSamples = listOf(t0 to 0L, t0 + 2_000L to 10_000L, t0 + 3_500L to 20_000L)
-        assertFalse(DownloadSpeedEvaluator.isTooSlow(warmupSamples, t0 + 3_500L))
+        // During warmup (< 2s), even 0 bytes must NOT trigger slow abort
+        val warmupSamples = listOf(t0 to 0L, t0 + 1_000L to 10_000L, t0 + 1_500L to 20_000L)
+        assertFalse(DownloadSpeedEvaluator.isTooSlow(warmupSamples, t0 + 1_500L))
 
         // Sustained fast stream (~500 KB/s) -> acceptable
         val fastSamples = listOf(
             t0 to 0L,
-            t0 + 2_000L to 1_024_000L,
-            t0 + 4_500L to 2_304_000L,
+            t0 + 1_000L to 512_000L,
+            t0 + 2_500L to 1_280_000L,
         )
-        val fastSpeed = DownloadSpeedEvaluator.evaluateWindowSpeedBps(fastSamples, t0 + 4_500L)
+        val fastSpeed = DownloadSpeedEvaluator.evaluateWindowSpeedBps(fastSamples, t0 + 2_500L)
         assertNotNull(fastSpeed)
         assertTrue(fastSpeed!! > GitHubUpdatePolicy.MIN_ACCEPTABLE_SPEED_BPS)
-        assertFalse(DownloadSpeedEvaluator.isTooSlow(fastSamples, t0 + 4_500L))
+        assertFalse(DownloadSpeedEvaluator.isTooSlow(fastSamples, t0 + 2_500L))
 
-        // Steady slow stream (~25 KB/s over 4.5s) -> too slow
+        // Steady slow stream (~25 KB/s over 2.5s) -> below 100 KB/s
         val slowSamples = listOf(
             t0 to 0L,
-            t0 + 2_000L to 50_000L,
-            t0 + 4_500L to 112_500L,
+            t0 + 1_000L to 25_000L,
+            t0 + 2_500L to 62_500L,
         )
-        assertTrue(DownloadSpeedEvaluator.isTooSlow(slowSamples, t0 + 4_500L))
+        assertTrue(DownloadSpeedEvaluator.isTooSlow(slowSamples, t0 + 2_500L))
 
-        // Fast start (2 MB/s for 4s) then stalled (~10 KB/s over next 4.5s) -> sliding window catches stall!
+        // Fast start (2 MB/s for 3s) then stalled (~10 KB/s over next 2s) -> sliding window catches stall!
         val stallSamples = listOf(
             t0 to 0L,
-            t0 + 4_000L to 8_000_000L,
-            t0 + 6_000L to 8_020_000L,
-            t0 + 8_500L to 8_045_000L,
+            t0 + 3_000L to 6_000_000L,
+            t0 + 4_000L to 6_010_000L,
+            t0 + 5_000L to 6_020_000L,
         )
-        assertTrue(DownloadSpeedEvaluator.isTooSlow(stallSamples, t0 + 8_500L))
+        assertTrue(DownloadSpeedEvaluator.isTooSlow(stallSamples, t0 + 5_000L))
 
-        // Boundary case: 400ms zero-byte start, then exact 150 KiB/s over last 4s -> must NOT abort!
+        // Boundary case: 500ms zero-byte start, then exact 100 KiB/s over last 1.5s -> must NOT abort!
         val exactThresholdSamples = listOf(
             t0 to 0L,
-            t0 + 400L to 0L,
-            t0 + 4_400L to (4L * GitHubUpdatePolicy.MIN_ACCEPTABLE_SPEED_BPS),
+            t0 + 500L to 0L,
+            t0 + 2_000L to ((15L * GitHubUpdatePolicy.MIN_ACCEPTABLE_SPEED_BPS) / 10L),
         )
-        assertFalse(DownloadSpeedEvaluator.isTooSlow(exactThresholdSamples, t0 + 4_400L))
+        assertFalse(DownloadSpeedEvaluator.isTooSlow(exactThresholdSamples, t0 + 2_000L))
 
         // Speed formatting
         assertEquals("", AppUpdatePolicy.formatSpeed(0L))
         assertEquals("120 KB/s", AppUpdatePolicy.formatSpeed(120L * 1024L))
         assertEquals("2.5 MB/s", AppUpdatePolicy.formatSpeed((2.5 * 1024 * 1024).toLong()))
+    }
+
+    @Test
+    fun sustainedLowSpeedTracker_requiresContinuousThreeSecondsBelow100KBps() {
+        val tracker = SustainedLowSpeedTracker()
+        val t0 = 50_000L
+        val slowBps = 80L * 1024L
+        val exactThresholdBps = 100L * 1024L
+
+        // Warmup (< 2s) never triggers
+        assertFalse(tracker.onSample(elapsedSinceStreamStartMs = 1_500L, windowSpeedBps = 0L, nowMs = t0 + 1_500L))
+
+        // Low speed starts at t0 + 2.0s, regular 500ms ticks up to 2,999ms -> still false
+        for (dt in listOf(2_000L, 2_500L, 3_000L, 3_500L, 4_000L, 4_500L, 4_999L)) {
+            assertFalse(tracker.onSample(elapsedSinceStreamStartMs = dt, windowSpeedBps = slowBps, nowMs = t0 + dt))
+        }
+
+        // Recovers to exact 100 KB/s at t0 + 5.0s -> resets timer, does NOT switch!
+        assertFalse(tracker.onSample(elapsedSinceStreamStartMs = 5_000L, windowSpeedBps = exactThresholdBps, nowMs = t0 + 5_000L))
+
+        // Drops below 100 KB/s again at t0 + 5.5s -> requires a fresh 3.0s (until t0 + 8.5s)
+        for (dt in listOf(5_500L, 6_000L, 6_500L, 7_000L, 7_500L, 8_000L, 8_499L)) {
+            assertFalse(tracker.onSample(elapsedSinceStreamStartMs = dt, windowSpeedBps = slowBps, nowMs = t0 + dt))
+        }
+        assertTrue(tracker.onSample(elapsedSinceStreamStartMs = 8_500L, windowSpeedBps = slowBps, nowMs = t0 + 8_500L))
+
+        // Sampling gap (> 1.5s missed observation) resets timer instead of assuming continuous low speed
+        tracker.reset()
+        assertFalse(tracker.onSample(elapsedSinceStreamStartMs = 2_000L, windowSpeedBps = slowBps, nowMs = t0 + 2_000L))
+        assertFalse(tracker.onSample(elapsedSinceStreamStartMs = 5_500L, windowSpeedBps = slowBps, nowMs = t0 + 5_500L))
+
+        // Combined end-to-end: DownloadSpeedEvaluator + SustainedLowSpeedTracker on fast-to-zero stall
+        val combinedTracker = SustainedLowSpeedTracker()
+        val samples = mutableListOf(t0 to 0L)
+        var bytes = 0L
+        var abortedAt: Long? = null
+        for (step in 1..20) {
+            val now = t0 + step * 500L
+            // First 3s fast (500 KB/s = 256 KB per 500ms), then completely stalled (0 bytes/tick)
+            if (step <= 6) bytes += 256L * 1024L
+            samples.add(now to bytes)
+            val elapsed = now - t0
+            val winSpeed = if (elapsed >= GitHubUpdatePolicy.SPEED_WINDOW_MS) {
+                DownloadSpeedEvaluator.evaluateWindowSpeedBps(samples, now)
+            } else {
+                null
+            }
+            if (combinedTracker.onSample(elapsed, winSpeed, now)) {
+                abortedAt = elapsed
+                break
+            }
+        }
+        assertNotNull("Fast-to-zero stall must trigger switch after window + 3s", abortedAt)
+        assertTrue("Must not abort before stall + 3s (got $abortedAt)", abortedAt!! >= 6_000L)
+    }
+
+    @Test
+    fun proxySpeedRanking_sortsByMeasuredSpeedTiersAndRespectsPenalizedPreferred() {
+        val builtIn = listOf(
+            "https://p1.example.com/",
+            "https://p2.example.com/",
+            "https://p3.example.com/",
+            "https://p4.example.com/",
+            "https://p5.example.com/",
+        )
+        val now = 1_700_000_000_000L
+        var stats: List<ProxySpeedStat> = emptyList()
+        // p1 failed, p2 slow (40 KB/s), p3 medium-fast (400 KB/s), p4 fastest (2 MB/s), p5 untried
+        stats = ProxySpeedRanking.recordFailure(stats, builtIn[0], now)
+        stats = ProxySpeedRanking.recordLowSpeed(stats, builtIn[1], 40L * 1024L, now)
+        stats = ProxySpeedRanking.recordSuccess(stats, builtIn[2], 400L * 1024L, now)
+        stats = ProxySpeedRanking.recordSuccess(stats, builtIn[3], 2L * 1024L * 1024L, now)
+
+        val ranked = ProxySpeedRanking.rankProxies(
+            builtInProxies = builtIn,
+            stats = stats,
+            nowMs = now,
+        )
+        assertEquals(
+            listOf(
+                "https://p4.example.com/", // Tier 1: fastest (2 MB/s)
+                "https://p3.example.com/", // Tier 1: second fastest (400 KB/s)
+                "https://p5.example.com/", // Tier 2: untried
+                "https://p2.example.com/", // Tier 3: known slow (<100 KB/s)
+                "https://p1.example.com/", // Tier 4: failed
+            ),
+            ranked,
+        )
+
+        // Cached-only & preferred-only mirrors MUST remain in download order (never dropped)
+        val cachedOnlyStats = ProxySpeedRanking.recordSuccess(stats, "https://cached-only.example.com/", 5L * 1024L * 1024L, now)
+        val routesWithCachedOnly = GitHubUpdatePolicy.buildDownloadRouteOrder(
+            preferred = GitHubRoute.Proxy("https://p2.example.com/"),
+            cachedProxy = "https://cached-only.example.com/",
+            builtInProxies = builtIn,
+            speedStats = cachedOnlyStats,
+            nowMs = now,
+        )
+        assertEquals(GitHubRoute.Proxy("https://cached-only.example.com/"), routesWithCachedOnly.first())
+        assertTrue(routesWithCachedOnly.contains(GitHubRoute.Proxy("https://p2.example.com/")))
+        assertEquals(GitHubRoute.Direct, routesWithCachedOnly.last())
+
+        // Stale decay affects BOTH tier and order: 110 KiB/s stale -> 77 KiB/s -> demoted to Tier 3 behind untried
+        val staleTierStats = listOf(
+            ProxySpeedStat(prefix = builtIn[3], ewmaSpeedBps = 110L * 1024L, lastMeasuredAt = now - 40L * 24L * 3600_000L),
+            ProxySpeedStat(prefix = builtIn[2], ewmaSpeedBps = 1_600_000L, lastMeasuredAt = now),
+        )
+        val staleRanked = ProxySpeedRanking.rankProxies(builtInProxies = builtIn, stats = staleTierStats, nowMs = now)
+        assertEquals("https://p3.example.com/", staleRanked[0]) // Tier 1
+        assertEquals("https://p1.example.com/", staleRanked[1]) // Tier 2 (untried)
+        assertEquals("https://p4.example.com/", staleRanked.last()) // Tier 3 (decayed to 77 KiB/s)
+
+        // Low-speed abort after high EWMA demotes to Tier 3 without corrupting EWMA score
+        val demoted = ProxySpeedRanking.recordLowSpeed(stats, builtIn[3], 40L * 1024L, now + 500L)
+        val demotedRanked = ProxySpeedRanking.rankProxies(builtInProxies = builtIn, stats = demoted, nowMs = now + 500L)
+        assertEquals("https://p3.example.com/", demotedRanked[0]) // Tier 1
+        assertEquals("https://p5.example.com/", demotedRanked[1]) // Tier 2
+        assertEquals("https://p4.example.com/", demotedRanked[2]) // Tier 3 (aborted low speed)
+
+        // Recovery: previously failed p1 succeeds at 3 MB/s -> clears consecutiveFailures and jumps to #1
+        val recovered = ProxySpeedRanking.recordSuccess(stats, builtIn[0], 3L * 1024L * 1024L, now + 1000L)
+        val recoveredRanked = ProxySpeedRanking.rankProxies(builtInProxies = builtIn, stats = recovered, nowMs = now + 1000L)
+        assertEquals("https://p1.example.com/", recoveredRanked.first())
+
+        // Hygiene: Int.MAX_VALUE failure saturation, future timestamp clamping, >24 pruning, encoded traversal rejection
+        assertEquals(null, GitHubUpdatePolicy.normalizeSafeProxyPrefix("https://evil.example.com/%2e%2e/"))
+        val hostileStats = (1..30).map { i ->
+            ProxySpeedStat(
+                prefix = "https://m$i.example.com/",
+                ewmaSpeedBps = -100L,
+                lastMeasuredAt = now + 999_999_999L,
+                consecutiveFailures = Int.MAX_VALUE,
+            )
+        }
+        val afterFail = ProxySpeedRanking.recordFailure(hostileStats, "https://m1.example.com/", now)
+        assertEquals(GitHubUpdatePolicy.MAX_TRACKED_PROXY_STATS, afterFail.size)
+        val m1 = afterFail.first { it.prefix == "https://m1.example.com/" }
+        assertTrue(m1.consecutiveFailures in 1..5)
+        assertTrue(m1.lastMeasuredAt <= now)
     }
 
     @Test
