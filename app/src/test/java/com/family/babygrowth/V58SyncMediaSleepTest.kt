@@ -136,9 +136,9 @@ class V58SyncMediaSleepTest {
         assertFalse(VideoTranscodePolicy.shouldPassthrough(25L * 1024L * 1024L, 1920, 1080, "video/mp4"))
         assertFalse(VideoTranscodePolicy.shouldPassthrough(10L * 1024L * 1024L, 3840, 2160, "video/mp4"))
 
-        // Photo 4K spec constants
-        assertEquals(3840, PhotoStore.MAX_IMPORT_EDGE_PX)
-        assertEquals(3840, PhotoStore.MAX_PASSTHROUGH_EDGE_PX)
+        // Photo 4K / 12MP compact perceptual spec constants (v5.10)
+        assertEquals(4096, PhotoStore.MAX_IMPORT_EDGE_PX)
+        assertEquals(4096, PhotoStore.MAX_PASSTHROUGH_EDGE_PX)
     }
 
     @Test
