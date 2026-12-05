@@ -74,6 +74,8 @@ import com.family.babygrowth.data.IllnessPreset
 import com.family.babygrowth.data.MeasureSite
 import com.family.babygrowth.data.db.MedicalRecord
 import com.family.babygrowth.ui.components.DateTimePickerField
+import com.family.babygrowth.ui.components.KeepsakePrimaryButton
+import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.theme.AppTheme
 import kotlinx.coroutines.delay
@@ -114,12 +116,7 @@ internal fun TemperatureCurveCard(
         selectedBorderColor = MaterialTheme.colorScheme.primary,
     )
 
-    Card(
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
+    KeepsakeSurfaceCard {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             FlowRow(
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -222,16 +219,16 @@ internal fun TemperatureCurveCard(
 
             if (stackActions) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    Button(
+                    KeepsakePrimaryButton(
                         onClick = onQuickAddTemp,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     ) {
                         Text("+ 记体温", style = MaterialTheme.typography.labelLarge)
                     }
                     OutlinedButton(
                         onClick = onQuickAddMed,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     ) {
                         Text("+ 记用药 / 症状", style = MaterialTheme.typography.labelLarge)
@@ -242,16 +239,16 @@ internal fun TemperatureCurveCard(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Button(
+                    KeepsakePrimaryButton(
                         onClick = onQuickAddTemp,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                     ) {
                         Text("+ 记体温", style = MaterialTheme.typography.labelLarge)
                     }
                     OutlinedButton(
                         onClick = onQuickAddMed,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                     ) {
                         Text("+ 记用药 / 症状", style = MaterialTheme.typography.labelLarge)
@@ -762,12 +759,12 @@ internal fun IllnessEventEditorSheet(
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            Button(
+            KeepsakePrimaryButton(
                 onClick = {
                     val now = System.currentTimeMillis()
                     sheetNowMillis = now
                     val eventMs = resolveMillis()
-                    if (eventMs > now) return@Button
+                    if (eventMs > now) return@KeepsakePrimaryButton
                     val details = IllnessCodec.sanitize(
                         IllnessDetails(
                             eventTime = eventMs,

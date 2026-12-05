@@ -86,10 +86,14 @@ import com.family.babygrowth.data.db.GrowthRecord
 import com.family.babygrowth.data.db.ToothRecord
 import com.family.babygrowth.data.growth.GrowthMetric
 import com.family.babygrowth.data.growth.WhoLmsTable
+import com.family.babygrowth.ui.components.AmbientTopWash
 import com.family.babygrowth.ui.components.ChildSwitcherChip
 import com.family.babygrowth.ui.components.DatePickerField
 import com.family.babygrowth.ui.components.EmptyPlaceholder
+import com.family.babygrowth.ui.components.KeepsakePrimaryButton
+import com.family.babygrowth.ui.components.KeepsakePrimaryFab
 import com.family.babygrowth.ui.components.KeepsakeSegmentedTabs
+import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
 import com.family.babygrowth.ui.components.LocalFloatingDockPadding
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.theme.AppTheme
@@ -234,53 +238,57 @@ fun GrowthScreen(
 
     val dockPadding = LocalFloatingDockPadding.current
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = if (dockPadding > 0.dp) {
-            ScaffoldDefaults.contentWindowInsets.exclude(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
-        } else {
-            ScaffoldDefaults.contentWindowInsets
-        },
-        snackbarHost = {
-            SnackbarHost(
-                hostState = snackbarHostState,
-                modifier = if (activeTab == GrowthTab.TEETH) Modifier.padding(bottom = dockPadding) else Modifier,
-            )
-        },
-        topBar = {
-            TopAppBar(
-                title = {
-                    ChildSwitcherChip(
-                        activeChild = child,
-                        allChildren = allChildren,
-                        onSelect = onSelectChild,
-                        photoStore = container.photoStore,
-                    )
-                },
-                actions = {
-                    androidx.compose.material3.TextButton(onClick = onOpenCheckupSummary) {
-                        Text("儿保总览", fontWeight = FontWeight.SemiBold)
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-            )
-        },
-        floatingActionButton = {
-            if (activeTab != GrowthTab.TEETH) {
-                FloatingActionButton(
-                    onClick = {
-                        editingRecord = null
-                        showAddSheet = true
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        AmbientTopWash(height = 180.dp)
+
+        Scaffold(
+            containerColor = Color.Transparent,
+            contentWindowInsets = if (dockPadding > 0.dp) {
+                ScaffoldDefaults.contentWindowInsets.exclude(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
+            } else {
+                ScaffoldDefaults.contentWindowInsets
+            },
+            snackbarHost = {
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = if (activeTab == GrowthTab.TEETH) Modifier.padding(bottom = dockPadding) else Modifier,
+                )
+            },
+            topBar = {
+                TopAppBar(
+                    title = {
+                        ChildSwitcherChip(
+                            activeChild = child,
+                            allChildren = allChildren,
+                            onSelect = onSelectChild,
+                            photoStore = container.photoStore,
+                        )
                     },
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.padding(bottom = dockPadding),
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = "记一次生长")
+                    actions = {
+                        androidx.compose.material3.TextButton(onClick = onOpenCheckupSummary) {
+                            Text("儿保总览", fontWeight = FontWeight.SemiBold)
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
+                )
+            },
+            floatingActionButton = {
+                if (activeTab != GrowthTab.TEETH) {
+                    KeepsakePrimaryFab(
+                        onClick = {
+                            editingRecord = null
+                            showAddSheet = true
+                        },
+                        contentDescription = "记一次生长",
+                        modifier = Modifier.padding(bottom = dockPadding),
+                    )
                 }
-            }
-        },
-    ) { innerPadding ->
+            },
+        ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -360,12 +368,7 @@ fun GrowthScreen(
                 }
             } else {
             item(key = "chart") {
-                Card(
-                    shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
+                KeepsakeSurfaceCard {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                             Text(
@@ -499,6 +502,7 @@ fun GrowthScreen(
                 }
             }
         }
+    }
     }
 
     editingToothPair?.let { (def, existing) ->
@@ -781,11 +785,9 @@ private fun GrowthRecordCard(
     val ageDays = (record.day - child.birthDay).toInt()
     val ageText = Formatters.ageText(child.birthDay, LocalDate.ofEpochDay(record.day))
 
-    Card(
+    KeepsakeSurfaceCard(
         onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -934,7 +936,7 @@ private fun GrowthEditSheet(
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
-            Button(
+            KeepsakePrimaryButton(
                 onClick = {
                     onSave(
                         GrowthRecord(
@@ -951,7 +953,7 @@ private fun GrowthEditSheet(
                 },
                 enabled = !hasError && (w != null || h != null || hc != null),
                 modifier = Modifier.fillMaxWidth().height(48.dp),
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(14.dp),
             ) {
                 Text("保存")
             }

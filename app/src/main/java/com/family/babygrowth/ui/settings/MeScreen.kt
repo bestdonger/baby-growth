@@ -84,6 +84,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -114,9 +115,12 @@ import com.family.babygrowth.data.sync.WebDavSyncPolicy
 import com.family.babygrowth.data.update.AppUpdateCheckOutcome
 import com.family.babygrowth.data.update.AppUpdateState
 import com.family.babygrowth.ui.child.ChildFormDialogContent
+import com.family.babygrowth.ui.components.AmbientTopWash
 import com.family.babygrowth.ui.components.BabyAvatar
 import com.family.babygrowth.ui.components.FamilyIdentityPickerSheet
 import com.family.babygrowth.ui.components.FamilyMemberAvatar
+import com.family.babygrowth.ui.components.KeepsakePrimaryButton
+import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
 import com.family.babygrowth.ui.components.LocalFloatingDockPadding
 import com.family.babygrowth.ui.theme.AppTheme
 import com.family.babygrowth.ui.theme.ThemePalettes
@@ -275,21 +279,28 @@ fun MeScreen(
 
     val dockPadding = LocalFloatingDockPadding.current
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = if (dockPadding > 0.dp) {
-            ScaffoldDefaults.contentWindowInsets.exclude(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
-        } else {
-            ScaffoldDefaults.contentWindowInsets
-        },
-        snackbarHost = { SnackbarHost(snackbar, modifier = Modifier.padding(bottom = dockPadding)) },
-        topBar = {
-            TopAppBar(
-                title = { Text("我的") },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-            )
-        },
-    ) { innerPadding ->
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        AmbientTopWash(height = 180.dp)
+
+        Scaffold(
+            containerColor = Color.Transparent,
+            contentWindowInsets = if (dockPadding > 0.dp) {
+                ScaffoldDefaults.contentWindowInsets.exclude(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
+            } else {
+                ScaffoldDefaults.contentWindowInsets
+            },
+            snackbarHost = { SnackbarHost(snackbar, modifier = Modifier.padding(bottom = dockPadding)) },
+            topBar = {
+                TopAppBar(
+                    title = { Text("我的") },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
+                )
+            },
+        ) { innerPadding ->
         LazyColumn(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp + dockPadding),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -503,6 +514,7 @@ fun MeScreen(
             }
         }
     }
+    }
 
     if (showChildSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -596,6 +608,7 @@ fun MeScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 LazyRow(
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -907,9 +920,9 @@ private fun ThemePaletteSwatchCard(
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = cardBg,
+        shadowElevation = if (selected) (if (isDarkTheme) 5.dp else 3.dp) else 0.dp,
         modifier = Modifier
             .widthIn(min = 104.dp)
-            .clip(RoundedCornerShape(16.dp))
             .border(borderWidth, borderColor, RoundedCornerShape(16.dp))
             .selectable(
                 selected = selected,
@@ -1087,12 +1100,11 @@ private fun FamilySyncStatusStrip(
                 )
             }
             if (config.isConfigured) {
-                Button(
+                KeepsakePrimaryButton(
                     onClick = onSyncNow,
                     enabled = enabled && !isSyncing,
-                    shape = RoundedCornerShape(50),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    modifier = Modifier.sizeIn(minHeight = 48.dp),
                 ) {
                     Text(if (isSyncing) "同步中" else "同步", style = MaterialTheme.typography.labelMedium)
                 }
@@ -1271,10 +1283,10 @@ private fun LocalBackupSheet(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Button(
+            KeepsakePrimaryButton(
                 onClick = onExportFull,
                 enabled = !busy,
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth().sizeIn(minHeight = 48.dp),
             ) {
                 Text(
@@ -1624,7 +1636,7 @@ internal fun WebDavConfigSheet(
                     modifier = Modifier.weight(1f),
                 ) { Text("测试连接") }
 
-                Button(
+                KeepsakePrimaryButton(
                     onClick = {
                         onSave(draft).onFailure { err ->
                             testResult = err.message ?: "保存配置失败"
@@ -1640,14 +1652,9 @@ internal fun WebDavConfigSheet(
 
 @Composable
 private fun SectionCard(title: String, content: @Composable () -> Unit) {
-    Card(
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
+    KeepsakeSurfaceCard {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             content()
         }
     }

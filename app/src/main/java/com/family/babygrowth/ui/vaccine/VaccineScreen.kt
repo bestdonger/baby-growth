@@ -85,6 +85,8 @@ import com.family.babygrowth.data.vaccine.VaccineScheduler
 import com.family.babygrowth.ui.components.ChildSwitcherChip
 import com.family.babygrowth.ui.components.DatePickerField
 import com.family.babygrowth.ui.components.FullscreenPhotoDialog
+import com.family.babygrowth.ui.components.KeepsakePrimaryButton
+import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
 import com.family.babygrowth.ui.components.PhotoStrip
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.components.rememberCurrentDate
@@ -170,7 +172,7 @@ fun VaccineScreen(
     val dockPadding = if (embeddedInHub) com.family.babygrowth.ui.components.LocalFloatingDockPadding.current else 0.dp
 
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = if (embeddedInHub) Color.Transparent else MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState, modifier = Modifier.padding(bottom = dockPadding)) },
         contentWindowInsets = if (embeddedInHub) {
             androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0)
@@ -369,14 +371,9 @@ fun VaccineScreen(
                 val doneCount = allPlans.count { it.status == DoseStatus.DONE }
                 val freeCount = allPlans.count { it.vaccine.free && it.status != DoseStatus.SKIPPED && it.status != DoseStatus.EXPIRED }
                 val paidCount = allPlans.count { !it.vaccine.free && it.status != DoseStatus.SKIPPED && it.status != DoseStatus.EXPIRED }
-                Card(
+                KeepsakeSurfaceCard(
                     shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = androidx.compose.foundation.BorderStroke(
-                        0.8.dp,
-                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
-                    ),
-                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 12.dp),
+                    modifier = Modifier.padding(top = 6.dp, bottom = 12.dp),
                 ) {
                     Column(
                         modifier = Modifier.padding(14.dp),
@@ -501,12 +498,9 @@ private fun VaccineSummaryCard(
     onTapNext: () -> Unit,
     onOpenBatch: () -> Unit,
 ) {
-    Card(
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(enabled = nextDue != null, onClick = onTapNext),
+    KeepsakeSurfaceCard(
+        onClick = if (nextDue != null) onTapNext else null,
+        accentWash = MaterialTheme.colorScheme.primaryContainer,
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
@@ -685,12 +679,15 @@ private fun DoseCard(
         DoseStatus.SKIPPED -> Triple("已跳过", sem.statusUpcoming, sem.statusUpcomingBg)
     }
 
-    Card(
+    val doseWash = when (plan.status) {
+        DoseStatus.OVERDUE -> sem.statusOverdueBg
+        DoseStatus.DUE_SOON -> sem.statusSoonBg
+        else -> null
+    }
+    KeepsakeSurfaceCard(
         onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
-        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        accentWash = doseWash,
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
@@ -853,11 +850,11 @@ private fun BatchBackfillSheet(
                 }
             }
 
-            Button(
+            KeepsakePrimaryButton(
                 onClick = { onConfirm(candidates.filter { it.key in selectedKeys }) },
                 enabled = selectedKeys.isNotEmpty(),
                 modifier = Modifier.fillMaxWidth().height(48.dp),
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(14.dp),
             ) {
                 Text("确认补录 ${selectedKeys.size} 剂", maxLines = 1)
             }
@@ -1096,16 +1093,16 @@ private fun DoseActionSheet(
                     Text(notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
 
-                Button(
+                KeepsakePrimaryButton(
                     onClick = {
-                        if (isFutureDoneDate) return@Button
+                        if (isFutureDoneDate) return@KeepsakePrimaryButton
                         committedAction = true
                         draftAdded.clear()
                         onMarkDone(doneDate.toEpochDay(), location, batchNo, note, photoPaths)
                     },
                     enabled = !importingPhotos && !isFutureDoneDate,
                     modifier = Modifier.fillMaxWidth().height(48.dp),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(14.dp),
                 ) {
                     Text("保存为已接种")
                 }
@@ -1124,14 +1121,14 @@ private fun DoseActionSheet(
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Button(
+                KeepsakePrimaryButton(
                     onClick = {
                         draftAdded.toList().forEach { photoStore.delete(it) }
                         draftAdded.clear()
                         onReschedule(plannedDate.toEpochDay(), note)
                     },
                     modifier = Modifier.fillMaxWidth().height(48.dp),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(14.dp),
                 ) {
                     Text("保存新计划日期")
                 }

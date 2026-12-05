@@ -3,6 +3,7 @@ package com.family.babygrowth.ui.care
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -96,8 +97,10 @@ import com.family.babygrowth.data.SolidFoodPresets
 import com.family.babygrowth.data.SolidReaction
 import com.family.babygrowth.data.db.CareLog
 import com.family.babygrowth.data.db.Child
+import com.family.babygrowth.ui.components.AmbientTopWash
 import com.family.babygrowth.ui.components.DateTimePickerField
 import com.family.babygrowth.ui.components.EmptyPlaceholder
+import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.components.rememberCurrentDate
 import com.family.babygrowth.ui.theme.AppTheme
@@ -329,32 +332,39 @@ fun CareScreen(
         }.entries.toList()
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = "日常记录",
-                        maxLines = 1,
-                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                actions = {
-                    TextButton(onClick = onOpenSolidLedger) {
-                        Text("辅食台账", fontWeight = FontWeight.SemiBold)
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-            )
-        },
-    ) { innerPadding ->
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        AmbientTopWash(height = 180.dp)
+
+        Scaffold(
+            containerColor = Color.Transparent,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Text(
+                            text = "日常记录",
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                        }
+                    },
+                    actions = {
+                        TextButton(onClick = onOpenSolidLedger) {
+                            Text("辅食台账", fontWeight = FontWeight.SemiBold)
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
+                )
+            },
+        ) { innerPadding ->
         LazyColumn(
             state = listState,
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 32.dp),
@@ -786,6 +796,7 @@ fun CareScreen(
             }
         }
     }
+    }
 
     if (showJumpDatePicker) {
         CareHistoryDateRangePicker(
@@ -963,13 +974,27 @@ private fun QuickCareButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    val sem = AppTheme.colors
+    val tileGradient = Brush.verticalGradient(
+        colors = listOf(
+            containerBg,
+            containerBg.copy(alpha = if (sem.isDark) 0.78f else 0.58f),
+        ),
+    )
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
-        color = containerBg,
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(0.8.dp, color.copy(alpha = if (sem.isDark) 0.28f else 0.18f)),
+        shadowElevation = if (sem.isDark) 3.dp else 1.5.dp,
         modifier = modifier,
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(tileGradient)
+                .padding(12.dp),
+        ) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleSmall,
@@ -1022,11 +1047,9 @@ private fun CareLogCard(
         if (log.note.isNotBlank()) append(log.note)
     }.trimEnd(' ', '·')
 
-    Card(
+    KeepsakeSurfaceCard(
         onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,

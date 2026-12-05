@@ -115,7 +115,7 @@ fun AppUpdateDialogHost(manager: AppUpdateManager) {
                     }
                 },
                 confirmButton = {
-                    Button(
+                    com.family.babygrowth.ui.components.KeepsakePrimaryButton(
                         onClick = { scope.launch { manager.downloadAndVerify(m) } },
                     ) { Text("立即下载更新") }
                 },

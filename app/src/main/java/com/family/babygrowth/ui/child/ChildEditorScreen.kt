@@ -150,9 +150,9 @@ fun OnboardingScreen(
 
             Spacer(Modifier.height(4.dp))
 
-            Button(
+            com.family.babygrowth.ui.components.KeepsakePrimaryButton(
                 onClick = {
-                    if (hasMetricError) return@Button
+                    if (hasMetricError) return@KeepsakePrimaryButton
                     val trimmed = name.trim().ifEmpty { "小宝贝" }
                     onSave(
                         trimmed,
@@ -277,9 +277,9 @@ fun ChildFormDialogContent(
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
             OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("取消") }
-            Button(
+            com.family.babygrowth.ui.components.KeepsakePrimaryButton(
                 onClick = {
-                    if (hasMetricError) return@Button
+                    if (hasMetricError) return@KeepsakePrimaryButton
                     val trimmed = name.trim().ifEmpty { "小宝贝" }
                     onSave(
                         Child(

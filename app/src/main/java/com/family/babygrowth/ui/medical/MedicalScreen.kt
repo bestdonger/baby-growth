@@ -68,6 +68,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -85,6 +86,8 @@ import com.family.babygrowth.data.db.Photo
 import com.family.babygrowth.ui.components.DatePickerField
 import com.family.babygrowth.ui.components.EmptyPlaceholder
 import com.family.babygrowth.ui.components.FullscreenPhotoDialog
+import com.family.babygrowth.ui.components.KeepsakePrimaryFab
+import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
 import com.family.babygrowth.ui.components.PhotoStrip
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.diary.PhotoLibraryPermissionHelper
@@ -220,7 +223,7 @@ fun MedicalScreen(
     val dockPadding = if (embeddedInHub) com.family.babygrowth.ui.components.LocalFloatingDockPadding.current else 0.dp
 
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = if (embeddedInHub) Color.Transparent else MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         contentWindowInsets = if (embeddedInHub) {
             androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0)
@@ -252,7 +255,7 @@ fun MedicalScreen(
             }
         },
         floatingActionButton = {
-            FloatingActionButton(
+            KeepsakePrimaryFab(
                 onClick = {
                     if (filterKind == MedicalRecord.ILLNESS) {
                         editingIllness = null
@@ -264,15 +267,9 @@ fun MedicalScreen(
                         showEditor = true
                     }
                 },
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
+                contentDescription = if (filterKind == MedicalRecord.ILLNESS) "新增病程记录" else "新增体检或就医记录",
                 modifier = Modifier.padding(bottom = dockPadding),
-            ) {
-                Icon(
-                    Icons.Default.Add,
-                    contentDescription = if (filterKind == MedicalRecord.ILLNESS) "新增病程记录" else "新增体检或就医记录",
-                )
-            }
+            )
         },
     ) { innerPadding ->
         LazyColumn(
@@ -356,7 +353,12 @@ fun MedicalScreen(
                     val illness = rec.illnessDetails
                     val isIllness = IllnessHelper.isIllnessRecord(rec)
                     val isCheckup = rec.kind == MedicalRecord.CHECKUP
-                    Card(
+                    val recAccentWash = when {
+                        isIllness && (illness?.tempC ?: 0.0) >= IllnessPreset.HIGH_FEVER_REF_C -> sem.statusOverdueBg
+                        isIllness && (illness?.tempC ?: 0.0) >= IllnessPreset.FEVER_THRESHOLD_C -> sem.statusSoonBg
+                        else -> null
+                    }
+                    KeepsakeSurfaceCard(
                         onClick = {
                             if (isIllness) {
                                 editingIllness = rec
@@ -368,10 +370,8 @@ fun MedicalScreen(
                                 showEditor = true
                             }
                         },
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        border = cardBorder,
-                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                        accentWash = recAccentWash,
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(
