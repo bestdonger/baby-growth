@@ -1118,6 +1118,9 @@ class BackupManager(
         onDbCommitted: ((String) -> Unit)? = null,
     ): Result<RestoreReport> = withContext(Dispatchers.IO) {
         recoverPendingRestoreIfNeeded()
+        if (RestorePhotoSwapJournal.hasUnreadableMarker(photoStore.rootDir)) {
+            return@withContext Result.failure(IllegalStateException("检测到上次恢复日志异常，已保留暂存媒体目录，暂不允许新恢复覆盖"))
+        }
         val staged = pendingPreviews.remove(previewToken)
             ?: return@withContext Result.failure(IllegalStateException("备份预览已过期，请重新选择备份文件"))
         if (!previewToken.startsWith(RestorePhotoSwapJournal.PREVIEW_PREFIX) || previewToken.contains('/') || previewToken.contains("..")) {
@@ -1172,6 +1175,9 @@ class BackupManager(
     ): Result<RestoreReport> = withContext(Dispatchers.IO) {
         // 先完成可能残留的上次崩溃恢复
         recoverPendingRestoreIfNeeded()
+        if (RestorePhotoSwapJournal.hasUnreadableMarker(photoStore.rootDir)) {
+            return@withContext Result.failure(IllegalStateException("检测到上次恢复日志异常，已保留暂存媒体目录，暂不允许新恢复覆盖"))
+        }
 
         val stagingName = "${RestorePhotoSwapJournal.STAGED_PREFIX}${UUID.randomUUID()}"
         val stagingRoot = File(photoStore.rootDir, stagingName)

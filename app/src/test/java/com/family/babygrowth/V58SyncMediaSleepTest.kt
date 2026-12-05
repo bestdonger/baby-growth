@@ -140,4 +140,42 @@ class V58SyncMediaSleepTest {
         assertEquals(3840, PhotoStore.MAX_IMPORT_EDGE_PX)
         assertEquals(3840, PhotoStore.MAX_PASSTHROUGH_EDGE_PX)
     }
+
+    @Test
+    fun mergeEditedPhotoPaths_preservesConcurrentlySyncedPhotosDoesNotResurrectRemoteDeletes() {
+        // Editor opened with [P1, P2]; meanwhile sync removed P2 and added Q; user only added R and explicitly removed P1
+        val merged = com.family.babygrowth.data.BabyRepository.mergeEditedPhotoPaths(
+            currentDbPaths = listOf("photos/p1.jpg", "photos/q_synced.jpg"),
+            addedPhotoPaths = listOf("photos/r_added.jpg"),
+            removedPhotoPaths = setOf("photos/p1.jpg"),
+        )
+        assertEquals(listOf("photos/q_synced.jpg", "photos/r_added.jpg"), merged)
+    }
+
+    @Test
+    fun restoreJournal_corruptOrTruncatedMarkerPreservesStagingAndOldBackupDirs() {
+        val root = java.nio.file.Files.createTempDirectory("restore_journal_corrupt_test").toFile()
+        try {
+            val staged = java.io.File(root, "${com.family.babygrowth.data.backup.RestorePhotoSwapJournal.STAGED_PREFIX}123").apply { mkdirs() }
+            java.io.File(staged, "keep.jpg").writeText("precious")
+            val oldBak = java.io.File(root, "${com.family.babygrowth.data.backup.RestorePhotoSwapJournal.OLD_PHOTOS_PREFIX}123").apply { mkdirs() }
+            java.io.File(oldBak, "old.jpg").writeText("old")
+            // Simulate V4 marker truncated mid-signature (missing #MARKER_END sentinel)
+            com.family.babygrowth.data.backup.RestorePhotoSwapJournal.markerFile(root).writeText(
+                "${com.family.babygrowth.data.backup.RestorePhotoSwapJournal.MARKER_V4_COMMITTED_HEADER}\n" +
+                    "${staged.name}\n${oldBak.name}\nTRUNCATED_SIG"
+            )
+
+            assertTrue(com.family.babygrowth.data.backup.RestorePhotoSwapJournal.hasUnreadableMarker(root))
+            val recovered = com.family.babygrowth.data.backup.RestorePhotoSwapJournal.recoverPendingIfNeeded(
+                rootDir = root,
+                currentDbSignatureProvider = { "sig" },
+            )
+            assertFalse(recovered)
+            assertTrue("Staged dir must be preserved when marker is truncated/corrupt", staged.exists())
+            assertTrue("Old backup dir must be preserved when marker is truncated/corrupt", oldBak.exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }
