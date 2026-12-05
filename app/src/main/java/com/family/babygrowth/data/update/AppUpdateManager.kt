@@ -91,6 +91,18 @@ sealed interface AppUpdateState {
     ) : AppUpdateState
 }
 
+/** 已在后台下载并通过全部完整性/签名校验的待安装更新 */
+data class ReadyAppUpdate(
+    val manifest: AppReleaseManifest,
+    val apkFile: File,
+) {
+    fun matches(other: AppReleaseManifest): Boolean =
+        manifest.artifactKey() == other.artifactKey()
+}
+
+internal fun AppReleaseManifest.artifactKey(): String =
+    "${versionCode}:${apkKey.trim()}:${sha256.trim().lowercase()}"
+
 sealed interface AppUpdateCheckOutcome {
     data class UpdateAvailable(val manifest: AppReleaseManifest) : AppUpdateCheckOutcome
     data object UpToDate : AppUpdateCheckOutcome
@@ -226,13 +238,74 @@ class ApkInstallGate(
 ) {
     private val gateMutex = Mutex()
 
+    internal fun targetApkFile(manifest: AppReleaseManifest): File? {
+        val rawName = manifest.apkKey.substringAfterLast('/')
+        if (rawName.isBlank()) return null
+        val base = rawName.removeSuffix(".apk")
+        val shortSha = manifest.sha256.trim().lowercase().take(12)
+        val fileName = if (shortSha.isNotEmpty()) "${base}_v${manifest.versionCode}_${shortSha}.apk" else rawName
+        return File(updatesDir, fileName)
+    }
+
+    /**
+     * 仅校验本地缓存目录中是否已存在完整且签名匹配的 APK（不触发网络下载）。
+     * 若文件存在但哈希或签名不匹配，立即删除并返回 null。
+     * 当 [cleanupOthers] 为 true 时，在同一互斥锁内清理其余过期 APK，避免与并发下载产生竞态。
+     */
+    suspend fun findVerifiedCachedApk(
+        manifest: AppReleaseManifest,
+        cleanupOthers: Boolean = false,
+    ): File? = gateMutex.withLock {
+        val targetApk = targetApkFile(manifest) ?: return@withLock null
+        currentCoroutineContext().ensureActive()
+        if (!targetApk.exists() || !targetApk.isFile) return@withLock null
+        val cachedSha = runCatching { S3SigV4.sha256Hex(targetApk) }.getOrDefault("")
+        currentCoroutineContext().ensureActive()
+        if (!cachedSha.equals(manifest.sha256.trim(), ignoreCase = true)) {
+            targetApk.delete()
+            return@withLock null
+        }
+        val identity = verifyArchiveIdentity(targetApk, manifest)
+        currentCoroutineContext().ensureActive()
+        when (identity) {
+            ApkVerificationResult.Verified -> {
+                if (cleanupOthers && updatesDir.exists() && updatesDir.isDirectory) {
+                    updatesDir.listFiles()?.forEach { f ->
+                        if (f.isFile && f.name.endsWith(".apk", ignoreCase = true) && f.name != targetApk.name) {
+                            f.delete()
+                        }
+                    }
+                }
+                targetApk
+            }
+            is ApkVerificationResult.Rejected -> {
+                targetApk.delete()
+                null
+            }
+        }
+    }
+
+    /** 清理已过期或无用的缓存 APK（保留指定文件名） */
+    suspend fun cleanupOtherApks(keepFileName: String? = null) = gateMutex.withLock {
+        if (!updatesDir.exists() || !updatesDir.isDirectory) return@withLock
+        updatesDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name.endsWith(".apk", ignoreCase = true) && f.name != keepFileName) {
+                f.delete()
+            }
+        }
+    }
+
     suspend fun acquireVerifiedApk(
         manifest: AppReleaseManifest,
         downloadToStaging: suspend (stagingApk: File) -> Unit,
     ): ApkGateOutcome = gateMutex.withLock {
         updatesDir.mkdirs()
-        val fileName = manifest.apkKey.substringAfterLast('/')
-        val targetApk = File(updatesDir, fileName)
+        val targetApk = targetApkFile(manifest)
+            ?: return@withLock ApkGateOutcome.Rejected(
+                ApkVerificationFailureKind.UNREADABLE_ARCHIVE,
+                "云端安装包文件名无效",
+            )
+        val fileName = targetApk.name
 
         // 1. 缓存路径：同样经过完整身份与签名校验
         currentCoroutineContext().ensureActive()
@@ -485,6 +558,9 @@ class AppUpdateManager(
     private val _latestAvailable = MutableStateFlow<AppReleaseManifest?>(loadCachedAvailableManifest())
     val latestAvailable: StateFlow<AppReleaseManifest?> = _latestAvailable.asStateFlow()
 
+    private val _readyUpdate = MutableStateFlow<ReadyAppUpdate?>(null)
+    val readyUpdate: StateFlow<ReadyAppUpdate?> = _readyUpdate.asStateFlow()
+
     private val checkMutex = Mutex()
     private val stateLock = Any()
     private val activeCall = AtomicReference<Call?>(null)
@@ -574,8 +650,106 @@ class AppUpdateManager(
         return out.toString(Charsets.UTF_8.name())
     }
 
+    private val readyCacheMutex = Mutex()
+    private val silentRetryDeadlines = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
     private fun isDownloadOrInstallActive(): Boolean =
         _state.value is AppUpdateState.Downloading || _state.value is AppUpdateState.ReadyToInstall
+
+    /** 启动时快速恢复已下载并通过校验的本地缓存更新，同时在同一互斥锁下清理已过期旧包 */
+    suspend fun restoreReadyUpdateFromCache(
+        currentVersionCode: Int = BuildConfig.VERSION_CODE,
+    ): ReadyAppUpdate? = withContext(Dispatchers.IO) {
+        readyCacheMutex.withLock {
+            // 若当前已有下载进行中，绝不清理或覆盖其缓存目录，直接返回当前状态
+            if (synchronized(stateLock) { activeDownloadJob?.isActive == true }) {
+                return@withLock _readyUpdate.value
+            }
+            val cached = _latestAvailable.value ?: loadCachedAvailableManifest(currentVersionCode)?.also {
+                _latestAvailable.value = it
+            }
+            if (cached == null || !AppUpdatePolicy.hasUpdate(currentVersionCode, cached)) {
+                _readyUpdate.value = null
+                if (!isDownloadOrInstallActive()) {
+                    installGate.cleanupOtherApks(keepFileName = null)
+                }
+                return@withLock null
+            }
+            if (cached.versionCode == prefs.ignoredUpdateVersionCode()) {
+                _readyUpdate.value = null
+                return@withLock null
+            }
+            val verifiedFile = installGate.findVerifiedCachedApk(cached, cleanupOthers = !isDownloadOrInstallActive())
+            if (verifiedFile != null) {
+                val ready = ReadyAppUpdate(cached, verifiedFile)
+                _readyUpdate.value = ready
+                ready
+            } else {
+                _readyUpdate.value = null
+                null
+            }
+        }
+    }
+
+    /**
+     * 后台静默检查并自动下载新版本（不弹打断对话框）：
+     * 下载并校验完成后通过 readyUpdate 通知首页在数据同步旁展示「安装 vX.Y」提示。
+     */
+    suspend fun checkAndAutoDownloadInBackground(
+        currentVersionCode: Int = BuildConfig.VERSION_CODE,
+    ) = withContext(Dispatchers.IO) {
+        val cachedReady = restoreReadyUpdateFromCache(currentVersionCode)
+        val outcome = checkForUpdate(manual = false, currentVersionCode = currentVersionCode)
+        if (outcome is AppUpdateCheckOutcome.UpdateAvailable) {
+            val manifest = outcome.manifest
+            if (manifest.versionCode == prefs.ignoredUpdateVersionCode()) return@withContext
+            val alreadyReady = cachedReady != null &&
+                cachedReady.matches(manifest) &&
+                cachedReady.apkFile.exists()
+            if (alreadyReady) return@withContext
+            val retryDeadline = silentRetryDeadlines[manifest.artifactKey()] ?: 0L
+            if (System.currentTimeMillis() < retryDeadline) return@withContext
+            downloadAndVerify(manifest, silent = true)
+        }
+    }
+
+    /**
+     * 统一安装入口（首页一键安装与权限返回均走此方法）：
+     * - 校验目标文件与当前清单（versionCode + apkKey + sha256 + 签名）仍完全匹配；
+     * - 校验通过则按需更新 ReadyToInstall 状态并返回已验证的 APK 文件；
+     * - 若缓存已缺失或与清单不符，自动清理就绪提示并切入交互式重新下载。
+     */
+    suspend fun prepareReadyInstall(
+        ready: ReadyAppUpdate,
+        showDialogIfReady: Boolean,
+    ): File? = withContext(Dispatchers.IO) {
+        val verified = readyCacheMutex.withLock {
+            installGate.findVerifiedCachedApk(ready.manifest, cleanupOthers = false)
+        }
+        if (verified != null) {
+            val freshReady = ReadyAppUpdate(ready.manifest, verified)
+            synchronized(stateLock) {
+                _readyUpdate.value = freshReady
+                if (showDialogIfReady) {
+                    _state.value = AppUpdateState.ReadyToInstall(ready.manifest, verified)
+                }
+            }
+            verified
+        } else {
+            synchronized(stateLock) {
+                if (_readyUpdate.value?.matches(ready.manifest) == true) {
+                    _readyUpdate.value = null
+                }
+            }
+            downloadAndVerify(ready.manifest, silent = false)
+            null
+        }
+    }
+
+    /** 打开已就绪安装对话框（无安装权限引导或安装器调起失败兜底时使用） */
+    suspend fun presentReadyInstall(ready: ReadyAppUpdate) {
+        prepareReadyInstall(ready = ready, showDialogIfReady = true)
+    }
 
     suspend fun checkForUpdate(
         manual: Boolean,
@@ -603,17 +777,7 @@ class AppUpdateManager(
                 val cached = _latestAvailable.value ?: loadCachedAvailableManifest(currentVersionCode)?.also {
                     _latestAvailable.value = it
                 }
-                if (cached != null && !isDownloadOrInstallActive() && AppUpdatePolicy.shouldPromptOnDailyCheck(
-                        manifest = cached,
-                        currentVersionCode = currentVersionCode,
-                        ignoredVersionCode = prefs.ignoredUpdateVersionCode(),
-                        todayEpochDay = todayEpochDay,
-                        lastPromptedEpochDay = prefs.lastUpdatePromptDay(),
-                        lastPromptedVersionCode = prefs.lastUpdatePromptVersionCode(),
-                    )
-                ) {
-                    prefs.setLastUpdatePrompt(todayEpochDay, cached.versionCode)
-                    _state.value = AppUpdateState.Available(cached)
+                if (cached != null && cached.versionCode != prefs.ignoredUpdateVersionCode()) {
                     return@withContext AppUpdateCheckOutcome.UpdateAvailable(cached)
                 }
                 return@withContext AppUpdateCheckOutcome.UpToDate
@@ -647,26 +811,28 @@ class AppUpdateManager(
                     if (isDownloadOrInstallActive()) {
                         return@withContext AppUpdateCheckOutcome.UpdateAvailable(manifest)
                     }
-                    val shouldShow = manual || AppUpdatePolicy.shouldPromptOnDailyCheck(
-                        manifest = manifest,
-                        currentVersionCode = currentVersionCode,
-                        ignoredVersionCode = prefs.ignoredUpdateVersionCode(),
-                        todayEpochDay = todayEpochDay,
-                        lastPromptedEpochDay = prefs.lastUpdatePromptDay(),
-                        lastPromptedVersionCode = prefs.lastUpdatePromptVersionCode(),
-                    )
-                    if (shouldShow) {
-                        if (manual && prefs.ignoredUpdateVersionCode() == manifest.versionCode) {
+                    if (manual) {
+                        if (prefs.ignoredUpdateVersionCode() == manifest.versionCode) {
                             prefs.setIgnoredUpdateVersionCode(0)
                         }
                         prefs.setLastUpdatePrompt(todayEpochDay, manifest.versionCode)
-                        _state.value = AppUpdateState.Available(manifest)
-                    } else if (manual && _state.value is AppUpdateState.Checking) {
-                        _state.value = AppUpdateState.Idle
+                        val existingReady = _readyUpdate.value
+                        if (existingReady != null &&
+                            existingReady.matches(manifest) &&
+                            existingReady.apkFile.exists()
+                        ) {
+                            _state.value = AppUpdateState.ReadyToInstall(manifest, existingReady.apkFile)
+                        } else {
+                            if (existingReady != null && !existingReady.matches(manifest)) {
+                                _readyUpdate.value = null
+                            }
+                            _state.value = AppUpdateState.Available(manifest)
+                        }
                     }
                     AppUpdateCheckOutcome.UpdateAvailable(manifest)
                 } else {
                     _latestAvailable.value = null
+                    _readyUpdate.value = null
                     prefs.setCachedUpdateManifestJson(null)
                     if (manual && _state.value is AppUpdateState.Checking) _state.value = AppUpdateState.Idle
                     AppUpdateCheckOutcome.UpToDate
@@ -712,12 +878,15 @@ class AppUpdateManager(
         stagingApk: File,
         myAttempt: Long,
         enforceMinSpeed: Boolean,
+        silent: Boolean,
     ) {
         if (!isAttemptCurrentAndUncancelled(myAttempt)) throw CancellationException("下载已取消")
         stagingApk.delete()
-        synchronized(stateLock) {
-            if (isAttemptCurrentAndUncancelled(myAttempt)) {
-                _state.value = AppUpdateState.Downloading(manifest, 0L, manifest.sizeBytes, route.label, 0L)
+        if (!silent) {
+            synchronized(stateLock) {
+                if (isAttemptCurrentAndUncancelled(myAttempt)) {
+                    _state.value = AppUpdateState.Downloading(manifest, 0L, manifest.sizeBytes, route.label, 0L)
+                }
             }
         }
         val url = route.buildUrl(GitHubUpdatePolicy.apkUrl(repo, manifest))
@@ -732,6 +901,9 @@ class AppUpdateManager(
         }
         val call = routeClient.newCall(req)
         activeCall.set(call)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
 
         val requestStartMs = monotonicNowMs()
         val streamStartMs = AtomicLong(0L)
@@ -768,15 +940,17 @@ class AppUpdateManager(
                                 }
                                 val speedBps = DownloadSpeedEvaluator.evaluateWindowSpeedBps(samples, now) ?: 0L
                                 currentSpeedAtomic.set(speedBps)
-                                synchronized(stateLock) {
-                                    if (isAttemptCurrentAndUncancelled(myAttempt)) {
-                                        _state.value = AppUpdateState.Downloading(
-                                            manifest = manifest,
-                                            downloadedBytes = downloadedAtomic.get(),
-                                            totalBytes = totalBytesAtomic.get(),
-                                            routeLabel = route.label,
-                                            speedBytesPerSec = speedBps,
-                                        )
+                                if (!silent) {
+                                    synchronized(stateLock) {
+                                        if (isAttemptCurrentAndUncancelled(myAttempt)) {
+                                            _state.value = AppUpdateState.Downloading(
+                                                manifest = manifest,
+                                                downloadedBytes = downloadedAtomic.get(),
+                                                totalBytes = totalBytesAtomic.get(),
+                                                routeLabel = route.label,
+                                                speedBytesPerSec = speedBps,
+                                            )
+                                        }
                                     }
                                 }
                                 if (DownloadSpeedEvaluator.isTooSlow(samples, now)) {
@@ -845,15 +1019,17 @@ class AppUpdateManager(
                                             val elapsed = (now - streamStartMs.get()).coerceAtLeast(1L)
                                             if (elapsed >= 1_000L) (downloaded * 1_000L) / elapsed else 0L
                                         }
-                                        synchronized(stateLock) {
-                                            if (isAttemptCurrentAndUncancelled(myAttempt)) {
-                                                _state.value = AppUpdateState.Downloading(
-                                                    manifest = manifest,
-                                                    downloadedBytes = downloaded,
-                                                    totalBytes = total,
-                                                    routeLabel = route.label,
-                                                    speedBytesPerSec = speedBps,
-                                                )
+                                        if (!silent) {
+                                            synchronized(stateLock) {
+                                                if (isAttemptCurrentAndUncancelled(myAttempt)) {
+                                                    _state.value = AppUpdateState.Downloading(
+                                                        manifest = manifest,
+                                                        downloadedBytes = downloaded,
+                                                        totalBytes = total,
+                                                        routeLabel = route.label,
+                                                        speedBytesPerSec = speedBps,
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -880,23 +1056,44 @@ class AppUpdateManager(
                 throw IOException("当前线路返回安装包校验不匹配，切换下一线路")
             }
         } finally {
+            cancelHandle?.dispose()
             activeCall.compareAndSet(call, null)
         }
     }
 
-    suspend fun downloadAndVerify(manifest: AppReleaseManifest) = withContext(Dispatchers.IO) {
+    suspend fun downloadAndVerify(
+        manifest: AppReleaseManifest,
+        silent: Boolean = false,
+    ) = withContext(Dispatchers.IO) {
         val githubRepo = configuredGithubRepo()
         if (githubRepo == null) {
-            _state.value = AppUpdateState.Error("未找到可用的 GitHub 更新源", manifest)
+            if (!silent) _state.value = AppUpdateState.Error("未找到可用的 GitHub 更新源", manifest)
             return@withContext
         }
         if (!AppUpdatePolicy.isSafeApkKey(manifest.apkKey) || !AppUpdatePolicy.isValidSha256(manifest.sha256)) {
-            _state.value = AppUpdateState.Error("云端安装包校验信息无效", manifest)
+            if (!silent) _state.value = AppUpdateState.Error("云端安装包校验信息无效", manifest)
             return@withContext
         }
-
-        val myAttempt = downloadAttemptSeq.incrementAndGet()
-        activeDownloadJob = coroutineContext[Job]
+        if (!silent) {
+            silentRetryDeadlines.remove(manifest.artifactKey())
+        }
+        val myAttempt: Long
+        val priorJobToJoin: Job?
+        synchronized(stateLock) {
+            if (silent && (isDownloadOrInstallActive() || activeDownloadJob?.isActive == true)) {
+                return@withContext
+            }
+            priorJobToJoin = if (!silent && activeDownloadJob?.isActive == true) {
+                cancelledAttemptWatermark.set(downloadAttemptSeq.get())
+                activeCall.getAndSet(null)?.cancel()
+                activeDownloadJob?.also { it.cancel() }
+            } else {
+                null
+            }
+            myAttempt = downloadAttemptSeq.incrementAndGet()
+            activeDownloadJob = coroutineContext[Job]
+        }
+        priorJobToJoin?.join()
         try {
             val outcome = installGate.acquireVerifiedApk(manifest) { stagingApk ->
                 val proxyRoutes = GitHubUpdatePolicy.buildDownloadRouteOrder(
@@ -919,7 +1116,7 @@ class AppUpdateManager(
                 for (route in proxyRoutes) {
                     triedProxyPrefixes.add(route.prefix)
                     try {
-                        tryDownloadRoute(githubRepo, route, manifest, stagingApk, myAttempt, enforceMinSpeed = true)
+                        tryDownloadRoute(githubRepo, route, manifest, stagingApk, myAttempt, enforceMinSpeed = true, silent = silent)
                         activeRoute = route
                         prefs.setLastWorkingUpdateProxy(route.prefix)
                         downloadedOk = true
@@ -951,7 +1148,7 @@ class AppUpdateManager(
                         for (prefix in freshProxies) {
                             val route = GitHubRoute.Proxy(prefix)
                             try {
-                                tryDownloadRoute(githubRepo, route, manifest, stagingApk, myAttempt, enforceMinSpeed = true)
+                                tryDownloadRoute(githubRepo, route, manifest, stagingApk, myAttempt, enforceMinSpeed = true, silent = silent)
                                 activeRoute = route
                                 prefs.setLastWorkingUpdateProxy(prefix)
                                 downloadedOk = true
@@ -973,7 +1170,7 @@ class AppUpdateManager(
                 // 3. 回退 GitHub 直连（不强制低速掐断）
                 if (!downloadedOk && isAttemptCurrentAndUncancelled(myAttempt)) {
                     try {
-                        tryDownloadRoute(githubRepo, GitHubRoute.Direct, manifest, stagingApk, myAttempt, enforceMinSpeed = false)
+                        tryDownloadRoute(githubRepo, GitHubRoute.Direct, manifest, stagingApk, myAttempt, enforceMinSpeed = false, silent = silent)
                         activeRoute = GitHubRoute.Direct
                         downloadedOk = true
                     } catch (e: CancellationException) {
@@ -988,7 +1185,7 @@ class AppUpdateManager(
                 val fallbackSlow = bestSlowProxy?.first
                 if (!downloadedOk && fallbackSlow != null && isAttemptCurrentAndUncancelled(myAttempt)) {
                     try {
-                        tryDownloadRoute(githubRepo, fallbackSlow, manifest, stagingApk, myAttempt, enforceMinSpeed = false)
+                        tryDownloadRoute(githubRepo, fallbackSlow, manifest, stagingApk, myAttempt, enforceMinSpeed = false, silent = silent)
                         activeRoute = fallbackSlow
                         downloadedOk = true
                     } catch (e: CancellationException) {
@@ -1006,35 +1203,55 @@ class AppUpdateManager(
             coroutineContext.ensureActive()
             synchronized(stateLock) {
                 if (!isAttemptCurrentAndUncancelled(myAttempt)) {
-                    if (myAttempt == downloadAttemptSeq.get()) {
+                    if (!silent && myAttempt == downloadAttemptSeq.get()) {
                         _state.value = AppUpdateState.Idle
                     }
                     return@withContext
                 }
                 when (outcome) {
-                    is ApkGateOutcome.Ready -> _state.value = AppUpdateState.ReadyToInstall(manifest, outcome.apkFile)
-                    is ApkGateOutcome.Rejected -> _state.value = AppUpdateState.Error(outcome.message, manifest)
+                    is ApkGateOutcome.Ready -> {
+                        silentRetryDeadlines.remove(manifest.artifactKey())
+                        _readyUpdate.value = ReadyAppUpdate(manifest, outcome.apkFile)
+                        if (!silent) {
+                            _state.value = AppUpdateState.ReadyToInstall(manifest, outcome.apkFile)
+                        }
+                    }
+                    is ApkGateOutcome.Rejected -> {
+                        if (silent) {
+                            silentRetryDeadlines[manifest.artifactKey()] =
+                                System.currentTimeMillis() + SILENT_RETRY_BACKOFF_MS
+                        } else {
+                            _state.value = AppUpdateState.Error(outcome.message, manifest)
+                        }
+                    }
                 }
             }
         } catch (t: CancellationException) {
             synchronized(stateLock) {
-                if (myAttempt == downloadAttemptSeq.get()) {
+                if (!silent && myAttempt == downloadAttemptSeq.get()) {
                     _state.value = AppUpdateState.Idle
                 }
             }
             throw t
         } catch (t: Throwable) {
             synchronized(stateLock) {
-                if (isAttemptCurrentAndUncancelled(myAttempt)) {
-                    _state.value = AppUpdateState.Error(t.message ?: "下载失败，请检查网络后重试", manifest)
-                } else if (myAttempt == downloadAttemptSeq.get()) {
-                    _state.value = AppUpdateState.Idle
+                if (silent) {
+                    silentRetryDeadlines[manifest.artifactKey()] =
+                        System.currentTimeMillis() + SILENT_RETRY_BACKOFF_MS
+                } else {
+                    if (isAttemptCurrentAndUncancelled(myAttempt)) {
+                        _state.value = AppUpdateState.Error(t.message ?: "下载失败，请检查网络后重试", manifest)
+                    } else if (myAttempt == downloadAttemptSeq.get()) {
+                        _state.value = AppUpdateState.Idle
+                    }
                 }
             }
         } finally {
-            if (activeDownloadJob == coroutineContext[Job]) {
-                activeCall.set(null)
-                activeDownloadJob = null
+            synchronized(stateLock) {
+                if (activeDownloadJob == coroutineContext[Job]) {
+                    activeCall.set(null)
+                    activeDownloadJob = null
+                }
             }
         }
     }
@@ -1050,6 +1267,9 @@ class AppUpdateManager(
 
     fun ignoreVersion(versionCode: Int) {
         prefs.setIgnoredUpdateVersionCode(versionCode)
+        if (_readyUpdate.value?.manifest?.versionCode == versionCode) {
+            _readyUpdate.value = null
+        }
         _state.value = AppUpdateState.Idle
     }
 
@@ -1060,6 +1280,8 @@ class AppUpdateManager(
     }
 
     companion object {
+        private const val SILENT_RETRY_BACKOFF_MS = 30L * 60_000L
+
         fun canInstallPackages(context: Context): Boolean =
             context.packageManager.canRequestPackageInstalls()
 

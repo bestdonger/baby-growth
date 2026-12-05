@@ -3510,10 +3510,9 @@ private fun DiaryMemoriesCard(
     onDismiss: () -> Unit,
 ) {
     val sem = AppTheme.colors
-    Surface(
+    KeepsakeSurfaceCard(
         shape = RoundedCornerShape(AppRadius.Card),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+        accentWash = sem.brandContainer,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(

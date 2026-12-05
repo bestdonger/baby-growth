@@ -18,6 +18,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -31,6 +32,7 @@ import com.family.babygrowth.data.Formatters
 import com.family.babygrowth.data.update.AppUpdateManager
 import com.family.babygrowth.data.update.AppUpdatePolicy
 import com.family.babygrowth.data.update.AppUpdateState
+import com.family.babygrowth.data.update.ReadyAppUpdate
 import kotlinx.coroutines.launch
 
 @Composable
@@ -40,14 +42,17 @@ fun AppUpdateDialogHost(manager: AppUpdateManager) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val state by manager.state.collectAsState()
 
-    var waitingInstallPermission by remember { mutableStateOf(false) }
+    var waitingInstallPermission by rememberSaveable { mutableStateOf(false) }
     var autoLaunchedApkPath by remember { mutableStateOf<String?>(null) }
+    var launchError by remember(state) { mutableStateOf<String?>(null) }
 
     fun launchInstaller(apkPath: java.io.File): Boolean {
-        return runCatching {
+        val ok = runCatching {
             context.startActivity(AppUpdateManager.buildInstallApkIntent(context, apkPath))
             true
         }.getOrDefault(false)
+        launchError = if (ok) null else "无法调起系统安装器，请点击下方按钮重试或检查系统安装权限。"
+        return ok
     }
 
     // 下载校验完毕后，如果已拥有「安装未知应用」权限，自动调起系统安装器一次
@@ -60,19 +65,31 @@ fun AppUpdateDialogHost(manager: AppUpdateManager) {
         val path = ready.apkFile.absolutePath
         if (autoLaunchedApkPath != path && AppUpdateManager.canInstallPackages(context)) {
             autoLaunchedApkPath = path
-            launchInstaller(ready.apkFile)
+            val verified = manager.prepareReadyInstall(
+                ready = ReadyAppUpdate(ready.manifest, ready.apkFile),
+                showDialogIfReady = true,
+            )
+            if (verified != null) launchInstaller(verified)
         }
     }
 
-    // 用户从系统「允许安装未知应用」设置页返回后，自动继续拉起安装器
+    // 用户从系统「允许安装未知应用」设置页返回后，重新校验并自动继续拉起安装器
     DisposableEffect(lifecycleOwner, state, waitingInstallPermission) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME && waitingInstallPermission) {
                 val ready = state as? AppUpdateState.ReadyToInstall
                 if (ready != null && AppUpdateManager.canInstallPackages(context)) {
                     waitingInstallPermission = false
-                    autoLaunchedApkPath = ready.apkFile.absolutePath
-                    launchInstaller(ready.apkFile)
+                    scope.launch {
+                        val verified = manager.prepareReadyInstall(
+                            ready = ReadyAppUpdate(ready.manifest, ready.apkFile),
+                            showDialogIfReady = true,
+                        )
+                        if (verified != null) {
+                            autoLaunchedApkPath = verified.absolutePath
+                            launchInstaller(verified)
+                        }
+                    }
                 }
             }
         }
@@ -197,17 +214,37 @@ fun AppUpdateDialogHost(manager: AppUpdateManager) {
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.primary,
                         )
+                        launchError?.let { err ->
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
                     }
                 },
                 confirmButton = {
                     Button(
                         onClick = {
                             if (AppUpdateManager.canInstallPackages(context)) {
-                                launchInstaller(s.apkFile)
+                                scope.launch {
+                                    val verified = manager.prepareReadyInstall(
+                                        ready = ReadyAppUpdate(s.manifest, s.apkFile),
+                                        showDialogIfReady = true,
+                                    )
+                                    if (verified != null) launchInstaller(verified)
+                                }
                             } else {
-                                waitingInstallPermission = true
-                                runCatching {
+                                val opened = runCatching {
                                     context.startActivity(AppUpdateManager.buildUnknownSourcesSettingsIntent(context))
+                                    true
+                                }.getOrDefault(false)
+                                if (opened) {
+                                    waitingInstallPermission = true
+                                    launchError = null
+                                } else {
+                                    waitingInstallPermission = false
+                                    launchError = "无法自动打开系统安装权限设置，请在系统「设置 → 应用 → 宝宝成长记 → 安装未知应用」中手动开启后重试。"
                                 }
                             }
                         },

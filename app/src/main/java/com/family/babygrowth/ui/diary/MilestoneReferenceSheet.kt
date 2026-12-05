@@ -69,6 +69,7 @@ import com.family.babygrowth.data.DevelopmentalMilestoneCatalog
 import com.family.babygrowth.data.DevelopmentalMilestoneRef
 import com.family.babygrowth.data.MilestoneDomain
 import com.family.babygrowth.data.db.DiaryEntry
+import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
 import com.family.babygrowth.ui.theme.AppSemanticColors
 import com.family.babygrowth.ui.theme.AppTheme
 import kotlinx.coroutines.launch
@@ -131,10 +132,11 @@ fun MilestoneReferenceEntryCard(
     val ageText = remember(childBirthDay, todayEpochDay) {
         DevelopmentalMilestoneCatalog.formatAgeAtEpochDay(childBirthDay, todayEpochDay)
     }
-    Surface(
+    val sem = AppTheme.colors
+    KeepsakeSurfaceCard(
         onClick = onOpenGuide,
         shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+        accentWash = sem.brandContainer,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
@@ -150,7 +152,7 @@ fun MilestoneReferenceEntryCard(
                     text = "0–36 月发育里程碑时间线",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.semantics { heading() },

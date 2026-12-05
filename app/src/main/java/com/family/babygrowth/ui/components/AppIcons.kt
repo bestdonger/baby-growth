@@ -430,4 +430,25 @@ object AppIcons {
             }
         }
     }
+
+    /** 更新安装：向下箭头 + 托盘 */
+    val UpdateInstall: ImageVector by lazy {
+        outlineIcon("UpdateInstall") {
+            strokePath(2.0f) {
+                moveTo(12f, 4.5f)
+                verticalLineTo(14.5f)
+                moveTo(8.2f, 10.8f)
+                lineTo(12f, 14.8f)
+                lineTo(15.8f, 10.8f)
+            }
+            strokePath(2.0f) {
+                moveTo(5.5f, 16.5f)
+                verticalLineTo(18f)
+                arcToRelative(1.5f, 1.5f, 0f, false, false, 1.5f, 1.5f)
+                horizontalLineTo(17f)
+                arcToRelative(1.5f, 1.5f, 0f, false, false, 1.5f, -1.5f)
+                verticalLineTo(16.5f)
+            }
+        }
+    }
 }

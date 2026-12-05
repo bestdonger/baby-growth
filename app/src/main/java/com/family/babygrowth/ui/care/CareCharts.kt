@@ -16,8 +16,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -52,6 +50,7 @@ import com.family.babygrowth.data.CareKind
 import com.family.babygrowth.data.CareQuickHelper
 import com.family.babygrowth.data.Formatters
 import com.family.babygrowth.data.db.CareLog
+import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
 import com.family.babygrowth.ui.theme.AppTheme
 import androidx.compose.runtime.collectAsState
 import java.time.Instant
@@ -472,9 +471,8 @@ fun CareRhythmAndTrendCard(
         effectiveNowMillis = maxOf(nowMillis, System.currentTimeMillis())
     }
 
-    Card(
+    KeepsakeSurfaceCard(
         shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(

@@ -8,8 +8,10 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -28,8 +30,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -58,6 +58,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -79,7 +80,9 @@ import com.family.babygrowth.data.SolidLedgerSnapshot
 import com.family.babygrowth.data.SolidReaction
 import com.family.babygrowth.data.db.CareLog
 import com.family.babygrowth.data.db.Child
+import com.family.babygrowth.ui.components.AmbientTopWash
 import com.family.babygrowth.ui.components.EmptyPlaceholder
+import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.theme.AppTheme
 import kotlinx.coroutines.CancellationException
@@ -162,33 +165,39 @@ fun SolidFoodLedgerScreen(
     }
     val hasActiveFilterOrQuery = query.isNotBlank() || filter != SolidLedgerFilter.ALL
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        topBar = {
-            TopAppBar(
-                title = { Text("辅食台账") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                actions = {
-                    TextButton(
-                        onClick = {
-                            editingMealId = null
-                            editingSnapshot = null
-                            saveErrorText = null
-                            showEditor = true
-                        },
-                    ) {
-                        Text("+ 记辅食", fontWeight = FontWeight.SemiBold)
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-            )
-        },
-    ) { innerPadding ->
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        AmbientTopWash(height = 180.dp)
+        Scaffold(
+            containerColor = Color.Transparent,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            topBar = {
+                TopAppBar(
+                    title = { Text("辅食台账") },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                        }
+                    },
+                    actions = {
+                        TextButton(
+                            onClick = {
+                                editingMealId = null
+                                editingSnapshot = null
+                                saveErrorText = null
+                                showEditor = true
+                            },
+                        ) {
+                            Text("+ 记辅食", fontWeight = FontWeight.SemiBold)
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
+                )
+            },
+        ) { innerPadding ->
         LazyColumn(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -432,7 +441,7 @@ fun SolidFoodLedgerScreen(
                     }
                     items(searchRes.untaggedLegacyLogs, key = { "legacy_${it.id}" }) { log ->
                         val legacyReaction = SolidReaction.normalize(log.solidDetails?.reaction)
-                        Card(
+                        KeepsakeSurfaceCard(
                             onClick = {
                                 editingMealId = log.id
                                 editingSnapshot = log
@@ -440,7 +449,7 @@ fun SolidFoodLedgerScreen(
                                 showEditor = true
                             },
                             shape = RoundedCornerShape(14.dp),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                            accentWash = sem.accentSolidBg,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Row(
@@ -480,6 +489,7 @@ fun SolidFoodLedgerScreen(
             }
 
             item(key = "ledger_bottom_spacer") { Spacer(Modifier.height(16.dp)) }
+        }
         }
     }
 
@@ -583,9 +593,8 @@ private fun SolidFoodSummaryHeaderCard(
     val sem = AppTheme.colors
     val firstDate = remember(summary.firstTriedAt) { formatCompactSolidDate(summary.firstTriedAt) }
     val lastDate = remember(summary.lastTriedAt) { formatCompactSolidDate(summary.lastTriedAt) }
-    Card(
+    KeepsakeSurfaceCard(
         shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier
             .fillMaxWidth()
             .semantics {
