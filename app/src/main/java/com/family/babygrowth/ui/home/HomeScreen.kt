@@ -147,7 +147,10 @@ fun HomeScreen(
     val haptic = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
-    val today = rememberCurrentDate()
+    var careNowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val today = remember(careNowMillis) {
+        java.time.Instant.ofEpochMilli(careNowMillis).atZone(java.time.ZoneId.systemDefault()).toLocalDate()
+    }
     val todayStart = remember(today) { today.startOfDayMillis() }
     val todayEnd = remember(today) { today.plusDays(1).startOfDayMillis() }
 
@@ -219,7 +222,9 @@ fun HomeScreen(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                freshnessNowMillis = System.currentTimeMillis()
+                val now = System.currentTimeMillis()
+                freshnessNowMillis = now
+                careNowMillis = now
                 resumeTick++
             }
         }
@@ -227,13 +232,46 @@ fun HomeScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // 独立于睡眠秒级计时器的分钟整点节拍，确保“刚刚同步 → 1 分钟前同步”与分钟级汇总准时更新，不触发每秒整页重组
+    // 独立于睡眠秒级计时器的精准进位时钟：
+    // - 顶部同步新鲜度按自然分钟刷新；
+    // - 今日照护（睡眠累计并集、已睡/已清醒、上次奶、上次尿布）按 CareQuickHelper.nextHomeCareTickDelayMs 精确进位，0 秒滞后。
     LaunchedEffect(syncStatus.lastVerifiedSyncAt, resumeTick) {
         while (true) {
             val now = System.currentTimeMillis()
             freshnessNowMillis = now
             val nextMinuteWait = (60_000L - (now % 60_000L)).coerceAtLeast(1_000L)
             delay(nextMinuteWait)
+        }
+    }
+
+    val activeSleepsForChild = remember(rawActiveSleeps, child.id) {
+        rawActiveSleeps.orEmpty().filter { it.childId == child.id && it.end == null }
+    }
+    LaunchedEffect(
+        child.id,
+        todayStart,
+        todayEnd,
+        todayCare,
+        activeSleepsForChild,
+        latestCompletedSleep,
+        latestMilk,
+        latestDiaper,
+        resumeTick,
+    ) {
+        while (true) {
+            val now = System.currentTimeMillis()
+            careNowMillis = now
+            val waitMs = CareQuickHelper.nextHomeCareTickDelayMs(
+                todaySleepLogs = todayCare,
+                activeSleeps = activeSleepsForChild,
+                latestCompletedSleep = latestCompletedSleep,
+                latestMilk = latestMilk,
+                latestDiaper = latestDiaper,
+                dayStart = todayStart,
+                dayEnd = todayEnd,
+                nowMillis = now,
+            )
+            delay(waitMs)
         }
     }
 
@@ -249,7 +287,7 @@ fun HomeScreen(
         SyncFreshnessPolicy.resolve(syncStatus, effectiveLocalFingerprint, freshnessNowMillis)
     }
 
-    val nowMillis = freshnessNowMillis
+    val nowMillis = careNowMillis
     val sleepPresentation = remember(child.id, rawActiveSleeps, nowMillis) {
         ActiveSleepPresentation.resolve(
             expectedChildId = child.id,
@@ -366,9 +404,16 @@ fun HomeScreen(
                 val syncChipClick: () -> Unit = {
                     when {
                         syncFreshness.opensConfig -> onOpenCloudSync()
+                        syncFreshness.canTapPause -> {
+                            container.webDavSync.pauseSync()
+                            scope.launch {
+                                snackbarHostState.currentSnackbarData?.dismiss()
+                                snackbarHostState.showSnackbar("已暂停同步，下次将按文件断点继续")
+                            }
+                        }
                         syncFreshness.canTapRefresh -> {
                             scope.launch {
-                                container.webDavSync.syncNow(isBackgroundAuto = false)
+                                container.webDavSync.resumeSync()
                             }
                         }
                     }
@@ -588,26 +633,41 @@ fun HomeScreen(
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onBackground,
                         )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        Box(
+                            contentAlignment = Alignment.CenterEnd,
                             modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .clip(RoundedCornerShape(AppRadius.Pill))
-                                .clickable { onOpenCare(null) }
-                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                                .clickable(role = Role.Button, onClick = { onOpenCare(null) })
+                                .semantics(mergeDescendants = true) {
+                                    role = Role.Button
+                                    contentDescription = "打开完整照护手账"
+                                },
                         ) {
-                            Text(
-                                text = "完整手账",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = sem.stamp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Icon(
-                                imageVector = JournalIcons.ChevronRight,
-                                contentDescription = null,
-                                tint = sem.stamp,
-                                modifier = Modifier.size(13.dp),
-                            )
+                            Surface(
+                                shape = RoundedCornerShape(AppRadius.Pill),
+                                color = sem.brandContainer.copy(alpha = if (sem.isDark) 0.55f else 0.72f),
+                                border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.primary.copy(alpha = if (sem.isDark) 0.34f else 0.22f)),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                ) {
+                                    Text(
+                                        text = "完整手账",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = sem.onBrandContainer,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Icon(
+                                        imageVector = JournalIcons.ChevronRight,
+                                        contentDescription = null,
+                                        tint = sem.onBrandContainer,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -617,6 +677,7 @@ fun HomeScreen(
                             ActiveTimerBanner(
                                 timer = mode.timer,
                                 elapsedMillis = mode.elapsedMillis,
+                                resumeTick = resumeTick,
                                 onStop = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     val timerId = mode.timer.id
@@ -641,9 +702,6 @@ fun HomeScreen(
                         HomeSleepBannerMode.Loading, HomeSleepBannerMode.LastFeed -> Unit
                     }
 
-                    val activeSleepsForChild = remember(rawActiveSleeps, child.id) {
-                        rawActiveSleeps.orEmpty().filter { it.childId == child.id && it.end == null }
-                    }
                     val handover = remember(latestMilk, activeSleepsForChild, latestCompletedSleep, latestDiaper, nowMillis) {
                         CareQuickHelper.buildHomeHandover(
                             latestMilk = latestMilk,
@@ -748,7 +806,7 @@ fun HomeScreen(
                         }
                     }
 
-                    // 快捷母乳左 / 母乳右（推荐侧 T3 微渐变+短高光，另一侧 T4 哑光浅底）
+                    // 快捷母乳左 / 母乳右（轻盈柔光微渐变胶囊 + 独立 48dp 触控热区，通透不沉重）
                     val stackRecommendLabel = homeCfg.fontScale >= 1.25f || homeWindowWidthDp < 360f
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -756,82 +814,122 @@ fun HomeScreen(
                     ) {
                         listOf("L" to "母乳左", "R" to "母乳右").forEach { (sideCode, baseLabel) ->
                             val isRecommended = hasBreastHistory && nextBreastSide == sideCode
-                            val fg = if (isRecommended) sem.onAccentMilk else sem.accentMilk
                             val pillShape = RoundedCornerShape(AppRadius.Pill)
-                            Surface(
-                                onClick = {
-                                    val now = System.currentTimeMillis()
-                                    quickLogCare(
-                                        log = CareLog(
-                                            childId = child.id,
-                                            kind = CareKind.BREAST,
-                                            start = now,
-                                            end = now,
-                                            side = sideCode,
-                                        ),
-                                        toastLabel = "$baseLabel（${Formatters.time(now)}）",
-                                    )
-                                },
-                                shape = pillShape,
-                                color = if (isRecommended) Color.Transparent else sem.accentMilkBg,
+                            val topGrad = if (isRecommended) {
+                                sem.accentMilk.copy(alpha = if (sem.isDark) 0.30f else 0.20f)
+                            } else {
+                                MaterialTheme.colorScheme.surface
+                            }
+                            val bottomGrad = if (isRecommended) {
+                                sem.accentMilkBg
+                            } else {
+                                sem.accentMilkBg.copy(alpha = if (sem.isDark) 0.55f else 0.72f)
+                            }
+                            val borderColor = if (isRecommended) {
+                                sem.accentMilk.copy(alpha = if (sem.isDark) 0.55f else 0.45f)
+                            } else {
+                                sem.accentMilk.copy(alpha = if (sem.isDark) 0.24f else 0.18f)
+                            }
+                            Box(
+                                contentAlignment = Alignment.Center,
                                 modifier = Modifier
                                     .weight(1f)
-                                    .sizeIn(minHeight = 46.dp)
-                                    .semantics(mergeDescendants = true) {
-                                        contentDescription = if (isRecommended) "$baseLabel，推荐这一侧" else baseLabel
-                                    }
+                                    .sizeIn(minHeight = 48.dp)
                                     .clip(pillShape)
-                                    .then(
-                                        if (isRecommended) {
-                                            Modifier
-                                                .background(Brush.verticalGradient(listOf(sem.milkTop, sem.milkBottom)))
-                                                .specularTopRim(sem.specular, alpha = 0.30f, insetHorizontal = 16.dp)
-                                        } else {
-                                            Modifier
-                                        }
-                                    ),
-                            ) {
-                                Row(
-                                    horizontalArrangement = Arrangement.Center,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 10.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = AppIcons.MilkBottle,
-                                        contentDescription = null,
-                                        tint = fg,
-                                        modifier = Modifier.size(15.dp),
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    if (isRecommended && stackRecommendLabel) {
-                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Text(
-                                                text = baseLabel,
-                                                style = MaterialTheme.typography.titleSmall,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = fg,
-                                                textAlign = TextAlign.Center,
-                                                maxLines = 2,
-                                                softWrap = true,
-                                            )
-                                            Text(
-                                                text = "推荐",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = fg,
-                                                textAlign = TextAlign.Center,
-                                                maxLines = 2,
-                                            )
-                                        }
-                                    } else {
-                                        Text(
-                                            text = if (isRecommended) "$baseLabel · 推荐" else baseLabel,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = fg,
-                                            textAlign = TextAlign.Center,
-                                            maxLines = 2,
+                                    .clickable(role = Role.Button) {
+                                        val now = System.currentTimeMillis()
+                                        quickLogCare(
+                                            log = CareLog(
+                                                childId = child.id,
+                                                kind = CareKind.BREAST,
+                                                start = now,
+                                                end = now,
+                                                side = sideCode,
+                                            ),
+                                            toastLabel = "$baseLabel（${Formatters.time(now)}）",
                                         )
+                                    }
+                                    .semantics(mergeDescendants = true) {
+                                        role = Role.Button
+                                        contentDescription = if (isRecommended) "$baseLabel，推荐这一侧" else baseLabel
+                                    },
+                            ) {
+                                Surface(
+                                    shape = pillShape,
+                                    color = sem.accentMilkBg,
+                                    border = BorderStroke(if (isRecommended) 1.0.dp else 0.8.dp, borderColor),
+                                    shadowElevation = if (isRecommended) (if (sem.isDark) 3.dp else 2.dp) else 0.dp,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(Brush.verticalGradient(listOf(topGrad, bottomGrad)))
+                                            .specularTopRim(
+                                                sem.specular,
+                                                alpha = if (isRecommended) 0.36f else 0.22f,
+                                                insetHorizontal = 14.dp,
+                                            ),
+                                    ) {
+                                        Row(
+                                            horizontalArrangement = Arrangement.Center,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 8.dp, horizontal = 10.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = AppIcons.MilkBottle,
+                                                contentDescription = null,
+                                                tint = sem.accentMilk,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Spacer(Modifier.width(5.dp))
+                                            if (isRecommended && stackRecommendLabel) {
+                                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                    Text(
+                                                        text = baseLabel,
+                                                        style = MaterialTheme.typography.labelLarge,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = sem.accentMilk,
+                                                        textAlign = TextAlign.Center,
+                                                        maxLines = 1,
+                                                    )
+                                                    Text(
+                                                        text = "推荐",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = sem.accentMilk.copy(alpha = 0.85f),
+                                                        textAlign = TextAlign.Center,
+                                                        maxLines = 1,
+                                                    )
+                                                }
+                                            } else {
+                                                Text(
+                                                    text = baseLabel,
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    fontWeight = if (isRecommended) FontWeight.Bold else FontWeight.SemiBold,
+                                                    color = sem.accentMilk,
+                                                    textAlign = TextAlign.Center,
+                                                    maxLines = 1,
+                                                )
+                                                if (isRecommended) {
+                                                    Spacer(Modifier.width(5.dp))
+                                                    Surface(
+                                                        shape = RoundedCornerShape(AppRadius.Pill),
+                                                        color = sem.accentMilk.copy(alpha = if (sem.isDark) 0.28f else 0.16f),
+                                                    ) {
+                                                        Text(
+                                                            text = "推荐",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = sem.accentMilk,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1547,22 +1645,29 @@ private fun SyncFreshnessHeaderChip(
     val sem = AppTheme.colors
     val (fg, bg) = when (display.tone) {
         SyncFreshnessTone.FRESH -> sem.statusDone to sem.statusDoneBg
-        SyncFreshnessTone.PENDING -> sem.statusSoon to sem.statusSoonBg
+        SyncFreshnessTone.PENDING, SyncFreshnessTone.PAUSED -> sem.statusSoon to sem.statusSoonBg
         SyncFreshnessTone.ERROR -> sem.statusOverdue to sem.statusOverdueBg
         SyncFreshnessTone.SYNCING ->
             MaterialTheme.colorScheme.onPrimaryContainer to MaterialTheme.colorScheme.primaryContainer
         SyncFreshnessTone.UNCONFIGURED, SyncFreshnessTone.NEVER_SYNCED ->
             sem.statusUpcoming to sem.statusUpcomingBg
     }
-    val clickable = display.opensConfig || display.canTapRefresh
+    val clickable = display.opensConfig || display.canTapRefresh || display.canTapPause
+    val talkBackDesc = when {
+        display.canTapPause -> "${display.label}，点击暂停同步"
+        display.isPaused -> "${display.label}，点击继续同步"
+        clickable -> "${display.label}，点击操作"
+        else -> display.label
+    }
     Box(
         contentAlignment = Alignment.CenterEnd,
         modifier = Modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .clip(RoundedCornerShape(999.dp))
-            .clickable(enabled = clickable, onClick = onClick)
+            .clickable(enabled = clickable, role = Role.Button, onClick = onClick)
             .semantics(mergeDescendants = true) {
-                contentDescription = if (clickable) "${display.label}，点击操作" else display.label
+                role = Role.Button
+                contentDescription = talkBackDesc
             },
     ) {
         Surface(
@@ -1666,6 +1771,7 @@ private fun UpdateReadyHeaderChip(
 private fun ActiveTimerBanner(
     timer: CareLog,
     elapsedMillis: Long,
+    resumeTick: Int,
     onStop: () -> Unit,
 ) {
     val sem = AppTheme.colors
@@ -1673,12 +1779,16 @@ private fun ActiveTimerBanner(
     val accent = if (isSleep) sem.accentSleep else sem.accentMilk
     val onAccent = if (isSleep) sem.onAccentSleep else sem.onAccentMilk
     val containerBg = if (isSleep) sem.accentSleepBg else sem.accentMilkBg
-    // 独立 1 秒局部时钟：仅重绘计时数字，避免外层整个 HomeScreen 每秒重组（-98% 重组开销）
-    var liveNowMillis by remember(timer.id, timer.start, elapsedMillis) { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(timer.id, timer.start) {
+    // 独立 1 秒局部时钟：对齐 timer.start 整秒边界刷新并在前台恢复瞬间立即校时，避免外层整页重组
+    var liveNowMillis by remember(timer.id, timer.start, elapsedMillis, resumeTick) {
+        mutableLongStateOf(System.currentTimeMillis())
+    }
+    LaunchedEffect(timer.id, timer.start, resumeTick) {
         while (true) {
-            liveNowMillis = System.currentTimeMillis()
-            delay(1_000L)
+            val now = System.currentTimeMillis()
+            liveNowMillis = now
+            val rem = (now - timer.start).coerceAtLeast(0L) % 1_000L
+            delay((1_000L - rem).coerceIn(50L, 1_000L))
         }
     }
     val sec = ((liveNowMillis - timer.start) / 1000L).coerceAtLeast(0L)
@@ -1796,30 +1906,31 @@ private fun HandoverQuickPill(
     accent: Color,
     onClick: () -> Unit,
 ) {
+    val sem = AppTheme.colors
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(AppRadius.Pill),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
-        modifier = Modifier.defaultMinSize(minHeight = 36.dp),
+        color = accent.copy(alpha = if (sem.isDark) 0.16f else 0.09f),
+        border = BorderStroke(0.8.dp, accent.copy(alpha = if (sem.isDark) 0.34f else 0.24f)),
+        modifier = Modifier.defaultMinSize(minHeight = 42.dp),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(6.dp)
+                    .size(7.dp)
                     .clip(CircleShape)
                     .background(accent),
             )
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
         }

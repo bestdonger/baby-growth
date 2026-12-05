@@ -70,6 +70,7 @@ object CareQuickHelper {
     data class DailySleepSummary(
         val minutes: Long,
         val sessionCount: Int,
+        val totalMillis: Long = minutes * 60_000L,
     )
 
     /** 汇总指定日窗口内的有效睡眠时长与去重后的睡眠次数 */
@@ -112,7 +113,51 @@ object CareQuickHelper {
         }
         totalMs += curE - curS
         sessions++
-        return DailySleepSummary(minutes = totalMs / 60_000L, sessionCount = sessions)
+        return DailySleepSummary(minutes = totalMs / 60_000L, sessionCount = sessions, totalMillis = totalMs)
+    }
+
+    /**
+     * 计算首页「今日照护」下一次文字发生分钟级进位的精确等待毫秒数（纯 JVM 可单测）：
+     * 综合考虑当日睡眠并集进位（如今日已睡 40s + 当前入睡 20s 即满 1m）、进行中睡眠、已清醒、上次奶、上次尿布及午夜边界，
+     * 返回最早的变化时刻延迟（最小 1s、最大 60s），做到 0 秒滞后且避免无谓整页每秒重组。
+     */
+    fun nextHomeCareTickDelayMs(
+        todaySleepLogs: List<CareLog>,
+        activeSleeps: List<CareLog>,
+        latestCompletedSleep: CareLog?,
+        latestMilk: CareLog?,
+        latestDiaper: CareLog?,
+        dayStart: Long,
+        dayEnd: Long,
+        nowMillis: Long,
+    ): Long {
+        val candidates = mutableListOf<Long>()
+        if (dayEnd > nowMillis) {
+            // 午夜后增加 50ms 缓冲确保下次唤醒时 nowMillis 已跨过 dayEnd
+            candidates.add((dayEnd - nowMillis) + 50L)
+        }
+        fun nextMinuteBoundaryFrom(anchorMs: Long): Long {
+            val elapsed = (nowMillis - anchorMs).coerceAtLeast(0L)
+            val rem = elapsed % 60_000L
+            return if (rem == 0L) 60_000L else (60_000L - rem)
+        }
+        val activeLatest = activeSleeps.filter { it.end == null }.maxByOrNull { it.start }
+        if (activeLatest != null) {
+            // 1. 当日睡眠并集累计分钟进位
+            val summary = todaySleepSummary(todaySleepLogs, dayStart, dayEnd, nowMillis)
+            if (nowMillis in dayStart until dayEnd) {
+                val rem = summary.totalMillis % 60_000L
+                candidates.add(if (rem == 0L) 60_000L else (60_000L - rem))
+            }
+            // 2. 进行中睡眠自身分钟进位（与 buildHomeHandover 展示锚点保持一致：最新一条未结束睡眠）
+            candidates.add(nextMinuteBoundaryFrom(activeLatest.start))
+        } else if (latestCompletedSleep?.end != null) {
+            candidates.add(nextMinuteBoundaryFrom(latestCompletedSleep.end))
+        }
+        latestMilk?.let { candidates.add(nextMinuteBoundaryFrom(it.end ?: it.start)) }
+        latestDiaper?.let { candidates.add(nextMinuteBoundaryFrom(it.start)) }
+        val earliest = candidates.minOrNull() ?: 60_000L
+        return earliest.coerceIn(50L, 60_000L)
     }
 
     fun formatSleepCaption(sessionCount: Int): String =

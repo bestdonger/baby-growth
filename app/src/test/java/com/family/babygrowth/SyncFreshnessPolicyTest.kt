@@ -29,7 +29,7 @@ class SyncFreshnessPolicyTest {
         assertTrue(unconfigured.opensConfig)
         assertFalse(unconfigured.canTapRefresh)
 
-        // 2. 同步中…
+        // 2. 同步中 · 暂停
         val syncing = SyncFreshnessPolicy.resolve(
             SyncTargetStatus(
                 isConfigured = true,
@@ -42,8 +42,9 @@ class SyncFreshnessPolicyTest {
             nowMillis = now,
         )
         assertEquals(SyncFreshnessTone.SYNCING, syncing.tone)
-        assertEquals("同步中…", syncing.label)
+        assertEquals("同步中 · 暂停", syncing.label)
         assertFalse(syncing.canTapRefresh)
+        assertTrue(syncing.canTapPause)
 
         // 3a. 同步失败 · 重试
         val failed = SyncFreshnessPolicy.resolve(

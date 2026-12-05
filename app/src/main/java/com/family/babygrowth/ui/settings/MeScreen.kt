@@ -148,6 +148,7 @@ fun MeScreen(
     val themePalette by container.prefs.themePalette.collectAsState()
     val webDavConfig by container.webDavConfigStore.configFlow.collectAsState()
     val isSyncing by container.webDavSync.isSyncing.collectAsState()
+    val syncStatus by container.webDavSync.syncStatus.collectAsState()
     val updateState by container.appUpdateManager.state.collectAsState()
     val latestAvailableUpdate by container.appUpdateManager.latestAvailable.collectAsState()
     val familyMembers by container.repo.familyMembers.collectAsState(initial = emptyList())
@@ -431,17 +432,22 @@ fun MeScreen(
                     FamilySyncStatusStrip(
                         config = webDavConfig,
                         isSyncing = isSyncing,
+                        isPaused = syncStatus.isPaused,
                         enabled = !busy,
                         onOpenSettings = { showWebDavSheet = true },
                         onSyncNow = {
                             scope.launch {
-                                val msg = when (val res = container.webDavSync.syncNow(isBackgroundAuto = false)) {
+                                val msg = when (val res = container.webDavSync.resumeSync()) {
                                     is SyncResult.Success -> res.message
                                     is SyncResult.Skipped -> res.reason
                                     is SyncResult.Error -> "同步失败：${res.message}"
                                 }
                                 snackbar.showSnackbar(msg)
                             }
+                        },
+                        onPauseSync = {
+                            container.webDavSync.pauseSync()
+                            scope.launch { snackbar.showSnackbar("已暂停同步，下次将按文件断点继续") }
                         },
                     )
                     HorizontalDivider()
@@ -1040,18 +1046,22 @@ private fun ThemePaletteSwatchCard(
 private fun FamilySyncStatusStrip(
     config: WebDavConfig,
     isSyncing: Boolean,
+    isPaused: Boolean,
     enabled: Boolean,
     onOpenSettings: () -> Unit,
     onSyncNow: () -> Unit,
+    onPauseSync: () -> Unit,
 ) {
     val sem = AppTheme.colors
     val dotColor = when {
         isSyncing -> MaterialTheme.colorScheme.primary
+        isPaused -> sem.statusSoon
         config.isConfigured -> sem.statusDone
         else -> MaterialTheme.colorScheme.outline
     }
     val headline = when {
         isSyncing -> "家庭云同步 · 正在合并…"
+        isPaused -> "家庭云同步 · 已暂停"
         !config.isConfigured -> "家庭云同步 · 未配置"
         else -> {
             val interval = if (config.autoSyncEnabled) "每${config.syncIntervalMinutes}分钟" else "手动"
@@ -1059,7 +1069,8 @@ private fun FamilySyncStatusStrip(
         }
     }
     val subline = when {
-        isSyncing -> "正在与家人设备双向合并最新记录"
+        isSyncing -> "正在与家人设备双向合并最新记录（可随时暂停）"
+        isPaused -> "已暂停自动与手动同步，点右侧「继续」按文件续传"
         !config.isConfigured -> "配置七牛云或 WebDAV，多部手机自动无冲突同步"
         config.lastSyncAt > 0L -> "上次同步 ${Formatters.time(config.lastSyncAt)} · 点此调整配置"
         else -> "已就绪 · 点右侧立即同步，或点此调整配置"
@@ -1100,13 +1111,25 @@ private fun FamilySyncStatusStrip(
                 )
             }
             if (config.isConfigured) {
-                KeepsakePrimaryButton(
-                    onClick = onSyncNow,
-                    enabled = enabled && !isSyncing,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    modifier = Modifier.sizeIn(minHeight = 48.dp),
-                ) {
-                    Text(if (isSyncing) "同步中" else "同步", style = MaterialTheme.typography.labelMedium)
+                if (isSyncing) {
+                    OutlinedButton(
+                        onClick = onPauseSync,
+                        enabled = enabled,
+                        shape = RoundedCornerShape(50),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        modifier = Modifier.sizeIn(minHeight = 48.dp),
+                    ) {
+                        Text("暂停", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    }
+                } else {
+                    KeepsakePrimaryButton(
+                        onClick = onSyncNow,
+                        enabled = enabled,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        modifier = Modifier.sizeIn(minHeight = 48.dp),
+                    ) {
+                        Text(if (isPaused) "继续" else "同步", style = MaterialTheme.typography.labelMedium)
+                    }
                 }
             } else {
                 OutlinedButton(
