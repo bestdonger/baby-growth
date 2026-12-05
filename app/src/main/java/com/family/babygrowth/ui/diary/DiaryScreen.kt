@@ -1,12 +1,16 @@
 package com.family.babygrowth.ui.diary
 
+import android.content.Context
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
 import android.view.Surface
 import android.view.TextureView
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -33,6 +37,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -90,6 +95,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -133,6 +140,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -155,6 +163,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -1177,9 +1187,23 @@ private fun DiaryPhotoViewerDialog(
     val pagerState = rememberPagerState(initialPage = initialPage) { session.photos.size }
     var activePageZoomed by remember { mutableStateOf(false) }
     var showOverlay by remember { mutableStateOf(true) }
+    val videoBridge = remember { ActiveVideoControlBridge() }
 
     LaunchedEffect(pagerState.currentPage) {
         activePageZoomed = false
+    }
+
+    val currentItem = session.photos.getOrNull(pagerState.currentPage)
+    val isCurrentVideoPlayable = currentItem?.isVideo == true &&
+        videoBridge.identity == currentItem.identity &&
+        videoBridge.isPrepared
+
+    // 播放中且未拖动进度条时，2.5 秒后自动隐藏顶部/底部控制栏，还给宝宝纯净全屏画面
+    LaunchedEffect(showOverlay, currentItem?.identity, videoBridge.isPlaying, videoBridge.isScrubbing, isCurrentVideoPlayable) {
+        if (showOverlay && isCurrentVideoPlayable && videoBridge.isPlaying && !videoBridge.isScrubbing) {
+            delay(2_500L)
+            showOverlay = false
+        }
     }
 
     fun resolveDismissIndex(): Int {
@@ -1189,8 +1213,30 @@ private fun DiaryPhotoViewerDialog(
 
     Dialog(
         onDismissRequest = { onDismiss(resolveDismissIndex()) },
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
+        // 确保弹窗自身窗口真正边到边全黑覆盖（含底部导航手势条与刘海区），彻底杜绝底部透出白条日记内容
+        val dialogView = LocalView.current
+        DisposableEffect(dialogView) {
+            val window = (dialogView.parent as? DialogWindowProvider)?.window
+            if (window != null) {
+                WindowCompat.setDecorFitsSystemWindows(window, false)
+                window.setLayout(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                )
+                window.setBackgroundDrawableResource(android.R.color.black)
+                WindowCompat.getInsetsController(window, dialogView).apply {
+                    isAppearanceLightStatusBars = false
+                    isAppearanceLightNavigationBars = false
+                }
+            }
+            onDispose {}
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -1204,10 +1250,12 @@ private fun DiaryPhotoViewerDialog(
             ) { page ->
                 val item = session.photos[page]
                 if (item.isVideo) {
+                    val isSettledActive = pagerState.settledPage == page && !pagerState.isScrollInProgress
                     FullscreenVideoPlayerPage(
                         item = item,
                         photoStore = photoStore,
-                        isCurrentPage = pagerState.currentPage == page,
+                        isSettledActive = isSettledActive,
+                        videoBridge = videoBridge,
                         onSingleTap = { showOverlay = !showOverlay },
                     )
                 } else {
@@ -1225,7 +1273,7 @@ private fun DiaryPhotoViewerDialog(
                 }
             }
 
-            // 顶部信息栏：页码 + 关闭按钮
+            // 顶部信息栏：柔和渐变遮罩 + 页码 + 关闭按钮
             AnimatedVisibility(
                 visible = showOverlay,
                 enter = fadeIn(),
@@ -1237,8 +1285,17 @@ private fun DiaryPhotoViewerDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color.Black.copy(alpha = 0.55f))
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Black.copy(alpha = 0.68f),
+                                    Color.Black.copy(alpha = 0.28f),
+                                    Color.Transparent,
+                                ),
+                            ),
+                        )
                         .statusBarsPadding()
+                        .displayCutoutPadding()
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                 ) {
                     Text(
@@ -1253,8 +1310,7 @@ private fun DiaryPhotoViewerDialog(
                 }
             }
 
-            // 底部说明栏：日期/月龄/发布人 + 矢量图标评论入口 + 照片墙模式直达原日记
-            val currentItem = session.photos.getOrNull(pagerState.currentPage)
+            // 统一底部控制与说明栏（放在 HorizontalPager 外部，避免进度条拖动与左右翻页冲突、彻底消除与日期重叠）
             val currentAuthor = currentItem?.let { authorLabelForEntry(it.entryId) }.orEmpty()
             val currentCommentCount = currentItem?.let { commentCountForEntry(it.entryId, it.entrySyncId) } ?: 0
             val viewerFontScale = LocalConfiguration.current.fontScale
@@ -1269,9 +1325,10 @@ private fun DiaryPhotoViewerDialog(
                     trim = LineHeightStyle.Trim.Both,
                 ),
             )
+            val hasMetaOrActions = currentItem != null &&
+                (currentItem.caption.isNotBlank() || currentAuthor.isNotBlank() || onOpenComments != null || onJumpToEntry != null)
             AnimatedVisibility(
-                visible = showOverlay && currentItem != null &&
-                    (currentItem.caption.isNotBlank() || currentAuthor.isNotBlank() || onOpenComments != null || onJumpToEntry != null),
+                visible = showOverlay && (isCurrentVideoPlayable || hasMetaOrActions),
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier.align(Alignment.BottomCenter),
@@ -1339,77 +1396,156 @@ private fun DiaryPhotoViewerDialog(
                     }
                 }
 
-                if (stackViewerActions) {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color.Black.copy(alpha = 0.68f))
-                            .navigationBarsPadding()
-                            .padding(horizontal = 18.dp, vertical = 14.dp),
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            if (currentAuthor.isNotBlank()) {
-                                Text(
-                                    text = "$currentAuthor 发布",
-                                    color = Color.White.copy(alpha = 0.8f),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            if (currentItem != null && currentItem.caption.isNotBlank()) {
-                                Text(
-                                    text = currentItem.caption,
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    Color.Black.copy(alpha = 0.56f),
+                                    Color.Black.copy(alpha = 0.84f),
+                                ),
+                            ),
+                        )
+                        .navigationBarsPadding()
+                        .displayCutoutPadding()
+                        .padding(start = 16.dp, end = 16.dp, top = 22.dp, bottom = 14.dp),
+                ) {
+                    // 1. 视频播放控制条（进度可拖动 + 播放/暂停 + 时间），永远位于元信息上方，绝不重叠
+                    if (isCurrentVideoPlayable) {
+                        val durMs = videoBridge.durationMs.coerceAtLeast(1)
+                        var dragFraction by remember(currentItem.identity) { mutableStateOf<Float?>(null) }
+                        val shownPosMs = dragFraction?.let { (it * durMs).toInt().coerceIn(0, durMs) }
+                            ?: videoBridge.positionMs.coerceIn(0, durMs)
+                        val curSec = shownPosMs / 1000
+                        val totalSec = durMs / 1000
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            ViewerActionButtons()
+                            Surface(
+                                onClick = { videoBridge.togglePlayPause?.invoke() },
+                                shape = CircleShape,
+                                color = Color.White.copy(alpha = 0.18f),
+                                modifier = Modifier.size(36.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    if (videoBridge.isPlaying) {
+                                        Text(
+                                            text = "❚❚",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = Color.White,
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Default.PlayArrow,
+                                            contentDescription = "播放视频",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            Slider(
+                                value = (dragFraction ?: (shownPosMs.toFloat() / durMs.toFloat())).coerceIn(0f, 1f),
+                                onValueChange = { frac ->
+                                    videoBridge.isScrubbing = true
+                                    dragFraction = frac.coerceIn(0f, 1f)
+                                },
+                                onValueChangeFinished = {
+                                    val targetMs = ((dragFraction ?: 0f) * durMs).toInt().coerceIn(0, durMs)
+                                    dragFraction = null
+                                    videoBridge.isScrubbing = false
+                                    videoBridge.positionMs = targetMs
+                                    videoBridge.seekToMs?.invoke(targetMs)
+                                },
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Color.White,
+                                    activeTrackColor = Color.White,
+                                    inactiveTrackColor = Color.White.copy(alpha = 0.32f),
+                                ),
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "%d:%02d / %d:%02d".format(curSec / 60, curSec % 60, totalSec / 60, totalSec % 60),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.9f),
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
-                } else {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color.Black.copy(alpha = 0.68f))
-                            .navigationBarsPadding()
-                            .padding(horizontal = 18.dp, vertical = 14.dp),
-                    ) {
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            if (currentAuthor.isNotBlank()) {
-                                Text(
-                                    text = "$currentAuthor 发布",
-                                    color = Color.White.copy(alpha = 0.8f),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+
+                    // 2. 元信息与评论/看原日记操作区
+                    if (hasMetaOrActions) {
+                        if (stackViewerActions) {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    if (currentAuthor.isNotBlank()) {
+                                        Text(
+                                            text = "$currentAuthor 发布",
+                                            color = Color.White.copy(alpha = 0.8f),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (currentItem != null && currentItem.caption.isNotBlank()) {
+                                        Text(
+                                            text = currentItem.caption,
+                                            color = Color.White,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    ViewerActionButtons()
+                                }
                             }
-                            if (currentItem != null && currentItem.caption.isNotBlank()) {
-                                Text(
-                                    text = currentItem.caption,
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                        } else {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    if (currentAuthor.isNotBlank()) {
+                                        Text(
+                                            text = "$currentAuthor 发布",
+                                            color = Color.White.copy(alpha = 0.8f),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (currentItem != null && currentItem.caption.isNotBlank()) {
+                                        Text(
+                                            text = currentItem.caption,
+                                            color = Color.White,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                ViewerActionButtons()
                             }
                         }
-                        ViewerActionButtons()
                     }
                 }
             }
@@ -1579,13 +1715,26 @@ private fun ZoomablePhotoPage(
     }
 }
 
+private class ActiveVideoControlBridge {
+    var identity by mutableStateOf<PhotoIdentity?>(null)
+    var isPrepared by mutableStateOf(false)
+    var isPlaying by mutableStateOf(false)
+    var positionMs by mutableIntStateOf(0)
+    var durationMs by mutableIntStateOf(0)
+    var isScrubbing by mutableStateOf(false)
+    var togglePlayPause: (() -> Unit)? = null
+    var seekToMs: ((Int) -> Unit)? = null
+}
+
 @Composable
 private fun FullscreenVideoPlayerPage(
     item: DiaryGalleryPhoto,
     photoStore: PhotoStore,
-    isCurrentPage: Boolean,
+    isSettledActive: Boolean,
+    videoBridge: ActiveVideoControlBridge,
     onSingleTap: () -> Unit,
 ) {
+    val context = LocalContext.current
     val videoFile: File? = remember(item.videoPath) {
         item.videoPath?.let { photoStore.fileOfOrNull(it) }?.takeIf { it.exists() && it.isFile && it.length() > 0L }
     }
@@ -1593,22 +1742,52 @@ private fun FullscreenVideoPlayerPage(
         item.path.takeIf { it.isNotBlank() }?.let { photoStore.fileOfOrNull(it) }?.takeIf { it.exists() && it.isFile }
     }
     val lifecycleOwner = LocalLifecycleOwner.current
-    val latestIsCurrentPage by rememberUpdatedState(isCurrentPage)
+    val latestIsSettledActive by rememberUpdatedState(isSettledActive)
     var isPrepared by remember(item.identity) { mutableStateOf(false) }
     var isPlaying by remember(item.identity) { mutableStateOf(false) }
+    var userPaused by remember(item.identity) { mutableStateOf(false) }
     var playbackError by remember(item.identity) { mutableStateOf(false) }
     var positionMs by remember(item.identity) { mutableIntStateOf(0) }
     var durationMs by remember(item.identity) { mutableIntStateOf(item.durationMs.toInt().coerceAtLeast(0)) }
 
-    // TextureView + MediaPlayer 控制器：避免 SurfaceView 在 Dialog + HorizontalPager 动画期间被系统提前销毁导致无法播放
+    // TextureView + MediaPlayer 控制器：仅在当前落定页占用解码器，支持音频焦点、seek 锁与前后台无缝恢复
     val playerHolder = remember(item.identity, videoFile?.absolutePath) {
         object {
+            private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            private val audioAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                .build()
+            private var audioFocusReq: AudioFocusRequest? = null
             var mediaPlayer: MediaPlayer? = null
             var surface: Surface? = null
             var textureView: TextureView? = null
             var videoWidth: Int = 0
             var videoHeight: Int = 0
             var resumePositionMs: Int = 0
+            var pendingSeek: Boolean = false
+
+            private fun requestAudioFocus(): Boolean {
+                val am = audioManager ?: return true
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(audioAttrs)
+                    .setOnAudioFocusChangeListener { change ->
+                        if (change == AudioManager.AUDIOFOCUS_LOSS ||
+                            change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                        ) {
+                            pauseInternal(fromUser = false)
+                        }
+                    }
+                    .build()
+                audioFocusReq = req
+                return am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }
+
+            private fun abandonAudioFocus() {
+                val am = audioManager ?: return
+                audioFocusReq?.let { runCatching { am.abandonAudioFocusRequest(it) } }
+                audioFocusReq = null
+            }
 
             fun applyFitTransform() {
                 val tv = textureView ?: return
@@ -1631,6 +1810,60 @@ private fun FullscreenVideoPlayerPage(
                 tv.setTransform(matrix)
             }
 
+            fun startIfAllowed() {
+                val mp = mediaPlayer ?: return
+                if (!isPrepared || playbackError) return
+                if (!latestIsSettledActive || !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+                if (!requestAudioFocus()) return
+                runCatching {
+                    if (!mp.isPlaying) mp.start()
+                    isPlaying = mp.isPlaying
+                }
+            }
+
+            fun pauseInternal(fromUser: Boolean) {
+                if (fromUser) userPaused = true
+                mediaPlayer?.let { mp ->
+                    runCatching {
+                        if (mp.isPlaying) {
+                            resumePositionMs = mp.currentPosition
+                            mp.pause()
+                        }
+                    }
+                }
+                abandonAudioFocus()
+                isPlaying = false
+            }
+
+            fun togglePlayPause() {
+                val mp = mediaPlayer
+                if (mp == null) {
+                    val st = textureView?.surfaceTexture
+                    if (st != null) {
+                        userPaused = false
+                        openOnSurface(st)
+                    }
+                    return
+                }
+                if (!isPrepared) return
+                if (runCatching { mp.isPlaying }.getOrDefault(false)) {
+                    pauseInternal(fromUser = true)
+                } else {
+                    userPaused = false
+                    startIfAllowed()
+                }
+            }
+
+            fun seekTo(targetMs: Int) {
+                val mp = mediaPlayer ?: return
+                if (!isPrepared) return
+                val clamped = targetMs.coerceIn(0, durationMs.coerceAtLeast(1))
+                pendingSeek = true
+                resumePositionMs = clamped
+                positionMs = clamped
+                runCatching { mp.seekTo(clamped) }
+            }
+
             fun releasePlayer() {
                 mediaPlayer?.let { mp ->
                     runCatching {
@@ -1643,8 +1876,10 @@ private fun FullscreenVideoPlayerPage(
                     runCatching { mp.release() }
                 }
                 mediaPlayer = null
+                abandonAudioFocus()
                 runCatching { surface?.release() }
                 surface = null
+                pendingSeek = false
                 isPrepared = false
                 isPlaying = false
             }
@@ -1658,12 +1893,7 @@ private fun FullscreenVideoPlayerPage(
                 val mp = MediaPlayer()
                 mediaPlayer = mp
                 try {
-                    mp.setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                            .build(),
-                    )
+                    mp.setAudioAttributes(audioAttrs)
                     mp.setDataSource(file.absolutePath)
                     mp.setSurface(surf)
                     mp.isLooping = true
@@ -1673,6 +1903,13 @@ private fun FullscreenVideoPlayerPage(
                             videoHeight = height
                             applyFitTransform()
                         }
+                    }
+                    mp.setOnSeekCompleteListener { seekMp ->
+                        if (mediaPlayer !== seekMp) return@setOnSeekCompleteListener
+                        pendingSeek = false
+                        val p = runCatching { seekMp.currentPosition }.getOrDefault(positionMs)
+                        positionMs = p
+                        resumePositionMs = p
                     }
                     mp.setOnPreparedListener { preparedMp ->
                         if (mediaPlayer !== preparedMp) return@setOnPreparedListener
@@ -1684,12 +1921,12 @@ private fun FullscreenVideoPlayerPage(
                             applyFitTransform()
                         }
                         if (resumePositionMs > 0 && (d <= 0 || resumePositionMs < d)) {
+                            pendingSeek = true
                             runCatching { preparedMp.seekTo(resumePositionMs) }
                         }
                         isPrepared = true
-                        if (latestIsCurrentPage && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                            runCatching { preparedMp.start() }
-                            isPlaying = runCatching { preparedMp.isPlaying }.getOrDefault(true)
+                        if (!userPaused) {
+                            startIfAllowed()
                         }
                     }
                     mp.setOnErrorListener { errorMp, _, _ ->
@@ -1697,6 +1934,7 @@ private fun FullscreenVideoPlayerPage(
                         playbackError = true
                         isPrepared = false
                         isPlaying = false
+                        abandonAudioFocus()
                         true
                     }
                     mp.prepareAsync()
@@ -1708,34 +1946,47 @@ private fun FullscreenVideoPlayerPage(
         }
     }
 
-    // 切走页面时自动暂停，切回当前页且处于前台时自动播放
-    LaunchedEffect(isCurrentPage, isPrepared, playerHolder) {
-        val mp = playerHolder.mediaPlayer ?: return@LaunchedEffect
-        if (!isCurrentPage) {
-            runCatching {
-                if (mp.isPlaying) {
-                    playerHolder.resumePositionMs = mp.currentPosition
-                    mp.pause()
-                }
+    // 同步当前视频状态到弹窗级统一底部控制条
+    LaunchedEffect(isSettledActive, item.identity, isPrepared, isPlaying, positionMs, durationMs) {
+        if (isSettledActive) {
+            videoBridge.identity = item.identity
+            videoBridge.isPrepared = isPrepared
+            videoBridge.isPlaying = isPlaying
+            if (!videoBridge.isScrubbing && !playerHolder.pendingSeek) {
+                videoBridge.positionMs = positionMs
             }
-            isPlaying = false
-        } else if (
-            isPrepared &&
-            !playbackError &&
-            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-        ) {
-            runCatching {
-                if (!mp.isPlaying) mp.start()
-                isPlaying = mp.isPlaying
-            }
+            videoBridge.durationMs = durationMs
+            videoBridge.togglePlayPause = { playerHolder.togglePlayPause() }
+            videoBridge.seekToMs = { ms -> playerHolder.seekTo(ms) }
+        } else if (videoBridge.identity == item.identity) {
+            videoBridge.isPrepared = false
+            videoBridge.isPlaying = false
+            videoBridge.togglePlayPause = null
+            videoBridge.seekToMs = null
         }
     }
 
-    // 播放中每 250ms 刷新进度文本（仅限本播放器子组件，不触发外层重组）
-    LaunchedEffect(isPlaying, isCurrentPage, playerHolder) {
-        while (isPlaying && isCurrentPage) {
+    // 仅当前落定页激活解码器；开始滑动切页时立即释放，避免邻页预加载占用多个硬件解码实例
+    LaunchedEffect(isSettledActive, playerHolder) {
+        if (!isSettledActive) {
+            playerHolder.releasePlayer()
+        } else if (playerHolder.mediaPlayer == null) {
+            val st = playerHolder.textureView?.surfaceTexture
+            if (st != null) {
+                playerHolder.openOnSurface(st)
+            }
+        } else if (isPrepared && !userPaused) {
+            playerHolder.startIfAllowed()
+        }
+    }
+
+    // 播放中每 250ms 刷新进度文本（拖动或 seek 未完成期间不回写旧进度）
+    LaunchedEffect(isPlaying, isSettledActive, playerHolder) {
+        while (isPlaying && isSettledActive) {
             val mp = playerHolder.mediaPlayer ?: break
-            positionMs = runCatching { mp.currentPosition }.getOrDefault(positionMs)
+            if (!videoBridge.isScrubbing && !playerHolder.pendingSeek) {
+                positionMs = runCatching { mp.currentPosition }.getOrDefault(positionMs)
+            }
             val d = runCatching { mp.duration }.getOrDefault(durationMs)
             if (d > 0) durationMs = d
             delay(250L)
@@ -1744,21 +1995,31 @@ private fun FullscreenVideoPlayerPage(
 
     DisposableEffect(lifecycleOwner, playerHolder) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
-                playerHolder.mediaPlayer?.let { mp ->
-                    runCatching {
-                        if (mp.isPlaying) {
-                            playerHolder.resumePositionMs = mp.currentPosition
-                            mp.pause()
+            when (event) {
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    playerHolder.pauseInternal(fromUser = false)
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (latestIsSettledActive && !userPaused) {
+                        if (playerHolder.mediaPlayer == null) {
+                            playerHolder.textureView?.surfaceTexture?.let { playerHolder.openOnSurface(it) }
+                        } else {
+                            playerHolder.startIfAllowed()
                         }
                     }
                 }
-                isPlaying = false
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            if (videoBridge.identity == item.identity) {
+                videoBridge.isPrepared = false
+                videoBridge.isPlaying = false
+                videoBridge.togglePlayPause = null
+                videoBridge.seekToMs = null
+            }
             playerHolder.releasePlayer()
         }
     }
@@ -1790,39 +2051,43 @@ private fun FullscreenVideoPlayerPage(
                 )
             }
         } else {
-            AndroidView(
-                factory = { ctx ->
-                    TextureView(ctx).apply {
-                        isOpaque = false
-                        playerHolder.textureView = this
-                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                                playerHolder.openOnSurface(st)
-                            }
+            if (isSettledActive) {
+                AndroidView(
+                    factory = { ctx ->
+                        TextureView(ctx).apply {
+                            isOpaque = false
+                            playerHolder.textureView = this
+                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                                    if (latestIsSettledActive) {
+                                        playerHolder.openOnSurface(st)
+                                    }
+                                }
 
-                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
-                                playerHolder.applyFitTransform()
-                            }
+                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                                    playerHolder.applyFitTransform()
+                                }
 
-                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                playerHolder.releasePlayer()
-                                return true
-                            }
+                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                    playerHolder.releasePlayer()
+                                    return true
+                                }
 
-                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                            }
                         }
-                    }
-                },
-                onRelease = { view ->
-                    if (playerHolder.textureView === view) {
-                        playerHolder.textureView = null
-                    }
-                    view.surfaceTextureListener = null
-                    playerHolder.releasePlayer()
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
-            if (!isPrepared && posterFile != null) {
+                    },
+                    onRelease = { view ->
+                        if (playerHolder.textureView === view) {
+                            playerHolder.textureView = null
+                        }
+                        view.surfaceTextureListener = null
+                        playerHolder.releasePlayer()
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            if ((!isSettledActive || !isPrepared) && posterFile != null) {
                 AsyncImage(
                     model = posterFile,
                     contentDescription = item.caption,
@@ -1830,40 +2095,20 @@ private fun FullscreenVideoPlayerPage(
                     modifier = Modifier.fillMaxSize(),
                 )
             }
-            // 中央播放/暂停切换按钮
-            Box(
-                modifier = Modifier
-                    .size(64.dp)
-                    .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = if (isPlaying) 0.24f else 0.58f))
-                    .clickable {
-                        val mp = playerHolder.mediaPlayer
-                        if (mp == null) {
-                            val st = playerHolder.textureView?.surfaceTexture
-                            if (st != null) playerHolder.openOnSurface(st)
-                            return@clickable
-                        }
-                        if (!isPrepared) return@clickable
-                        runCatching {
-                            if (mp.isPlaying) {
-                                playerHolder.resumePositionMs = mp.currentPosition
-                                mp.pause()
-                                isPlaying = false
-                            } else {
-                                mp.start()
-                                isPlaying = true
-                            }
-                        }
-                    },
-                contentAlignment = Alignment.Center,
+            // 仅在暂停态居中显示柔和播放图标，播放中绝不遮挡宝宝画面
+            AnimatedVisibility(
+                visible = isSettledActive && isPrepared && !isPlaying,
+                enter = fadeIn(),
+                exit = fadeOut(),
             ) {
-                if (isPlaying) {
-                    Text(
-                        text = "❚❚",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Color.White.copy(alpha = 0.85f),
-                    )
-                } else {
+                Box(
+                    modifier = Modifier
+                        .size(64.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.56f))
+                        .clickable { playerHolder.togglePlayPause() },
+                    contentAlignment = Alignment.Center,
+                ) {
                     Icon(
                         imageVector = Icons.Default.PlayArrow,
                         contentDescription = "播放视频",
@@ -1871,24 +2116,6 @@ private fun FullscreenVideoPlayerPage(
                         modifier = Modifier.size(36.dp),
                     )
                 }
-            }
-            // 底部进度时间胶囊（避开父级底部 caption 栏）
-            val curSec = (positionMs / 1000).coerceAtLeast(0)
-            val totalSec = (durationMs / 1000).coerceAtLeast(1)
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = Color.Black.copy(alpha = 0.56f),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(bottom = 78.dp),
-            ) {
-                Text(
-                    text = "%d:%02d / %d:%02d".format(curSec / 60, curSec % 60, totalSec / 60, totalSec % 60),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color.White,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                )
             }
         }
     }
