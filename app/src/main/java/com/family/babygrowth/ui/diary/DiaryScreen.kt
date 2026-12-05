@@ -1,7 +1,12 @@
 package com.family.babygrowth.ui.diary
 
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
+import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.net.Uri
-import android.widget.VideoView
+import android.view.Surface
+import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -1589,49 +1594,164 @@ private fun FullscreenVideoPlayerPage(
     }
     val lifecycleOwner = LocalLifecycleOwner.current
     val latestIsCurrentPage by rememberUpdatedState(isCurrentPage)
-    var videoViewRef by remember(item.identity) { mutableStateOf<VideoView?>(null) }
     var isPrepared by remember(item.identity) { mutableStateOf(false) }
     var isPlaying by remember(item.identity) { mutableStateOf(false) }
     var playbackError by remember(item.identity) { mutableStateOf(false) }
     var positionMs by remember(item.identity) { mutableIntStateOf(0) }
     var durationMs by remember(item.identity) { mutableIntStateOf(item.durationMs.toInt().coerceAtLeast(0)) }
 
-    // 切走页面时自动暂停，切回当前页且处于前台时按需恢复
-    LaunchedEffect(isCurrentPage, isPrepared, videoViewRef) {
-        val vv = videoViewRef ?: return@LaunchedEffect
+    // TextureView + MediaPlayer 控制器：避免 SurfaceView 在 Dialog + HorizontalPager 动画期间被系统提前销毁导致无法播放
+    val playerHolder = remember(item.identity, videoFile?.absolutePath) {
+        object {
+            var mediaPlayer: MediaPlayer? = null
+            var surface: Surface? = null
+            var textureView: TextureView? = null
+            var videoWidth: Int = 0
+            var videoHeight: Int = 0
+            var resumePositionMs: Int = 0
+
+            fun applyFitTransform() {
+                val tv = textureView ?: return
+                val viewW = tv.width.toFloat()
+                val viewH = tv.height.toFloat()
+                if (viewW <= 0f || viewH <= 0f || videoWidth <= 0 || videoHeight <= 0) return
+                val viewRatio = viewW / viewH
+                val videoRatio = videoWidth.toFloat() / videoHeight.toFloat()
+                val sx: Float
+                val sy: Float
+                if (videoRatio > viewRatio) {
+                    sx = 1f
+                    sy = viewRatio / videoRatio
+                } else {
+                    sx = videoRatio / viewRatio
+                    sy = 1f
+                }
+                val matrix = Matrix()
+                matrix.setScale(sx, sy, viewW / 2f, viewH / 2f)
+                tv.setTransform(matrix)
+            }
+
+            fun releasePlayer() {
+                mediaPlayer?.let { mp ->
+                    runCatching {
+                        if (mp.isPlaying) {
+                            resumePositionMs = mp.currentPosition
+                            mp.pause()
+                        }
+                    }
+                    runCatching { mp.setSurface(null) }
+                    runCatching { mp.release() }
+                }
+                mediaPlayer = null
+                runCatching { surface?.release() }
+                surface = null
+                isPrepared = false
+                isPlaying = false
+            }
+
+            fun openOnSurface(st: SurfaceTexture) {
+                val file = videoFile ?: return
+                releasePlayer()
+                playbackError = false
+                val surf = Surface(st)
+                surface = surf
+                val mp = MediaPlayer()
+                mediaPlayer = mp
+                try {
+                    mp.setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                            .build(),
+                    )
+                    mp.setDataSource(file.absolutePath)
+                    mp.setSurface(surf)
+                    mp.isLooping = true
+                    mp.setOnVideoSizeChangedListener { _, width, height ->
+                        if (width > 0 && height > 0) {
+                            videoWidth = width
+                            videoHeight = height
+                            applyFitTransform()
+                        }
+                    }
+                    mp.setOnPreparedListener { preparedMp ->
+                        if (mediaPlayer !== preparedMp) return@setOnPreparedListener
+                        val d = preparedMp.duration.coerceAtLeast(0)
+                        if (d > 0) durationMs = d
+                        if (preparedMp.videoWidth > 0 && preparedMp.videoHeight > 0) {
+                            videoWidth = preparedMp.videoWidth
+                            videoHeight = preparedMp.videoHeight
+                            applyFitTransform()
+                        }
+                        if (resumePositionMs > 0 && (d <= 0 || resumePositionMs < d)) {
+                            runCatching { preparedMp.seekTo(resumePositionMs) }
+                        }
+                        isPrepared = true
+                        if (latestIsCurrentPage && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                            runCatching { preparedMp.start() }
+                            isPlaying = runCatching { preparedMp.isPlaying }.getOrDefault(true)
+                        }
+                    }
+                    mp.setOnErrorListener { errorMp, _, _ ->
+                        if (mediaPlayer !== errorMp) return@setOnErrorListener true
+                        playbackError = true
+                        isPrepared = false
+                        isPlaying = false
+                        true
+                    }
+                    mp.prepareAsync()
+                } catch (_: Throwable) {
+                    releasePlayer()
+                    playbackError = true
+                }
+            }
+        }
+    }
+
+    // 切走页面时自动暂停，切回当前页且处于前台时自动播放
+    LaunchedEffect(isCurrentPage, isPrepared, playerHolder) {
+        val mp = playerHolder.mediaPlayer ?: return@LaunchedEffect
         if (!isCurrentPage) {
-            if (vv.isPlaying) {
-                vv.pause()
+            runCatching {
+                if (mp.isPlaying) {
+                    playerHolder.resumePositionMs = mp.currentPosition
+                    mp.pause()
+                }
             }
             isPlaying = false
         } else if (
             isPrepared &&
             !playbackError &&
-            !vv.isPlaying &&
             lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         ) {
-            vv.start()
-            isPlaying = true
+            runCatching {
+                if (!mp.isPlaying) mp.start()
+                isPlaying = mp.isPlaying
+            }
         }
     }
 
     // 播放中每 250ms 刷新进度文本（仅限本播放器子组件，不触发外层重组）
-    LaunchedEffect(isPlaying, isCurrentPage, videoViewRef) {
+    LaunchedEffect(isPlaying, isCurrentPage, playerHolder) {
         while (isPlaying && isCurrentPage) {
-            val vv = videoViewRef ?: break
-            positionMs = runCatching { vv.currentPosition }.getOrDefault(positionMs)
-            val d = runCatching { vv.duration }.getOrDefault(durationMs)
+            val mp = playerHolder.mediaPlayer ?: break
+            positionMs = runCatching { mp.currentPosition }.getOrDefault(positionMs)
+            val d = runCatching { mp.duration }.getOrDefault(durationMs)
             if (d > 0) durationMs = d
             delay(250L)
         }
     }
 
-    DisposableEffect(lifecycleOwner, videoViewRef) {
-        val capturedView = videoViewRef
+    DisposableEffect(lifecycleOwner, playerHolder) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
-                capturedView?.let { vv ->
-                    if (vv.isPlaying) vv.pause()
+                playerHolder.mediaPlayer?.let { mp ->
+                    runCatching {
+                        if (mp.isPlaying) {
+                            playerHolder.resumePositionMs = mp.currentPosition
+                            mp.pause()
+                        }
+                    }
                 }
                 isPlaying = false
             }
@@ -1639,7 +1759,7 @@ private fun FullscreenVideoPlayerPage(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            runCatching { capturedView?.stopPlayback() }
+            playerHolder.releasePlayer()
         }
     }
 
@@ -1672,32 +1792,33 @@ private fun FullscreenVideoPlayerPage(
         } else {
             AndroidView(
                 factory = { ctx ->
-                    VideoView(ctx).apply {
-                        setVideoURI(Uri.fromFile(videoFile))
-                        setOnPreparedListener { mp ->
-                            mp.isLooping = true
-                            val d = mp.duration.coerceAtLeast(0)
-                            if (d > 0) durationMs = d
-                            isPrepared = true
-                            if (latestIsCurrentPage && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                                start()
-                                isPlaying = true
+                    TextureView(ctx).apply {
+                        isOpaque = false
+                        playerHolder.textureView = this
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                                playerHolder.openOnSurface(st)
                             }
+
+                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                                playerHolder.applyFitTransform()
+                            }
+
+                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                playerHolder.releasePlayer()
+                                return true
+                            }
+
+                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                         }
-                        setOnErrorListener { _, _, _ ->
-                            playbackError = true
-                            isPlaying = false
-                            true
-                        }
-                        setOnCompletionListener {
-                            isPlaying = false
-                        }
-                        videoViewRef = this
                     }
                 },
                 onRelease = { view ->
-                    runCatching { view.stopPlayback() }
-                    if (videoViewRef === view) videoViewRef = null
+                    if (playerHolder.textureView === view) {
+                        playerHolder.textureView = null
+                    }
+                    view.surfaceTextureListener = null
+                    playerHolder.releasePlayer()
                 },
                 modifier = Modifier.fillMaxSize(),
             )
@@ -1714,16 +1835,24 @@ private fun FullscreenVideoPlayerPage(
                 modifier = Modifier
                     .size(64.dp)
                     .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = if (isPlaying) 0.28f else 0.58f))
+                    .background(Color.Black.copy(alpha = if (isPlaying) 0.24f else 0.58f))
                     .clickable {
-                        val vv = videoViewRef ?: return@clickable
+                        val mp = playerHolder.mediaPlayer
+                        if (mp == null) {
+                            val st = playerHolder.textureView?.surfaceTexture
+                            if (st != null) playerHolder.openOnSurface(st)
+                            return@clickable
+                        }
                         if (!isPrepared) return@clickable
-                        if (vv.isPlaying) {
-                            vv.pause()
-                            isPlaying = false
-                        } else {
-                            vv.start()
-                            isPlaying = true
+                        runCatching {
+                            if (mp.isPlaying) {
+                                playerHolder.resumePositionMs = mp.currentPosition
+                                mp.pause()
+                                isPlaying = false
+                            } else {
+                                mp.start()
+                                isPlaying = true
+                            }
                         }
                     },
                 contentAlignment = Alignment.Center,
