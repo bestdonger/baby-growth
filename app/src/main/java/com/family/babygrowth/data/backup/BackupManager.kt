@@ -805,6 +805,8 @@ class BackupManager(
 
     fun sha256OfMediaCached(relativePath: String, file: File): String = photoStore.sha256OfCached(relativePath, file)
 
+    fun clearMediaShaCache() = photoStore.clearShaCache()
+
     /**
      * 在单一写事务内重新读取本机最新数据并与远端合并：
      * 1. 杜绝下载期间的新增本地记录被旧快照覆盖；

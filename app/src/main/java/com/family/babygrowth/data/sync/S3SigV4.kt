@@ -22,6 +22,7 @@ data class S3ObjectEntry(
     val key: String,
     val etag: String,
     val lastModified: Instant? = null,
+    val size: Long = -1L,
 )
 
 data class S3ListPage(
@@ -145,6 +146,7 @@ object S3SigV4 {
         val keyRegex = Regex("<Key>(.*?)</Key>", RegexOption.DOT_MATCHES_ALL)
         val etagRegex = Regex("<ETag>(.*?)</ETag>", RegexOption.DOT_MATCHES_ALL)
         val lastModifiedRegex = Regex("<LastModified>(.*?)</LastModified>", RegexOption.DOT_MATCHES_ALL)
+        val sizeRegex = Regex("<Size>\\s*(\\d+)\\s*</Size>", RegexOption.DOT_MATCHES_ALL)
         val entries = mutableListOf<S3ObjectEntry>()
         val contentMatches = contentsRegex.findAll(xml).toList()
         if (contentMatches.isNotEmpty()) {
@@ -156,7 +158,8 @@ object S3SigV4 {
                 val lastModified = lastModifiedRegex.find(block)?.groupValues?.get(1)
                     ?.let(::unescapeXml)
                     ?.let(::parseIsoInstantOrNull)
-                entries.add(S3ObjectEntry(key = key, etag = etag, lastModified = lastModified))
+                val size = sizeRegex.find(block)?.groupValues?.get(1)?.toLongOrNull() ?: -1L
+                entries.add(S3ObjectEntry(key = key, etag = etag, lastModified = lastModified, size = size))
             }
         } else {
             // 兼容极简测试 XML（不含 <Contents> 包装）
@@ -191,7 +194,7 @@ object S3SigV4 {
     fun parseListObjectKeys(xml: String): List<String> =
         parseListObjectsV2(xml).entries.map { it.key }
 
-    /** 生成标准 AWS SigV4 请求头（Host, x-amz-content-sha256, x-amz-date, Authorization） */
+    /** 生成标准 AWS SigV4 请求头（Host, x-amz-content-sha256, x-amz-date, 可选附加头如 x-amz-meta-sha256, Authorization） */
     fun signHeaders(
         method: String,
         url: String,
@@ -200,6 +203,7 @@ object S3SigV4 {
         secretKey: String,
         payloadSha256Hex: String = EMPTY_PAYLOAD_SHA256,
         nowUtc: ZonedDateTime = ZonedDateTime.now(ZoneOffset.UTC),
+        extraSignedHeaders: Map<String, String> = emptyMap(),
     ): Map<String, String> {
         val uri = URI(url)
         val host = if (uri.port > 0 && uri.port != 80 && uri.port != 443) {
@@ -213,12 +217,22 @@ object S3SigV4 {
         // 使用已解码的 uri.path 再统一做单次 AWS SigV4 编码，避免已编码的 %20 被二次编码为 %2520
         val canonicalUri = encodeS3Path(uri.path.orEmpty().ifEmpty { "/" })
         val canonicalQuery = canonicalQueryString(uri.rawQuery)
-        val canonicalHeaders = buildString {
-            append("host:").append(host).append('\n')
-            append("x-amz-content-sha256:").append(payloadSha256Hex).append('\n')
-            append("x-amz-date:").append(amzDate).append('\n')
+        val sortedHeaders = sortedMapOf<String, String>()
+        sortedHeaders["host"] = host
+        sortedHeaders["x-amz-content-sha256"] = payloadSha256Hex
+        sortedHeaders["x-amz-date"] = amzDate
+        extraSignedHeaders.forEach { (k, v) ->
+            val lk = k.trim().lowercase()
+            if (lk.isNotEmpty() && lk != "host" && lk != "x-amz-content-sha256" && lk != "x-amz-date" && lk != "authorization") {
+                sortedHeaders[lk] = v.trim()
+            }
         }
-        val signedHeaders = "host;x-amz-content-sha256;x-amz-date"
+        val canonicalHeaders = buildString {
+            sortedHeaders.forEach { (k, v) ->
+                append(k).append(':').append(v).append('\n')
+            }
+        }
+        val signedHeaders = sortedHeaders.keys.joinToString(";")
         val canonicalRequest = listOf(
             method.uppercase(),
             canonicalUri,
@@ -240,12 +254,18 @@ object S3SigV4 {
         val signature = hmacSha256(signingKey, stringToSign).toHex()
         val authorization = "AWS4-HMAC-SHA256 Credential=$accessKey/$credentialScope, SignedHeaders=$signedHeaders, Signature=$signature"
 
-        return linkedMapOf(
+        val out = linkedMapOf(
             "Host" to host,
             "x-amz-content-sha256" to payloadSha256Hex,
             "x-amz-date" to amzDate,
-            "Authorization" to authorization,
         )
+        sortedHeaders.forEach { (k, v) ->
+            if (k != "host" && k != "x-amz-content-sha256" && k != "x-amz-date") {
+                out[k] = v
+            }
+        }
+        out["Authorization"] = authorization
+        return out
     }
 
     private fun deriveSigningKey(secretKey: String, dateStamp: String, region: String, service: String): ByteArray {

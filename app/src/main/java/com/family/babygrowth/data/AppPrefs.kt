@@ -339,6 +339,11 @@ class PhotoStore(private val context: Context) {
         return sha
     }
 
+    /** 本地覆盖恢复后清空内存 SHA 缓存，避免等长同时间戳文件误命中旧哈希 */
+    fun clearShaCache() {
+        shaCache.clear()
+    }
+
     fun fileOf(relativePath: String): File {
         return when {
             isValidRelativePath(relativePath) -> {
@@ -448,13 +453,14 @@ class PhotoStore(private val context: Context) {
         onInstalled: ((videoPath: String, posterPath: String) -> Unit)? = null,
     ): ImportedVideoDraft? = withContext(Dispatchers.IO) {
         val videoUuid = UUID.randomUUID().toString()
-        val mime = context.contentResolver.getType(uri)?.lowercase()?.trim().orEmpty()
+        val rawMime = context.contentResolver.getType(uri)?.lowercase()?.trim().orEmpty()
             .ifBlank { "video/mp4" }
-        val ext = when {
-            mime.contains("quicktime") || mime.contains("mov") -> "mov"
-            mime.contains("webm") -> "webm"
-            mime.contains("matroska") || mime.contains("mkv") -> "mkv"
-            mime.contains("3gpp") -> "3gp"
+        var mime = rawMime
+        var ext = when {
+            rawMime.contains("quicktime") || rawMime.contains("mov") -> "mov"
+            rawMime.contains("webm") -> "webm"
+            rawMime.contains("matroska") || rawMime.contains("mkv") -> "mkv"
+            rawMime.contains("3gpp") -> "3gp"
             else -> "mp4"
         }
         val tmpVideo = File(videosDir, "$videoUuid.part")
@@ -462,29 +468,56 @@ class PhotoStore(private val context: Context) {
         var destVideo: File? = null
         var destPoster: File? = null
         runCatching {
-            val md = java.security.MessageDigest.getInstance("SHA-256")
-            var totalBytes = 0L
-            val buf = ByteArray(32 * 1024)
-            val copied = context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(tmpVideo).use { output ->
-                    while (true) {
-                        if (!isActive) return@use false
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        totalBytes += n
-                        if (totalBytes > MAX_VIDEO_BYTES) return@use false
-                        md.update(buf, 0, n)
-                        output.write(buf, 0, n)
-                    }
-                    output.flush()
-                }
-                totalBytes > 0L
-            } ?: false
-            if (!copied || !tmpVideo.exists() || tmpVideo.length() !in 1..MAX_VIDEO_BYTES) {
+            val sourceSize = runCatching {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+            }.getOrDefault(-1L)
+
+            // 优先通过原生硬件转码器把 4K / 大体积（含 >80 MiB）视频压至 1080p H.264 MP4；
+            // 小于 15 MiB 的 1080p MP4 或 HDR/非 AAC 原件（<=80 MiB）自动直通拷贝
+            val transcodeOutcome = NativeVideoTranscoder.transcodeTo1080pMp4(
+                context = context,
+                sourceUri = uri,
+                sourceMime = rawMime,
+                sourceSizeBytes = sourceSize,
+                outputMp4 = tmpVideo,
+            )
+
+            var totalBytes: Long
+            val sha256Hex: String
+            if (transcodeOutcome is VideoTranscodeOutcome.Transcoded &&
+                tmpVideo.exists() &&
+                tmpVideo.length() in 1..MAX_VIDEO_BYTES
+            ) {
+                mime = "video/mp4"
+                ext = "mp4"
+                totalBytes = tmpVideo.length()
+                sha256Hex = com.family.babygrowth.data.sync.S3SigV4.sha256Hex(tmpVideo)
+            } else {
                 tmpVideo.delete()
-                return@runCatching null
+                val md = java.security.MessageDigest.getInstance("SHA-256")
+                totalBytes = 0L
+                val buf = ByteArray(32 * 1024)
+                val copied = context.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(tmpVideo).use { output ->
+                        while (true) {
+                            if (!isActive) return@use false
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            totalBytes += n
+                            if (totalBytes > MAX_VIDEO_BYTES) return@use false
+                            md.update(buf, 0, n)
+                            output.write(buf, 0, n)
+                        }
+                        output.flush()
+                    }
+                    totalBytes > 0L
+                } ?: false
+                if (!copied || !tmpVideo.exists() || tmpVideo.length() !in 1..MAX_VIDEO_BYTES) {
+                    tmpVideo.delete()
+                    return@runCatching null
+                }
+                sha256Hex = md.digest().joinToString("") { "%02x".format(it) }
             }
-            val sha256Hex = md.digest().joinToString("") { "%02x".format(it) }
 
             var durationMs = 0L
             var hasVideoTrack = false
@@ -612,7 +645,7 @@ class PhotoStore(private val context: Context) {
         outFile: File,
         maxBytes: Long,
     ): String? {
-        val sample = computeSafeSampleSize(bounds.outWidth, bounds.outHeight, MAX_IMPORT_EDGE_PX, MAX_DECODE_PIXELS)
+        val sample = computeSafeSampleSize(bounds.outWidth, bounds.outHeight, MAX_IMPORT_EDGE_PX, PHOTO_MAX_DECODE_PIXELS)
         val decoded = context.contentResolver.openInputStream(uri)?.use {
             BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
         } ?: return null
@@ -780,11 +813,13 @@ class PhotoStore(private val context: Context) {
     }
 
     companion object {
-        const val MAX_PASSTHROUGH_EDGE_PX = 3072
-        const val MAX_IMPORT_EDGE_PX = 2560
+        const val MAX_PASSTHROUGH_EDGE_PX = 3840
+        const val MAX_IMPORT_EDGE_PX = 3840
         const val IMPORT_JPEG_QUALITY = 92
         const val SMALL_JPEG_PASSTHROUGH_BYTES = 4L * 1024L * 1024L
         const val MAX_DECODE_PIXELS = 16_000_000L
+        // 4K 照片单次解码像素上限：允许 4032×3024(12MP) / 3840×2880(11MP) 以 inSampleSize=1 解码，同时避免 5120×3840(20MP) 双份位图峰值 OOM
+        const val PHOTO_MAX_DECODE_PIXELS = 15_000_000L
         const val MAX_VIDEO_BYTES = 80L * 1024L * 1024L
         const val VIDEO_POSTER_MAX_EDGE_PX = 1920
         const val AVATAR_MAX_EDGE_PX = 512

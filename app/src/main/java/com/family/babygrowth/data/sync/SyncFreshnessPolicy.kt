@@ -10,6 +10,7 @@ enum class SyncAttemptOutcome {
 enum class SyncFreshnessTone {
     UNCONFIGURED,
     SYNCING,
+    PAUSED,
     ERROR,
     PENDING,
     FRESH,
@@ -21,6 +22,8 @@ data class SyncFreshnessDisplay(
     val label: String,
     val canTapRefresh: Boolean,
     val opensConfig: Boolean = false,
+    val canTapPause: Boolean = false,
+    val isPaused: Boolean = false,
 )
 
 data class SyncTargetToken(
@@ -33,6 +36,7 @@ data class SyncTargetStatus(
     val generation: Long = 0L,
     val isConfigured: Boolean = false,
     val isSyncing: Boolean = false,
+    val isPaused: Boolean = false,
     val lastAttemptOutcome: SyncAttemptOutcome = SyncAttemptOutcome.NONE,
     val lastAttemptMessage: String = "",
     val lastVerifiedSyncAt: Long = 0L,
@@ -69,8 +73,17 @@ object SyncFreshnessPolicy {
         if (status.isSyncing) {
             return SyncFreshnessDisplay(
                 tone = SyncFreshnessTone.SYNCING,
-                label = "同步中…",
+                label = "同步中 · 暂停",
                 canTapRefresh = false,
+                canTapPause = true,
+            )
+        }
+        if (status.isPaused) {
+            return SyncFreshnessDisplay(
+                tone = SyncFreshnessTone.PAUSED,
+                label = "已暂停 · 继续同步",
+                canTapRefresh = true,
+                isPaused = true,
             )
         }
         when (status.lastAttemptOutcome) {
@@ -142,6 +155,7 @@ object SyncFreshnessPolicy {
             generation = nextGeneration,
             isConfigured = newIsConfigured,
             isSyncing = false,
+            isPaused = false,
             lastAttemptOutcome = SyncAttemptOutcome.NONE,
             lastAttemptMessage = "",
             lastVerifiedSyncAt = 0L,
@@ -152,7 +166,19 @@ object SyncFreshnessPolicy {
     /** 开始同步（仅当 token 仍匹配当前 target 与代数时生效） */
     fun onSyncStarted(current: SyncTargetStatus, token: SyncTargetToken): SyncTargetStatus {
         if (!matches(current, token)) return current
-        return current.copy(isSyncing = true)
+        return current.copy(isSyncing = true, isPaused = false)
+    }
+
+    /** 用户主动暂停同步：保留上一个已确认检查点与失败/成功记录，不标为失败 */
+    fun onPaused(current: SyncTargetStatus, token: SyncTargetToken): SyncTargetStatus {
+        if (!matches(current, token)) return current
+        return current.copy(isSyncing = false, isPaused = true)
+    }
+
+    /** 恢复同步（清除暂停标记） */
+    fun onResumed(current: SyncTargetStatus, token: SyncTargetToken): SyncTargetStatus {
+        if (!matches(current, token)) return current
+        return current.copy(isPaused = false)
     }
 
     /** 完整校验成功：推进已确认检查点与指纹 */

@@ -558,7 +558,7 @@ class WebDavConfigStore(context: Context) {
             targetGeneration++
             sp.edit(commit = true) {
                 putLong(KEY_TARGET_GENERATION, targetGeneration)
-                clearSyncCacheEntries(this)
+                clearSyncCacheEntries(this, clearPaused = false)
                 if (forceReuploadPhotos) {
                     putBoolean(KEY_FORCE_REUPLOAD_PHOTOS, true)
                 }
@@ -602,7 +602,10 @@ class WebDavConfigStore(context: Context) {
         }
     }
 
-    private fun clearSyncCacheEntries(editor: android.content.SharedPreferences.Editor) {
+    private fun clearSyncCacheEntries(
+        editor: android.content.SharedPreferences.Editor,
+        clearPaused: Boolean = true,
+    ) {
         editor
             .remove(KEY_LAST_SYNCED_ZIP)
             .remove(KEY_LAST_SYNCED_SIG)
@@ -619,6 +622,21 @@ class WebDavConfigStore(context: Context) {
             .remove(KEY_VERIFIED_FINGERPRINT)
             .remove(KEY_VERIFIED_MUTATION_GEN)
             .remove(KEY_LAST_V51_HEADS_DIGEST)
+        if (clearPaused) {
+            editor.remove(KEY_SYNC_PAUSED)
+        }
+    }
+
+    fun isSyncPaused(): Boolean = synchronized(cacheLock) {
+        sp.getBoolean(KEY_SYNC_PAUSED, false)
+    }
+
+    fun setSyncPaused(expectedToken: SyncTargetToken, paused: Boolean): Boolean = synchronized(cacheLock) {
+        if (!isCurrentToken(expectedToken)) return@synchronized false
+        sp.edit(commit = true) {
+            if (paused) putBoolean(KEY_SYNC_PAUSED, true) else remove(KEY_SYNC_PAUSED)
+        }
+        true
     }
 
     fun updateLastSyncAt(expectedToken: SyncTargetToken, ts: Long) {
@@ -667,6 +685,7 @@ class WebDavConfigStore(context: Context) {
         private const val KEY_VERIFIED_MUTATION_GEN = "verified_mutation_gen_v5"
         private const val KEY_FORCE_REUPLOAD_PHOTOS = "force_reupload_photos_v3"
         private const val KEY_LAST_V51_HEADS_DIGEST = "last_v51_heads_digest_v51"
+        private const val KEY_SYNC_PAUSED = "sync_paused_v58"
     }
 }
 
@@ -706,6 +725,7 @@ private data class S3ListResult(
 )
 
 private class TargetChangedCancellationException : CancellationException("云同步目标已切换")
+private class UserPausedCancellationException : CancellationException("同步已暂停")
 
 class WebDavSyncManager(
     private val context: Context,
@@ -717,8 +737,12 @@ class WebDavSyncManager(
     private val syncMutex = Mutex()
     private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inFlightLock = Any()
-    private var inFlight: Pair<SyncTargetToken, Deferred<SyncResult>>? = null
-    private val activeCall = AtomicReference<Call?>(null)
+    private var inFlight: Triple<Long, SyncTargetToken, Deferred<SyncResult>>? = null
+    private val attemptSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    // 以下两个字段严格在 inFlightLock 内读写：保证暂停/切目标时原子失效在途尝试并取消全部未关闭请求体
+    private var activeSyncAttemptId: Long = 0L
+    private val activeSyncCalls = HashSet<Call>()
+    private val inTestConnection = ThreadLocal<Boolean>()
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
@@ -749,18 +773,24 @@ class WebDavSyncManager(
                     newTargetId = token.targetId,
                     newIsConfigured = cfg.isConfigured,
                     nextGeneration = token.generation,
-                )
+                ).copy(isPaused = cfg.isConfigured && configStore.isSyncPaused())
                 _syncStatus.value = updated
+                val callsToCancel: List<Call>
                 staleJob = if (targetChanged) {
+                    activeSyncAttemptId = 0L
+                    _isSyncing.value = false
+                    callsToCancel = activeSyncCalls.toList()
+                    activeSyncCalls.clear()
                     val cur = inFlight
                     inFlight = null
-                    cur?.second
+                    cur?.third
                 } else {
+                    callsToCancel = emptyList()
                     null
                 }
-            }
+                callsToCancel
+            }.forEach { it.cancel() }
             if (staleJob != null) {
-                activeCall.getAndSet(null)?.cancel()
                 staleJob.cancel(TargetChangedCancellationException())
             }
         }
@@ -771,6 +801,39 @@ class WebDavSyncManager(
         if (!configStore.isCurrentToken(token)) {
             throw TargetChangedCancellationException()
         }
+        if (configStore.isSyncPaused()) {
+            throw UserPausedCancellationException()
+        }
+    }
+
+    /** 主动暂停同步：持久化当前目标的暂停状态，立即中断在途 HTTP 请求与协程；已传完的文件保留断点 */
+    fun pauseSync() {
+        val token = configStore.currentTargetToken()
+        val staleJob: Deferred<SyncResult>?
+        val callsToCancel: List<Call>
+        synchronized(inFlightLock) {
+            configStore.setSyncPaused(token, true)
+            activeSyncAttemptId = 0L
+            callsToCancel = activeSyncCalls.toList()
+            activeSyncCalls.clear()
+            _syncStatus.value = SyncFreshnessPolicy.onPaused(_syncStatus.value, token)
+            _isSyncing.value = false
+            val cur = inFlight
+            inFlight = null
+            staleJob = cur?.third
+        }
+        callsToCancel.forEach { it.cancel() }
+        staleJob?.cancel(UserPausedCancellationException())
+    }
+
+    /** 解除暂停并立即按文件断点继续同步 */
+    suspend fun resumeSync(): SyncResult {
+        val token = configStore.currentTargetToken()
+        synchronized(inFlightLock) {
+            configStore.setSyncPaused(token, false)
+            _syncStatus.value = SyncFreshnessPolicy.onResumed(_syncStatus.value, token)
+        }
+        return syncNow(isBackgroundAuto = false)
     }
 
     private fun initialSyncStatus(): SyncTargetStatus {
@@ -781,6 +844,7 @@ class WebDavSyncManager(
             generation = token.generation,
             isConfigured = cfg.isConfigured,
             isSyncing = false,
+            isPaused = cfg.isConfigured && configStore.isSyncPaused(),
             lastAttemptOutcome = SyncAttemptOutcome.NONE,
             lastAttemptMessage = "",
             lastVerifiedSyncAt = configStore.lastVerifiedSyncAt(),
@@ -795,13 +859,17 @@ class WebDavSyncManager(
 
     /** 串行化本地恢复与云同步：等待或中止在途同步后再执行本地数据库恢复，杜绝交叉写库 */
     suspend fun <T> runSerializedWithSync(block: suspend () -> T): T {
-        val staleJob = synchronized(inFlightLock) {
+        val (staleJob, callsToCancel) = synchronized(inFlightLock) {
+            activeSyncAttemptId = 0L
+            _isSyncing.value = false
+            val calls = activeSyncCalls.toList()
+            activeSyncCalls.clear()
             val cur = inFlight
             inFlight = null
-            cur?.second
+            cur?.third to calls
         }
+        callsToCancel.forEach { it.cancel() }
         if (staleJob != null) {
-            activeCall.getAndSet(null)?.cancel()
             staleJob.cancel(TargetChangedCancellationException())
         }
         return syncMutex.withLock {
@@ -849,6 +917,7 @@ class WebDavSyncManager(
         }
 
     private fun invalidateCursorsForRestore(mediaMode: String) {
+        backupManager.clearMediaShaCache()
         if (mediaMode == BackupPayload.MEDIA_MODE_TEXT_ONLY) {
             configStore.invalidateCursorsAfterTextOnlyRestore()
         } else {
@@ -866,22 +935,54 @@ class WebDavSyncManager(
         .build()
 
     private fun executeSafe(initialRequest: Request, allowLanHttp: Boolean): Response {
+        val trackForSync = inTestConnection.get() != true
         var current = initialRequest
         var redirects = 0
         while (true) {
             val call = client.newCall(current)
-            activeCall.set(call)
+            if (trackForSync) {
+                synchronized(inFlightLock) {
+                    if (activeSyncAttemptId == 0L) {
+                        if (configStore.isSyncPaused()) throw UserPausedCancellationException()
+                        throw TargetChangedCancellationException()
+                    }
+                    activeSyncCalls.add(call)
+                }
+            }
             val resp = try {
                 call.execute()
-            } finally {
-                activeCall.compareAndSet(call, null)
+            } catch (t: Throwable) {
+                if (trackForSync) {
+                    synchronized(inFlightLock) { activeSyncCalls.remove(call) }
+                }
+                throw t
             }
             val isRedirect = resp.code in listOf(301, 302, 303, 307, 308)
             val location = resp.header("Location")
             if (!isRedirect || location.isNullOrBlank() || (current.method != "GET" && current.method != "HEAD")) {
-                return resp
+                if (!trackForSync) return resp
+                val rawBody = resp.body
+                val trackedBody = object : okhttp3.ResponseBody() {
+                    private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+                    override fun contentType() = rawBody.contentType()
+                    override fun contentLength() = rawBody.contentLength()
+                    override fun source() = rawBody.source()
+                    override fun close() {
+                        try {
+                            rawBody.close()
+                        } finally {
+                            if (closed.compareAndSet(false, true)) {
+                                synchronized(inFlightLock) { activeSyncCalls.remove(call) }
+                            }
+                        }
+                    }
+                }
+                return resp.newBuilder().body(trackedBody).build()
             }
             resp.close()
+            if (trackForSync) {
+                synchronized(inFlightLock) { activeSyncCalls.remove(call) }
+            }
             if (++redirects > 3) throw IllegalStateException("重定向次数过多")
             val nextUrl = WebDavSyncPolicy.validateRedirectTarget(current.url.toString(), location, allowLanHttp).getOrThrow()
             val sameHost = runCatching {
@@ -1137,6 +1238,7 @@ class WebDavSyncManager(
         url: String,
         cfg: WebDavConfig,
         payloadSha256Hex: String = S3SigV4.EMPTY_PAYLOAD_SHA256,
+        extraSignedHeaders: Map<String, String> = emptyMap(),
     ): Request.Builder {
         val headers = S3SigV4.signHeaders(
             method = method,
@@ -1145,6 +1247,7 @@ class WebDavSyncManager(
             accessKey = cfg.username.trim(),
             secretKey = cfg.password,
             payloadSha256Hex = payloadSha256Hex,
+            extraSignedHeaders = extraSignedHeaders,
         )
         val b = Request.Builder().url(url)
         headers.forEach { (k, v) -> b.header(k, v) }
@@ -1277,26 +1380,35 @@ class WebDavSyncManager(
         }
 
         val forceReupload = configStore.shouldForceReuploadPhotos()
-        if (!forceReupload && !configStore.isPhotosSeededFromRemote()) {
+        val remoteByKey: Map<String, S3ObjectEntry> = if (forceReupload || !configStore.isPhotosSeededFromRemote()) {
             val remotePhotos = listAllS3Objects(endpoint, cfg, "photos")
-                .map { it.key }
-                .filter { PhotoStore.isValidRelativePath(it) }
+                .filter { PhotoStore.isValidRelativePath(it.key) }
             val remoteVideos = listAllS3Objects(endpoint, cfg, "videos")
-                .map { it.key }
-                .filter { PhotoStore.isValidVideoPath(it) }
+                .filter { PhotoStore.isValidVideoPath(it.key) }
             val remoteAvatars = listAllS3Objects(endpoint, cfg, "avatars")
-                .map { it.key }
-                .filter { PhotoStore.isValidAvatarPath(it) }
-            configStore.markPhotosUploaded(token, remotePhotos + remoteVideos + remoteAvatars)
-            configStore.setPhotosSeededFromRemote(token, true)
+                .filter { PhotoStore.isValidAvatarPath(it.key) }
+            val allRemote = remotePhotos + remoteVideos + remoteAvatars
+            if (!forceReupload) {
+                configStore.markPhotosUploaded(token, allRemote.map { it.key })
+                configStore.setPhotosSeededFromRemote(token, true)
+            }
+            allRemote.associateBy { it.key }
+        } else {
+            emptyMap()
         }
 
-        val toUpload = if (forceReupload) localExisting else localExisting - configStore.uploadedPhotos()
-        if (toUpload.isEmpty()) return 0
+        // 无论普通模式还是本地恢复强制校验模式，均跳过本轮已验证/已上传的文件，支持暂停后按文件断点续传
+        val alreadyVerified = configStore.uploadedPhotos()
+        val toProcess = localExisting - alreadyVerified
+        if (toProcess.isEmpty()) {
+            if (forceReupload) configStore.clearForceReuploadPhotos(token)
+            return 0
+        }
 
         var uploadedCount = 0
-        for (relPath in toUpload) {
+        for (relPath in toProcess) {
             if (!configStore.isCurrentToken(token)) throw TargetChangedCancellationException()
+            if (configStore.isSyncPaused()) throw UserPausedCancellationException()
             val file = backupManager.photoFileOrNull(relPath) ?: continue
             if (!file.exists() || !file.isFile || file.length() <= 0L) continue
             val maxLimit = if (PhotoStore.isValidVideoPath(relPath)) PhotoStore.MAX_VIDEO_BYTES else BackupCodec.DEFAULT_MAX_PHOTO_BYTES
@@ -1305,8 +1417,39 @@ class WebDavSyncManager(
             }
             val url = s3ObjectUrl(endpoint, cfg, relPath)
             val sha = backupManager.sha256OfMediaCached(relPath, file)
+
+            // 本地恢复后若远端已存在同名对象，发 HEAD 同时校验 Content-Length 与 x-amz-meta-sha256，严格一致才免重传
+            if (forceReupload) {
+                val remoteEntry = remoteByKey[relPath]
+                val sizeMatches = remoteEntry != null && (remoteEntry.size < 0L || remoteEntry.size == file.length())
+                if (sizeMatches) {
+                    val remoteMatchesSha = runCatching {
+                        executeSafe(s3SignedRequest("HEAD", url, cfg).head().build(), cfg.allowLanHttp).use { headResp ->
+                            val headLen = headResp.header("Content-Length")?.toLongOrNull()
+                            headResp.code == 200 &&
+                                headLen == file.length() &&
+                                headResp.header("x-amz-meta-sha256")?.equals(sha, ignoreCase = true) == true
+                        }
+                    }.getOrElse { t ->
+                        if (t is CancellationException) throw t
+                        false
+                    }
+                    if (remoteMatchesSha) {
+                        configStore.markPhotosUploaded(token, listOf(relPath))
+                        continue
+                    }
+                }
+            }
+
+            if (configStore.isSyncPaused()) throw UserPausedCancellationException()
             executeSafe(
-                s3SignedRequest("PUT", url, cfg, sha).put(file.asRequestBody(mediaTypeForPhoto(relPath))).build(),
+                s3SignedRequest(
+                    method = "PUT",
+                    url = url,
+                    cfg = cfg,
+                    payloadSha256Hex = sha,
+                    extraSignedHeaders = mapOf("x-amz-meta-sha256" to sha),
+                ).put(file.asRequestBody(mediaTypeForPhoto(relPath))).build(),
                 cfg.allowLanHttp,
             ).use { resp ->
                 if (!resp.isSuccessful) throw IllegalStateException("上传媒体文件失败（HTTP ${resp.code}）")
@@ -1768,29 +1911,34 @@ class WebDavSyncManager(
 
     // ==================== 公开 API ====================
     suspend fun testConnection(cfg: WebDavConfig): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val endpoint = WebDavSyncPolicy.validateUrl(cfg.effectiveEndpoint, cfg.allowLanHttp).getOrThrow()
-            val snap = when (cfg.provider) {
-                SyncProvider.WEBDAV -> {
-                    ensureWebDavDir(endpoint, cfg)
-                    fetchWebDavMeta(endpoint, cfg, META_V2_FILE) ?: fetchWebDavMeta(endpoint, cfg, META_FILE)
-                }
-                SyncProvider.QINIU_S3, SyncProvider.CUSTOM_S3 -> {
-                    if (cfg.s3Bucket.isBlank()) throw IllegalArgumentException("请填写空间名（Bucket）")
-                    checkS3Bucket(endpoint, cfg)
-                    val v2Entries = listAllS3Objects(endpoint, cfg, HEADS_V2_PREFIX)
-                        .filter { HEAD_V2_KEY_REGEX.matches(it.key) }
-                    val v2Latest = v2Entries.mapNotNull { fetchS3Meta(endpoint, cfg, it.key) }.maxByOrNull { it.meta.updatedAt }
-                    v2Latest ?: run {
-                        val v1Entries = listAllS3Objects(endpoint, cfg, LEGACY_HEADS_PREFIX)
-                            .filter { LEGACY_HEAD_KEY_REGEX.matches(it.key) }
-                        val v1Latest = v1Entries.mapNotNull { fetchS3Meta(endpoint, cfg, it.key) }.maxByOrNull { it.meta.updatedAt }
-                        v1Latest ?: fetchS3Meta(endpoint, cfg, META_FILE)
+        inTestConnection.set(true)
+        try {
+            runCatching {
+                val endpoint = WebDavSyncPolicy.validateUrl(cfg.effectiveEndpoint, cfg.allowLanHttp).getOrThrow()
+                val snap = when (cfg.provider) {
+                    SyncProvider.WEBDAV -> {
+                        ensureWebDavDir(endpoint, cfg)
+                        fetchWebDavMeta(endpoint, cfg, META_V2_FILE) ?: fetchWebDavMeta(endpoint, cfg, META_FILE)
+                    }
+                    SyncProvider.QINIU_S3, SyncProvider.CUSTOM_S3 -> {
+                        if (cfg.s3Bucket.isBlank()) throw IllegalArgumentException("请填写空间名（Bucket）")
+                        checkS3Bucket(endpoint, cfg)
+                        val v2Entries = listAllS3Objects(endpoint, cfg, HEADS_V2_PREFIX)
+                            .filter { HEAD_V2_KEY_REGEX.matches(it.key) }
+                        val v2Latest = v2Entries.mapNotNull { fetchS3Meta(endpoint, cfg, it.key) }.maxByOrNull { it.meta.updatedAt }
+                        v2Latest ?: run {
+                            val v1Entries = listAllS3Objects(endpoint, cfg, LEGACY_HEADS_PREFIX)
+                                .filter { LEGACY_HEAD_KEY_REGEX.matches(it.key) }
+                            val v1Latest = v1Entries.mapNotNull { fetchS3Meta(endpoint, cfg, it.key) }.maxByOrNull { it.meta.updatedAt }
+                            v1Latest ?: fetchS3Meta(endpoint, cfg, META_FILE)
+                        }
                     }
                 }
+                if (snap == null) "连接成功！${cfg.provider.label}已就绪（尚无云端记录）"
+                else "连接成功！云端已有家人记录：${snap.meta.summary}"
             }
-            if (snap == null) "连接成功！${cfg.provider.label}已就绪（尚无云端记录）"
-            else "连接成功！云端已有家人记录：${snap.meta.summary}"
+        } finally {
+            inTestConnection.remove()
         }
     }
 
@@ -1798,20 +1946,28 @@ class WebDavSyncManager(
         val cfg = configStore.load()
         if (!cfg.isConfigured) return SyncResult.Skipped("尚未配置云端同步")
         if (isBackgroundAuto && !cfg.autoSyncEnabled) return SyncResult.Skipped("自动同步已关闭")
+        if (isBackgroundAuto && configStore.isSyncPaused()) return SyncResult.Skipped("同步已暂停")
         if (isBackgroundAuto && cfg.syncOnlyWifi && !isWifiConnected()) {
             return SyncResult.Skipped("仅在 Wi-Fi 下自动同步")
         }
 
         val token = configStore.currentTargetToken()
+        if (!isBackgroundAuto && configStore.isSyncPaused()) {
+            synchronized(inFlightLock) {
+                configStore.setSyncPaused(token, false)
+                _syncStatus.value = SyncFreshnessPolicy.onResumed(_syncStatus.value, token)
+            }
+        }
         val deferred = synchronized(inFlightLock) {
             val existing = inFlight
-            if (existing != null && existing.first == token && existing.second.isActive) {
-                existing.second
+            if (existing != null && existing.second == token && existing.third.isActive) {
+                existing.third
             } else {
+                val myAttemptId = attemptSeq.incrementAndGet()
                 val created = syncScope.async {
-                    runSyncAttempt(token, isBackgroundAuto)
+                    runSyncAttempt(myAttemptId, token, isBackgroundAuto)
                 }
-                inFlight = token to created
+                inFlight = Triple(myAttemptId, token, created)
                 created
             }
         }
@@ -1819,10 +1975,12 @@ class WebDavSyncManager(
             deferred.await()
         } catch (_: TargetChangedCancellationException) {
             SyncResult.Skipped("云同步目标已切换")
+        } catch (_: UserPausedCancellationException) {
+            SyncResult.Skipped("同步已暂停，下次将按文件断点继续")
         }
     }
 
-    private suspend fun runSyncAttempt(token: SyncTargetToken, isBackgroundAuto: Boolean): SyncResult {
+    private suspend fun runSyncAttempt(attemptId: Long, token: SyncTargetToken, isBackgroundAuto: Boolean): SyncResult {
         return try {
             syncMutex.withLock {
                 val activeCfg = configStore.load()
@@ -1841,12 +1999,32 @@ class WebDavSyncManager(
                 val endpoint = WebDavSyncPolicy.validateUrl(activeCfg.effectiveEndpoint, activeCfg.allowLanHttp)
                     .getOrElse {
                         val msg = it.message ?: "地址非法"
-                        updateSyncStatus { cur -> SyncFreshnessPolicy.onFailed(cur, token, msg) }
+                        synchronized(inFlightLock) {
+                            if (inFlight?.first == attemptId && !configStore.isSyncPaused()) {
+                                _syncStatus.value = SyncFreshnessPolicy.onFailed(_syncStatus.value, token, msg)
+                            }
+                        }
                         return@withLock SyncResult.Error(msg)
                     }
 
-                _isSyncing.value = true
-                updateSyncStatus { cur -> SyncFreshnessPolicy.onSyncStarted(cur, token) }
+                // 原子校验并激活本次尝试：若期间已被暂停或已有更新的尝试取代，立即退出，杜绝旧尝试覆盖 SYNCING/PAUSED
+                val activated = synchronized(inFlightLock) {
+                    if (inFlight?.first != attemptId || !configStore.isCurrentToken(token) || configStore.isSyncPaused()) {
+                        false
+                    } else {
+                        activeSyncAttemptId = attemptId
+                        _isSyncing.value = true
+                        _syncStatus.value = SyncFreshnessPolicy.onSyncStarted(_syncStatus.value, token)
+                        true
+                    }
+                }
+                if (!activated) {
+                    return@withLock if (configStore.isSyncPaused()) {
+                        SyncResult.Skipped("同步已暂停")
+                    } else {
+                        SyncResult.Skipped("同步已被新请求取代")
+                    }
+                }
                 try {
                     val outcome = if (activeCfg.provider == SyncProvider.QINIU_S3 || activeCfg.provider == SyncProvider.CUSTOM_S3) {
                         syncS3Split(endpoint, activeCfg, token, isBackgroundAuto)
@@ -1855,70 +2033,89 @@ class WebDavSyncManager(
                     }
                     when (outcome) {
                         is InternalSyncOutcome.Verified -> {
-                            prefs?.setSyncProtocolLevel(CURRENT_SYNC_PROTOCOL_LEVEL)
-                            if (configStore.recordVerifiedCheckpoint(token, outcome.result.syncedAt, outcome.verifiedFingerprint)) {
-                                if (outcome.verifiedMutationGen >= 0L) {
-                                    configStore.recordVerifiedMutationGeneration(token, outcome.verifiedMutationGen)
-                                    _verifiedMutationGen.value = outcome.verifiedMutationGen
-                                }
-                                updateSyncStatus { cur ->
-                                    SyncFreshnessPolicy.onVerifiedSuccess(
-                                        current = cur,
-                                        token = token,
-                                        verifiedAt = outcome.result.syncedAt,
-                                        verifiedFingerprint = outcome.verifiedFingerprint,
-                                        message = outcome.result.message,
-                                    )
+                            synchronized(inFlightLock) {
+                                if (activeSyncAttemptId == attemptId && configStore.isCurrentToken(token) && !configStore.isSyncPaused()) {
+                                    prefs?.setSyncProtocolLevel(CURRENT_SYNC_PROTOCOL_LEVEL)
+                                    if (configStore.recordVerifiedCheckpoint(token, outcome.result.syncedAt, outcome.verifiedFingerprint)) {
+                                        if (outcome.verifiedMutationGen >= 0L) {
+                                            configStore.recordVerifiedMutationGeneration(token, outcome.verifiedMutationGen)
+                                            _verifiedMutationGen.value = outcome.verifiedMutationGen
+                                        }
+                                        _syncStatus.value = SyncFreshnessPolicy.onVerifiedSuccess(
+                                            current = _syncStatus.value,
+                                            token = token,
+                                            verifiedAt = outcome.result.syncedAt,
+                                            verifiedFingerprint = outcome.verifiedFingerprint,
+                                            message = outcome.result.message,
+                                        )
+                                    }
                                 }
                             }
                         }
                         is InternalSyncOutcome.Partial -> {
-                            configStore.clearVerifiedMutationGeneration(token)
-                            if (configStore.isCurrentToken(token)) {
-                                _verifiedMutationGen.value = -1L
-                            }
-                            updateSyncStatus { cur ->
+                            updateSyncStatusForAttempt(attemptId) { cur ->
+                                configStore.clearVerifiedMutationGeneration(token)
+                                if (configStore.isCurrentToken(token)) {
+                                    _verifiedMutationGen.value = -1L
+                                }
                                 SyncFreshnessPolicy.onPartialRead(cur, token, outcome.partialMessage)
                             }
                         }
                         is InternalSyncOutcome.Skipped -> {
-                            updateSyncStatus { cur -> SyncFreshnessPolicy.onSkippedOrCancelled(cur, token) }
+                            updateSyncStatusForAttempt(attemptId) { cur -> SyncFreshnessPolicy.onSkippedOrCancelled(cur, token) }
                         }
                         is InternalSyncOutcome.Failed -> {
-                            updateSyncStatus { cur -> SyncFreshnessPolicy.onFailed(cur, token, outcome.result.message) }
+                            updateSyncStatusForAttempt(attemptId) { cur -> SyncFreshnessPolicy.onFailed(cur, token, outcome.result.message) }
                         }
                     }
                     outcome.result
                 } catch (_: TargetChangedCancellationException) {
-                    updateSyncStatus { cur -> SyncFreshnessPolicy.onSkippedOrCancelled(cur, token) }
+                    updateSyncStatusForAttempt(attemptId) { cur -> SyncFreshnessPolicy.onSkippedOrCancelled(cur, token) }
                     SyncResult.Skipped("云同步目标已切换")
+                } catch (_: UserPausedCancellationException) {
+                    updateSyncStatusForAttempt(attemptId) { cur -> SyncFreshnessPolicy.onPaused(cur, token) }
+                    SyncResult.Skipped("同步已暂停，下次将按文件断点继续")
                 } catch (e: CancellationException) {
-                    updateSyncStatus { cur -> SyncFreshnessPolicy.onSkippedOrCancelled(cur, token) }
-                    throw e
+                    if (configStore.isSyncPaused()) {
+                        updateSyncStatusForAttempt(attemptId) { cur -> SyncFreshnessPolicy.onPaused(cur, token) }
+                        SyncResult.Skipped("同步已暂停，下次将按文件断点继续")
+                    } else {
+                        updateSyncStatusForAttempt(attemptId) { cur -> SyncFreshnessPolicy.onSkippedOrCancelled(cur, token) }
+                        throw e
+                    }
                 } catch (t: Throwable) {
                     if (!configStore.isCurrentToken(token)) {
-                        updateSyncStatus { cur -> SyncFreshnessPolicy.onSkippedOrCancelled(cur, token) }
+                        updateSyncStatusForAttempt(attemptId) { cur -> SyncFreshnessPolicy.onSkippedOrCancelled(cur, token) }
                         SyncResult.Skipped("云同步目标已切换")
+                    } else if (configStore.isSyncPaused()) {
+                        updateSyncStatusForAttempt(attemptId) { cur -> SyncFreshnessPolicy.onPaused(cur, token) }
+                        SyncResult.Skipped("同步已暂停，下次将按文件断点继续")
                     } else {
                         val msg = t.message ?: "同步失败"
-                        updateSyncStatus { cur -> SyncFreshnessPolicy.onFailed(cur, token, msg) }
+                        updateSyncStatusForAttempt(attemptId) { cur -> SyncFreshnessPolicy.onFailed(cur, token, msg) }
                         SyncResult.Error(msg)
                     }
                 } finally {
-                    _isSyncing.value = false
+                    synchronized(inFlightLock) {
+                        if (activeSyncAttemptId == attemptId) {
+                            activeSyncAttemptId = 0L
+                            _isSyncing.value = false
+                        }
+                    }
                 }
             }
         } finally {
             synchronized(inFlightLock) {
-                if (inFlight?.first == token && inFlight?.second?.isActive != true) {
+                if (inFlight?.first == attemptId) {
                     inFlight = null
                 }
             }
         }
     }
 
-    private fun updateSyncStatus(transform: (SyncTargetStatus) -> SyncTargetStatus) {
+    private fun updateSyncStatusForAttempt(attemptId: Long, transform: (SyncTargetStatus) -> SyncTargetStatus) {
         synchronized(inFlightLock) {
+            if (activeSyncAttemptId != attemptId) return
             _syncStatus.value = transform(_syncStatus.value)
         }
     }
