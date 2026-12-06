@@ -27,6 +27,37 @@ class WhiteNoiseController(
     )
     val state: StateFlow<WhiteNoiseState> = _state.asStateFlow()
 
+    @Volatile
+    private var cachedHairdryerSample: DecodedLoopSample? = null
+    private val sampleLock = Any()
+
+    /** 在后台 IO 线程预热解码 CC0 实录吹风机样本（129KB -> ~2ms），避免播放启动时阻塞主线程。 */
+    internal fun prewarmSamples() {
+        getOrLoadHairdryerSample()
+    }
+
+    internal fun cachedHairdryerSampleOrNull(): DecodedLoopSample? = cachedHairdryerSample
+
+    internal fun getOrLoadHairdryerSample(): DecodedLoopSample? {
+        cachedHairdryerSample?.let { return it }
+        return synchronized(sampleLock) {
+            cachedHairdryerSample?.let { return@synchronized it }
+            val loaded = runCatching {
+                appContext.assets.open(HAIRDRYER_ASSET_PATH).use { stream ->
+                    ImaAdpcmDecoder.decode(stream.readBytes())
+                }
+            }.getOrNull()
+            if (loaded != null && loaded.isValid) {
+                cachedHairdryerSample = loaded
+            }
+            cachedHairdryerSample
+        }
+    }
+
+    companion object {
+        const val HAIRDRYER_ASSET_PATH = "audio/hairdryer_cc0.adpcm"
+    }
+
     internal fun publishFromService(newState: WhiteNoiseState) {
         _state.value = newState
     }

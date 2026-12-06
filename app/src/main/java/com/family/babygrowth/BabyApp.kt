@@ -68,10 +68,11 @@ class BabyApp : Application() {
         appScope.launch {
             runCatching { container.backupManager.cleanupStalePreviewDirs() }
             runCatching { container.repo.migrateLegacyCheckupQuestionsIfNeeded() }
-            // 后台预热疫苗目录与 WHO 生长表，避免首帧主线程解析资产
+            // 后台预热疫苗目录、WHO 生长表与 CC0 吹风机白噪声实录样本，避免首帧主线程解析资产
             runCatching { container.vaccineCatalog }
             runCatching { container.whoLms.table(com.family.babygrowth.data.growth.GrowthMetric.WEIGHT) }
             runCatching { container.whoLms.table(com.family.babygrowth.data.growth.GrowthMetric.HEIGHT) }
+            runCatching { container.whiteNoiseController.prewarmSamples() }
             runCatching {
                 VaccineNotifications.ensureChannel(this@BabyApp)
                 if (container.prefs.reminderEnabled.value) {

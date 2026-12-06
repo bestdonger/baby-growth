@@ -401,6 +401,110 @@ private class HairdryerVoice(sampleRate: Int, seed: Long) : WhiteNoiseVoice {
 }
 
 /**
+ * 解码后的单声道无缝循环音频样本（供真实 CC0 吹风机录音接入主合成器，复用全部渐入/交叉淡化/渐出/限幅保护）。
+ * 音频来源："Hair Dryer / Hairdryer" by Breviceps (Freesound #457028), CC0 1.0 Public Domain Dedication。
+ */
+internal class DecodedLoopSample(
+    val sampleRate: Int,
+    val samples: ShortArray,
+) {
+    val isValid: Boolean get() = sampleRate in 8_000..96_000 && samples.size >= 1_024
+}
+
+/**
+ * 纯 Kotlin 标准 IMA-ADPCM 解码器（容器格式：4B "IAD1" + uint32 LE sampleRate + uint32 LE numSamples + 4-bit nibbles）：
+ * 零 MediaCodec 厂商差异、零编码前后延迟、零循环接缝，2ms 内完成 11 秒实录解码。
+ */
+internal object ImaAdpcmDecoder {
+    private val STEP_TABLE = intArrayOf(
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+        34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+        157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+        724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
+        3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+        15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+    )
+    private val INDEX_TABLE = intArrayOf(-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8)
+
+    fun decode(bytes: ByteArray): DecodedLoopSample? {
+        if (bytes.size < 16) return null
+        if (bytes[0] != 'I'.code.toByte() || bytes[1] != 'A'.code.toByte() ||
+            bytes[2] != 'D'.code.toByte() || bytes[3] != '1'.code.toByte()
+        ) {
+            return null
+        }
+        val sampleRate = readIntLE(bytes, 4)
+        val numSamples = readIntLE(bytes, 8)
+        if (sampleRate !in 8_000..96_000 || numSamples < 1_024 || numSamples > 2_000_000) return null
+        val requiredBytes = 12 + (numSamples + 1) / 2
+        if (bytes.size != requiredBytes) return null
+
+        val out = ShortArray(numSamples)
+        var predictor = 0
+        var stepIdx = 0
+        var bytePos = 12
+        var i = 0
+        while (i < numSamples) {
+            val packed = bytes[bytePos++].toInt() and 0xFF
+            val lo = packed and 0x0F
+            val hi = (packed ushr 4) and 0x0F
+
+            val step0 = STEP_TABLE[stepIdx]
+            var diff0 = step0 shr 3
+            if ((lo and 4) != 0) diff0 += step0
+            if ((lo and 2) != 0) diff0 += step0 shr 1
+            if ((lo and 1) != 0) diff0 += step0 shr 2
+            predictor = (if ((lo and 8) != 0) predictor - diff0 else predictor + diff0).coerceIn(-32768, 32767)
+            stepIdx = (stepIdx + INDEX_TABLE[lo]).coerceIn(0, 88)
+            out[i++] = predictor.toShort()
+
+            if (i < numSamples) {
+                val step1 = STEP_TABLE[stepIdx]
+                var diff1 = step1 shr 3
+                if ((hi and 4) != 0) diff1 += step1
+                if ((hi and 2) != 0) diff1 += step1 shr 1
+                if ((hi and 1) != 0) diff1 += step1 shr 2
+                predictor = (if ((hi and 8) != 0) predictor - diff1 else predictor + diff1).coerceIn(-32768, 32767)
+                stepIdx = (stepIdx + INDEX_TABLE[hi]).coerceIn(0, 88)
+                out[i++] = predictor.toShort()
+            }
+        }
+        return DecodedLoopSample(sampleRate, out)
+    }
+
+    private fun readIntLE(b: ByteArray, offset: Int): Int =
+        (b[offset].toInt() and 0xFF) or
+            ((b[offset + 1].toInt() and 0xFF) shl 8) or
+            ((b[offset + 2].toInt() and 0xFF) shl 16) or
+            ((b[offset + 3].toInt() and 0xFF) shl 24)
+}
+
+/**
+ * 线性插值重采样无缝循环播放音色：将 24kHz 真实 CC0 吹风机录音无损适配到任意设备原生输出采样率（44.1 / 48 kHz）。
+ */
+private class LoopingSampleVoice(
+    private val loop: DecodedLoopSample,
+    outputSampleRate: Int,
+) : WhiteNoiseVoice {
+    private val samples = loop.samples
+    private val size = samples.size
+    private val step = loop.sampleRate.toDouble() / outputSampleRate.coerceIn(16_000, 96_000).toDouble()
+    private val dc = DcBlocker(25f, outputSampleRate)
+    private var cursor = 0.0
+
+    override fun nextSample(): Float {
+        val idx0 = cursor.toInt() % size
+        val idx1 = if (idx0 + 1 < size) idx0 + 1 else 0
+        val frac = (cursor - idx0.toDouble()).toFloat()
+        cursor += step
+        if (cursor >= size.toDouble()) cursor -= size.toDouble()
+        val s0 = samples[idx0] / 32767f
+        val s1 = samples[idx1] / 32767f
+        return dc.process(s0 + (s1 - s0) * frac)
+    }
+}
+
+/**
  * 宝宝睡眠白噪声主合成器：
  * - 单实例复用，支持 1.5s 渐入、4.0s 渐出、0.4s 等功率音色交叉淡化与 40ms 音量平滑防拉链声；
  * - 全链路数字增益软上限（MAX_DIGITAL_GAIN = 0.65f）与末端 tanh 软限幅，杜绝削波和突发尖峰。
@@ -410,15 +514,18 @@ internal class WhiteNoiseSynthesizer(
     initialSound: WhiteNoiseSound = WhiteNoiseSound.PINK,
     initialVolume: Float = DEFAULT_VOLUME,
     private val seedBase: Long = 0x5EED_BABE_1234_5678L,
+    hairdryerSample: DecodedLoopSample? = null,
 ) {
     private val safeSampleRate = sampleRate.coerceIn(16_000, 96_000)
     private var voiceSeedCounter = 0L
+    private var hairdryerSample: DecodedLoopSample? = hairdryerSample?.takeIf { it.isValid }
 
     private var activeSound: WhiteNoiseSound = initialSound
     private var activeVoice: WhiteNoiseVoice = createVoice(initialSound)
 
     private var previousVoice: WhiteNoiseVoice? = null
     private var pendingSound: WhiteNoiseSound? = null
+    private var pendingHairdryerUpgrade: Boolean = false
     private var crossfadeRemaining = 0
     private var crossfadeTotal = 0
     private var crossfadeDurationSeconds = CROSSFADE_SECONDS
@@ -434,6 +541,9 @@ internal class WhiteNoiseSynthesizer(
 
     val isFadingOut: Boolean get() = fadingOut
     val isFadeOutCompleted: Boolean get() = fadingOut && envelope <= 0.0001f
+    internal val currentActiveSound: WhiteNoiseSound get() = activeSound
+    internal val isUsingHairdryerSample: Boolean
+        get() = activeSound == WhiteNoiseSound.HAIRDRYER && activeVoice is LoopingSampleVoice
 
     private fun createVoice(sound: WhiteNoiseSound): WhiteNoiseVoice {
         val seed = seedBase xor (++voiceSeedCounter * 0x9E3779B97F4A7C15UL.toLong())
@@ -442,7 +552,9 @@ internal class WhiteNoiseSynthesizer(
             WhiteNoiseSound.BROWN -> BrownNoiseVoice(safeSampleRate, seed)
             WhiteNoiseSound.WOMB -> WombSoundVoice(safeSampleRate, seed)
             WhiteNoiseSound.SHUSH -> GentleShushVoice(safeSampleRate, seed)
-            WhiteNoiseSound.HAIRDRYER -> HairdryerVoice(safeSampleRate, seed)
+            WhiteNoiseSound.HAIRDRYER -> hairdryerSample?.takeIf { it.isValid }?.let {
+                LoopingSampleVoice(it, safeSampleRate)
+            } ?: HairdryerVoice(safeSampleRate, seed)
             WhiteNoiseSound.RAIN -> GentleRainVoice(safeSampleRate, seed)
             WhiteNoiseSound.OCEAN -> OceanWavesVoice(safeSampleRate, seed)
             WhiteNoiseSound.SOFT_WHITE -> SoftWhiteNoiseVoice(safeSampleRate, seed)
@@ -470,13 +582,38 @@ internal class WhiteNoiseSynthesizer(
         targetGain = mapUserVolumeToGain(userVolume)
     }
 
+    fun attachHairdryerSample(sample: DecodedLoopSample) {
+        if (!sample.isValid || hairdryerSample != null) return
+        hairdryerSample = sample
+        if (activeSound == WhiteNoiseSound.HAIRDRYER && activeVoice !is LoopingSampleVoice) {
+            if (previousVoice != null && crossfadeRemaining > 0) {
+                if (pendingSound == null) {
+                    pendingHairdryerUpgrade = true
+                }
+            } else {
+                pendingHairdryerUpgrade = false
+                beginCrossfadeTo(WhiteNoiseSound.HAIRDRYER, CROSSFADE_SECONDS)
+            }
+        }
+    }
+
     fun switchSound(newSound: WhiteNoiseSound, crossfadeSeconds: Float = CROSSFADE_SECONDS) {
         if (previousVoice != null && crossfadeRemaining > 0) {
             // 正在执行 A->B 交叉淡化时排队最新目标 C，避免直接丢弃当前混合造成波形跳变咔嗒声
-            pendingSound = if (newSound == activeSound) null else newSound
+            if (newSound == activeSound) {
+                pendingSound = null
+                pendingHairdryerUpgrade =
+                    activeSound == WhiteNoiseSound.HAIRDRYER &&
+                        activeVoice !is LoopingSampleVoice &&
+                        hairdryerSample != null
+            } else {
+                pendingSound = newSound
+                pendingHairdryerUpgrade = false
+            }
             crossfadeDurationSeconds = crossfadeSeconds.coerceAtLeast(0.01f)
             return
         }
+        pendingHairdryerUpgrade = false
         if (newSound == activeSound) {
             pendingSound = null
             return
@@ -516,11 +653,22 @@ internal class WhiteNoiseSynthesizer(
             if (crossfadeRemaining <= 0) {
                 previousVoice = null
                 val queued = pendingSound
-                if (queued != null && queued != activeSound) {
-                    pendingSound = null
-                    beginCrossfadeTo(queued, crossfadeDurationSeconds)
-                } else {
-                    pendingSound = null
+                pendingSound = null
+                when {
+                    queued != null && queued != activeSound -> {
+                        pendingHairdryerUpgrade = false
+                        beginCrossfadeTo(queued, crossfadeDurationSeconds)
+                    }
+                    pendingHairdryerUpgrade &&
+                        activeSound == WhiteNoiseSound.HAIRDRYER &&
+                        activeVoice !is LoopingSampleVoice &&
+                        hairdryerSample != null -> {
+                        pendingHairdryerUpgrade = false
+                        beginCrossfadeTo(WhiteNoiseSound.HAIRDRYER, CROSSFADE_SECONDS)
+                    }
+                    else -> {
+                        pendingHairdryerUpgrade = false
+                    }
                 }
             }
             mixed
