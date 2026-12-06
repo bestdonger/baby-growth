@@ -73,6 +73,7 @@ import com.family.babygrowth.data.audio.BoundSleepTarget
 import com.family.babygrowth.data.audio.WhiteNoiseService
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.sync.SyncResult
+import com.family.babygrowth.data.sync.WebDavSyncPolicy
 import com.family.babygrowth.data.update.AppUpdateManager
 import com.family.babygrowth.ui.audio.WhiteNoiseMiniBar
 import com.family.babygrowth.ui.audio.WhiteNoiseSheet
@@ -100,7 +101,6 @@ import com.family.babygrowth.work.FamilyUpdateNotifications
 import com.family.babygrowth.work.VaccineNotifications
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 enum class NotificationDestination {
@@ -262,8 +262,8 @@ private fun BabyGrowthAppRoot(
 
     // 多家人轻量增量双向同步引擎 + 按 1 天周期静默自动更新检测（通知权限延后至开启提醒时再按需申请，避免首屏打扰）：
     // 1. 按用户自定义间隔（默认 30 分钟）定时前台同步；
-    // 2. 切回前台且距上次同步 >= 5 分钟时自动拉取合并；距上次检查更新满 1 天（24 小时）静默检查并在后台下载校验新版本；
-    // 3. 本地每次记录后防抖 15 秒自动合并上传（只传 ~15KB 压缩状态 + 新增媒体）。
+    // 2. 切回前台且距上次同步 >= 5 分钟或本地存在未上传脏数据时自动同步；退后台瞬间自动将脏数据交由 WorkManager 立刻补传；
+    // 3. 本地写操作的 3 秒短防抖与 WorkManager 一次性兜底已提升至 BabyApp 应用级，锁屏或切出界面不再中断上传。
     val syncConfig by container.webDavConfigStore.configFlow.collectAsState()
     val latestAvailableUpdate by container.appUpdateManager.latestAvailable.collectAsState()
     val readyUpdate by container.appUpdateManager.readyUpdate.collectAsState()
@@ -271,14 +271,25 @@ private fun BabyGrowthAppRoot(
 
     DisposableEffect(lifecycleOwner, syncConfig.isConfigured, syncConfig.autoSyncEnabled) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                if (syncConfig.isConfigured && syncConfig.autoSyncEnabled) {
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
                     val elapsed = System.currentTimeMillis() - container.webDavConfigStore.load().lastSyncAt
-                    if (elapsed >= 5L * 60_000L) {
+                    if (WebDavSyncPolicy.shouldAutoSyncOnResume(
+                            isConfigured = syncConfig.isConfigured,
+                            autoSyncEnabled = syncConfig.autoSyncEnabled,
+                            isPaused = container.webDavConfigStore.isSyncPaused(),
+                            elapsedSinceLastSyncMs = elapsed,
+                            hasPendingLocalUpload = container.webDavSync.hasPendingLocalUpload(),
+                        )
+                    ) {
                         scope.launch { container.webDavSync.syncNow(isBackgroundAuto = true) }
                     }
+                    scope.launch { container.appUpdateManager.checkAndAutoDownloadInBackground() }
                 }
-                scope.launch { container.appUpdateManager.checkAndAutoDownloadInBackground() }
+                Lifecycle.Event.ON_STOP -> {
+                    container.webDavSync.flushPendingUploadToBackground()
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -290,14 +301,6 @@ private fun BabyGrowthAppRoot(
         val intervalMs = syncConfig.syncIntervalMinutes.coerceAtLeast(1) * 60_000L
         while (true) {
             delay(intervalMs)
-            container.webDavSync.syncNow(isBackgroundAuto = true)
-        }
-    }
-
-    LaunchedEffect(syncConfig.isConfigured, syncConfig.autoSyncEnabled) {
-        if (!syncConfig.isConfigured || !syncConfig.autoSyncEnabled) return@LaunchedEffect
-        container.repo.localMutations.collectLatest {
-            delay(15_000L)
             container.webDavSync.syncNow(isBackgroundAuto = true)
         }
     }

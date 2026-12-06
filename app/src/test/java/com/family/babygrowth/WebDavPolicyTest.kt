@@ -86,4 +86,83 @@ class WebDavPolicyTest {
             )
         )
     }
+
+    @Test
+    fun pendingLocalUploadAndResumePolicy_flushDirtyDataImmediatelyAndRespectPause() {
+        // 未确认脏数据：即使刚同步过 10 秒，切回前台也必须立刻补传
+        assertTrue(
+            WebDavSyncPolicy.hasPendingLocalUpload(
+                isConfigured = true,
+                autoSyncEnabled = true,
+                isPaused = false,
+                localMutationGen = 5L,
+                verifiedMutationGen = 4L,
+            ),
+        )
+        assertTrue(
+            WebDavSyncPolicy.hasPendingLocalUpload(
+                isConfigured = true,
+                autoSyncEnabled = true,
+                isPaused = false,
+                localMutationGen = 1L,
+                verifiedMutationGen = -1L,
+            ),
+        )
+        // 已全部校验同步或暂停/关闭自动同步 -> 无需补传
+        assertFalse(
+            WebDavSyncPolicy.hasPendingLocalUpload(
+                isConfigured = true,
+                autoSyncEnabled = true,
+                isPaused = false,
+                localMutationGen = 5L,
+                verifiedMutationGen = 5L,
+            ),
+        )
+        assertFalse(
+            WebDavSyncPolicy.hasPendingLocalUpload(
+                isConfigured = true,
+                autoSyncEnabled = true,
+                isPaused = true,
+                localMutationGen = 5L,
+                verifiedMutationGen = 4L,
+            ),
+        )
+
+        assertTrue(
+            WebDavSyncPolicy.shouldAutoSyncOnResume(
+                isConfigured = true,
+                autoSyncEnabled = true,
+                isPaused = false,
+                elapsedSinceLastSyncMs = 10_000L,
+                hasPendingLocalUpload = true,
+            ),
+        )
+        assertFalse(
+            WebDavSyncPolicy.shouldAutoSyncOnResume(
+                isConfigured = true,
+                autoSyncEnabled = true,
+                isPaused = false,
+                elapsedSinceLastSyncMs = 10_000L,
+                hasPendingLocalUpload = false,
+            ),
+        )
+        assertTrue(
+            WebDavSyncPolicy.shouldAutoSyncOnResume(
+                isConfigured = true,
+                autoSyncEnabled = true,
+                isPaused = false,
+                elapsedSinceLastSyncMs = WebDavSyncPolicy.RESUME_SYNC_MIN_ELAPSED_MS,
+                hasPendingLocalUpload = false,
+            ),
+        )
+        assertFalse(
+            WebDavSyncPolicy.shouldAutoSyncOnResume(
+                isConfigured = true,
+                autoSyncEnabled = true,
+                isPaused = true,
+                elapsedSinceLastSyncMs = WebDavSyncPolicy.RESUME_SYNC_MIN_ELAPSED_MS * 2,
+                hasPendingLocalUpload = true,
+            ),
+        )
+    }
 }

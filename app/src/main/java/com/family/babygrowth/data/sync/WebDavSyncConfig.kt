@@ -189,6 +189,33 @@ object WebDavSyncPolicy {
 
     fun clampIntervalMinutes(minutes: Int): Int = minutes.coerceIn(1, 1440)
 
+    const val RESUME_SYNC_MIN_ELAPSED_MS = 5L * 60_000L
+
+    /** 是否存在尚未经云端校验确认的本地新改动（用于防漏传与切回前台/退后台补传）。 */
+    fun hasPendingLocalUpload(
+        isConfigured: Boolean,
+        autoSyncEnabled: Boolean,
+        isPaused: Boolean,
+        localMutationGen: Long,
+        verifiedMutationGen: Long,
+    ): Boolean = isConfigured &&
+        autoSyncEnabled &&
+        !isPaused &&
+        localMutationGen > 0L &&
+        (verifiedMutationGen < 0L || localMutationGen != verifiedMutationGen)
+
+    /** 回到前台时：满足距上次同步 >= 5 分钟，或存在未上传本地脏数据时立即自动同步。 */
+    fun shouldAutoSyncOnResume(
+        isConfigured: Boolean,
+        autoSyncEnabled: Boolean,
+        isPaused: Boolean,
+        elapsedSinceLastSyncMs: Long,
+        hasPendingLocalUpload: Boolean,
+    ): Boolean = isConfigured &&
+        autoSyncEnabled &&
+        !isPaused &&
+        (hasPendingLocalUpload || elapsedSinceLastSyncMs >= RESUME_SYNC_MIN_ELAPSED_MS)
+
     fun normalizeBaseUrl(raw: String): String {
         val trimmed = raw.trim()
         return if (trimmed.endsWith("/")) trimmed else "$trimmed/"
@@ -332,6 +359,15 @@ class WebDavConfigStore(context: Context) {
 
     fun isCurrentToken(token: SyncTargetToken): Boolean = synchronized(cacheLock) {
         _configFlow.value.targetIdentity() == token.targetId && targetGeneration == token.generation
+    }
+
+    /** 与 save() 共享 cacheLock，原子读取一致的配置与令牌并在锁内执行，彻底消除配置与令牌错配窗口。 */
+    fun withCurrentConfigAndToken(block: (WebDavConfig, SyncTargetToken) -> Unit) {
+        synchronized(cacheLock) {
+            val cfg = _configFlow.value
+            val token = SyncTargetToken(cfg.targetIdentity(), targetGeneration)
+            block(cfg, token)
+        }
     }
 
     /** 与 save() 共享 cacheLock，确保目标校验与回调执行原子互斥，杜绝切目标瞬间旧尝试发出通知。 */

@@ -82,6 +82,18 @@ class BabyApp : Application() {
                     VaccineNotifications.cancelDaily(this@BabyApp)
                 }
                 container.webDavSync.rescheduleAutoSync()
+                if (container.webDavSync.hasPendingLocalUpload()) {
+                    container.webDavSync.scheduleUploadAfterLocalMutation(
+                        debounceMs = 2_000L,
+                        replaceExistingWork = false,
+                    )
+                }
+            }
+        }
+        // 应用级监听本地写操作：短防抖 3 秒自动上传 + WorkManager 一次性持久化兜底，不随界面退后台或销毁中断
+        appScope.launch {
+            container.repo.localMutations.collect {
+                container.webDavSync.scheduleUploadAfterLocalMutation()
             }
         }
     }

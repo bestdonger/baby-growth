@@ -8,10 +8,13 @@ import android.net.NetworkCapabilities
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -28,13 +31,16 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -150,6 +156,8 @@ class WebDavSyncManager(
     private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inFlightLock = Any()
     private var inFlight: Triple<Long, SyncTargetToken, Deferred<SyncResult>>? = null
+    private var pendingMutationUploadJob: Job? = null
+    private var pendingMutationUploadToken: SyncTargetToken? = null
     private val attemptSeq = java.util.concurrent.atomic.AtomicLong(0L)
     // 以下两个字段严格在 inFlightLock 内读写：保证暂停/切目标时原子失效在途尝试并取消全部未关闭请求体
     private var activeSyncAttemptId: Long = 0L
@@ -191,18 +199,30 @@ class WebDavSyncManager(
                 ).copy(isPaused = cfg.isConfigured && configStore.isSyncPaused())
                 _syncStatus.value = updated
                 val callsToCancel: List<Call>
+                val staleUploadJob: Job?
                 staleJob = if (targetChanged) {
                     activeSyncAttemptId = 0L
                     _isSyncing.value = false
                     callsToCancel = activeSyncCalls.toList()
                     activeSyncCalls.clear()
+                    // 若 save() 与回调之间已有新目标令牌登记了待传任务，不得误撤新目标任务
+                    if (pendingMutationUploadToken != token) {
+                        staleUploadJob = pendingMutationUploadJob
+                        pendingMutationUploadJob = null
+                        pendingMutationUploadToken = null
+                        cancelPendingUploadWork()
+                    } else {
+                        staleUploadJob = null
+                    }
                     val cur = inFlight
                     inFlight = null
                     cur?.third
                 } else {
                     callsToCancel = emptyList()
+                    staleUploadJob = null
                     null
                 }
+                staleUploadJob?.cancel()
                 callsToCancel
             }.forEach { it.cancel() }
             if (staleJob != null) {
@@ -225,20 +245,140 @@ class WebDavSyncManager(
     fun pauseSync() {
         val token = configStore.currentTargetToken()
         val staleJob: Deferred<SyncResult>?
+        val staleUploadJob: Job?
         val callsToCancel: List<Call>
         synchronized(inFlightLock) {
             configStore.setSyncPaused(token, true)
             activeSyncAttemptId = 0L
             callsToCancel = activeSyncCalls.toList()
             activeSyncCalls.clear()
+            staleUploadJob = pendingMutationUploadJob
+            pendingMutationUploadJob = null
+            pendingMutationUploadToken = null
+            cancelPendingUploadWork()
             _syncStatus.value = SyncFreshnessPolicy.onPaused(_syncStatus.value, token)
             _isSyncing.value = false
             val cur = inFlight
             inFlight = null
             staleJob = cur?.third
         }
+        staleUploadJob?.cancel()
         callsToCancel.forEach { it.cancel() }
         staleJob?.cancel(UserPausedCancellationException())
+    }
+
+    fun hasPendingLocalUpload(): Boolean {
+        val cfg = configStore.load()
+        val localGen = prefs?.localMutationGeneration?.value ?: return false
+        return WebDavSyncPolicy.hasPendingLocalUpload(
+            isConfigured = cfg.isConfigured,
+            autoSyncEnabled = cfg.autoSyncEnabled,
+            isPaused = configStore.isSyncPaused(),
+            localMutationGen = localGen,
+            verifiedMutationGen = _verifiedMutationGen.value,
+        )
+    }
+
+    /**
+     * 应用级可靠自动上传调度：
+     * 1. 在 inFlightLock -> cacheLock 内原子校验配置/暂停/目标令牌并向 WorkManager 登记一次性上传任务，
+     *    杜绝与暂停、切目标或已验证同步清理发生竞态；
+     * 2. 同时在应用级 syncScope 内按 3 秒短防抖触发即时上传，完成后自动清理冗余 WorkManager 占位。
+     */
+    fun scheduleUploadAfterLocalMutation(
+        debounceMs: Long = AUTO_UPLOAD_DEBOUNCE_MS,
+        replaceExistingWork: Boolean = true,
+        expectedToken: SyncTargetToken? = null,
+    ) {
+        val safeDelayMs = debounceMs.coerceAtLeast(0L)
+        val prevJob: Job?
+        synchronized(inFlightLock) {
+            var scheduledJob: Job? = null
+            var scheduledToken: SyncTargetToken? = null
+            configStore.withCurrentConfigAndToken { cfg, token ->
+                if (!cfg.isConfigured || !cfg.autoSyncEnabled || configStore.isSyncPaused()) return@withCurrentConfigAndToken
+                if (expectedToken != null && expectedToken != token) return@withCurrentConfigAndToken
+                enqueueOneTimeUploadWork(
+                    cfg = cfg,
+                    initialDelayMs = safeDelayMs,
+                    policy = if (replaceExistingWork) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
+                )
+                scheduledToken = token
+                scheduledJob = syncScope.launch {
+                    if (safeDelayMs > 0L) delay(safeDelayMs)
+                    if (!configStore.isCurrentToken(token) || configStore.isSyncPaused()) return@launch
+                    syncNow(isBackgroundAuto = true)
+                }
+            }
+            if (scheduledJob == null || scheduledToken == null) return
+            prevJob = pendingMutationUploadJob
+            pendingMutationUploadJob = scheduledJob
+            pendingMutationUploadToken = scheduledToken
+        }
+        prevJob?.cancel()
+    }
+
+    /**
+     * 界面退后台/锁屏（ON_STOP）时，若仍有未上传本地脏数据，在锁内原子取消内存防抖并立刻把待传任务交给 WorkManager（0 秒延迟），
+     * 避免等待防抖倒计时期间被系统冻结导致自动上传漏发；若无活跃防抖则用 KEEP 避免重置退避预算。
+     */
+    fun flushPendingUploadToBackground() {
+        val prevJob: Job?
+        synchronized(inFlightLock) {
+            var flushedToken: SyncTargetToken? = null
+            configStore.withCurrentConfigAndToken { cfg, token ->
+                val localGen = prefs?.localMutationGeneration?.value ?: return@withCurrentConfigAndToken
+                val pending = WebDavSyncPolicy.hasPendingLocalUpload(
+                    isConfigured = cfg.isConfigured,
+                    autoSyncEnabled = cfg.autoSyncEnabled,
+                    isPaused = configStore.isSyncPaused(),
+                    localMutationGen = localGen,
+                    verifiedMutationGen = _verifiedMutationGen.value,
+                )
+                if (!pending) return@withCurrentConfigAndToken
+                val hasActiveDebounce = pendingMutationUploadJob?.isActive == true && pendingMutationUploadToken == token
+                enqueueOneTimeUploadWork(
+                    cfg = cfg,
+                    initialDelayMs = 0L,
+                    policy = if (hasActiveDebounce) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
+                )
+                flushedToken = token
+            }
+            if (flushedToken == null) return
+            prevJob = pendingMutationUploadJob
+            pendingMutationUploadJob = null
+            pendingMutationUploadToken = flushedToken
+        }
+        prevJob?.cancel()
+    }
+
+    private fun enqueueOneTimeUploadWork(
+        cfg: WebDavConfig,
+        initialDelayMs: Long,
+        policy: ExistingWorkPolicy,
+    ) {
+        runCatching {
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(if (cfg.syncOnlyWifi) NetworkType.UNMETERED else NetworkType.CONNECTED)
+                .build()
+            val builder = OneTimeWorkRequestBuilder<WebDavAutoBackupWorker>()
+                .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15L, TimeUnit.SECONDS)
+            if (initialDelayMs > 0L) {
+                builder.setInitialDelay(initialDelayMs, TimeUnit.MILLISECONDS)
+            }
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                ONE_TIME_UPLOAD_WORK_NAME,
+                policy,
+                builder.build(),
+            )
+        }
+    }
+
+    private fun cancelPendingUploadWork() {
+        runCatching {
+            WorkManager.getInstance(context).cancelUniqueWork(ONE_TIME_UPLOAD_WORK_NAME)
+        }
     }
 
     /** 解除暂停并立即按文件断点继续同步 */
@@ -675,6 +815,8 @@ class WebDavSyncManager(
     }
 
     private suspend fun runSyncAttempt(attemptId: Long, token: SyncTargetToken, isBackgroundAuto: Boolean): SyncResult {
+        var postVerifiedStillDirty = false
+        var postVerifiedClean = false
         return try {
             syncMutex.withLock {
                 val activeCfg = configStore.load()
@@ -799,6 +941,19 @@ class WebDavSyncManager(
                                             verifiedFingerprint = outcome.verifiedFingerprint,
                                             message = outcome.result.message,
                                         )
+                                        val localGen = prefs?.localMutationGeneration?.value ?: 0L
+                                        val stillDirty = WebDavSyncPolicy.hasPendingLocalUpload(
+                                            isConfigured = activeCfg.isConfigured,
+                                            autoSyncEnabled = activeCfg.autoSyncEnabled,
+                                            isPaused = false,
+                                            localMutationGen = localGen,
+                                            verifiedMutationGen = _verifiedMutationGen.value,
+                                        )
+                                        if (stillDirty) {
+                                            postVerifiedStillDirty = true
+                                        } else {
+                                            postVerifiedClean = true
+                                        }
                                     }
                                 }
                             }
@@ -864,6 +1019,20 @@ class WebDavSyncManager(
                 if (inFlight?.first == attemptId) {
                     inFlight = null
                 }
+                if (postVerifiedClean && !hasPendingLocalUpload()) {
+                    configStore.runIfCurrentToken(token) {
+                        if (!hasPendingLocalUpload()) {
+                            pendingMutationUploadToken = null
+                            cancelPendingUploadWork()
+                        }
+                    }
+                }
+            }
+            if (postVerifiedStillDirty) {
+                scheduleUploadAfterLocalMutation(
+                    debounceMs = FOLLOW_UP_UPLOAD_DEBOUNCE_MS,
+                    expectedToken = token,
+                )
             }
         }
     }
@@ -880,6 +1049,14 @@ class WebDavSyncManager(
         val wm = WorkManager.getInstance(context)
         if (!cfg.isConfigured || !cfg.autoSyncEnabled) {
             wm.cancelUniqueWork(AUTO_WORK_NAME)
+            val staleUploadJob: Job?
+            synchronized(inFlightLock) {
+                staleUploadJob = pendingMutationUploadJob
+                pendingMutationUploadJob = null
+                pendingMutationUploadToken = null
+                cancelPendingUploadWork()
+            }
+            staleUploadJob?.cancel()
             return
         }
         val bgIntervalMin = cfg.syncIntervalMinutes.coerceAtLeast(15).toLong()
@@ -905,6 +1082,9 @@ class WebDavSyncManager(
         internal const val LEGACY_HEADS_PREFIX = "heads"
         internal const val HEADS_V2_PREFIX = "heads-v2"
         internal const val AUTO_WORK_NAME = "family_cloud_auto_sync"
+        internal const val ONE_TIME_UPLOAD_WORK_NAME = "family_cloud_pending_upload"
+        internal const val AUTO_UPLOAD_DEBOUNCE_MS = 3_000L
+        internal const val FOLLOW_UP_UPLOAD_DEBOUNCE_MS = 1_500L
         internal val LEGACY_HEAD_KEY_REGEX = Regex("^heads/[A-Za-z0-9._-]+\\.json$")
         internal val HEAD_V2_KEY_REGEX = Regex("^heads-v2/[A-Za-z0-9._-]+\\.json$")
     }
@@ -916,8 +1096,12 @@ class WebDavAutoBackupWorker(
 ) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result {
         val app = applicationContext as? BabyApp ?: return Result.success()
-        return when (app.container.webDavSync.syncNow(isBackgroundAuto = true)) {
-            is SyncResult.Success, is SyncResult.Skipped -> Result.success()
+        val sync = app.container.webDavSync
+        return when (sync.syncNow(isBackgroundAuto = true)) {
+            is SyncResult.Success -> {
+                if (sync.hasPendingLocalUpload() && runAttemptCount < 3) Result.retry() else Result.success()
+            }
+            is SyncResult.Skipped -> Result.success()
             is SyncResult.Error -> if (runAttemptCount < 3) Result.retry() else Result.failure()
         }
     }
