@@ -389,9 +389,6 @@ fun HomeScreen(
     val homeCfg = LocalConfiguration.current
     val homeDensity = LocalDensity.current
     val homeWindowWidthDp = with(homeDensity) { LocalWindowInfo.current.containerSize.width.toDp().value }
-    val wrapHomeHeader = homeWindowWidthDp < 440f ||
-        readyUpdate != null ||
-        homeCfg.fontScale >= 1.15f
     val ultraCompactHeader = homeWindowWidthDp < 360f || homeCfg.fontScale >= 1.4f
 
     Box(
@@ -426,123 +423,21 @@ fun HomeScreen(
                         }
                     }
                 }
-                if (wrapHomeHeader) {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                text = "宝宝成长记",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onBackground,
-                                maxLines = 2,
-                                softWrap = true,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                                        .clickable(onClick = onToggleTheme),
-                                ) {
-                                    Icon(
-                                        imageVector = if (isDarkTheme) AppIcons.Sun else AppIcons.SleepMoon,
-                                        contentDescription = if (isDarkTheme) "切换浅色模式" else "切换深色模式",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                                        .clickable(onClick = onOpenShareCard),
-                                ) {
-                                    Icon(
-                                        imageVector = AppIcons.ShareCard,
-                                        contentDescription = "生成纪念卡",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                                if (!ultraCompactHeader) {
-                                    FamilyIdentitySwitcherChip(
-                                        activeMember = activeMember,
-                                        photoStore = container.photoStore,
-                                        onClick = { showIdentityPicker = true },
-                                    )
-                                }
-                            }
-                        }
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            SyncFreshnessHeaderChip(
-                                display = syncFreshness,
-                                onClick = syncChipClick,
-                            )
-                            readyUpdate?.let { ready ->
-                                UpdateReadyHeaderChip(
-                                    ready = ready,
-                                    onClick = { onInstallReadyUpdate(ready) },
-                                )
-                            }
-                            if (ultraCompactHeader) {
-                                FamilyIdentitySwitcherChip(
-                                    activeMember = activeMember,
-                                    photoStore = container.photoStore,
-                                    onClick = { showIdentityPicker = true },
-                                )
-                            }
-                        }
-                    }
-                } else {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
                     Row(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        HomeTitleWithSyncStatus(
+                            display = syncFreshness,
+                            onClick = syncChipClick,
                             modifier = Modifier.weight(1f),
-                        ) {
-                            Text(
-                                text = "宝宝成长记",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onBackground,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
-                            )
-                            SyncFreshnessHeaderChip(
-                                display = syncFreshness,
-                                onClick = syncChipClick,
-                            )
-                            readyUpdate?.let { ready ->
-                                UpdateReadyHeaderChip(
-                                    ready = ready,
-                                    onClick = { onInstallReadyUpdate(ready) },
-                                )
-                            }
-                        }
+                        )
+                        Spacer(Modifier.width(8.dp))
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -577,11 +472,34 @@ fun HomeScreen(
                                     modifier = Modifier.size(16.dp),
                                 )
                             }
-                            FamilyIdentitySwitcherChip(
-                                activeMember = activeMember,
-                                photoStore = container.photoStore,
-                                onClick = { showIdentityPicker = true },
-                            )
+                            if (!ultraCompactHeader) {
+                                FamilyIdentitySwitcherChip(
+                                    activeMember = activeMember,
+                                    photoStore = container.photoStore,
+                                    onClick = { showIdentityPicker = true },
+                                )
+                            }
+                        }
+                    }
+                    if (readyUpdate != null || ultraCompactHeader) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            readyUpdate?.let { ready ->
+                                UpdateReadyHeaderChip(
+                                    ready = ready,
+                                    onClick = { onInstallReadyUpdate(ready) },
+                                )
+                            }
+                            if (ultraCompactHeader) {
+                                FamilyIdentitySwitcherChip(
+                                    activeMember = activeMember,
+                                    photoStore = container.photoStore,
+                                    onClick = { showIdentityPicker = true },
+                                )
+                            }
                         }
                     }
                 }
@@ -718,6 +636,7 @@ fun HomeScreen(
                                             fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
                                         )
                                         Icon(
                                             imageVector = JournalIcons.ChevronRight,
@@ -831,7 +750,7 @@ fun HomeScreen(
                     if (latestMilk != null || activeSleepsForChild.isNotEmpty() || latestCompletedSleep != null || latestDiaper != null) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             latestMilk?.let { milkLog ->
@@ -1744,77 +1663,81 @@ private fun IllnessHandoverCard(
 }
 
 @Composable
-private fun SyncFreshnessHeaderChip(
+private fun HomeTitleWithSyncStatus(
     display: SyncFreshnessDisplay,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val sem = AppTheme.colors
-    val (fg, bg) = when (display.tone) {
-        SyncFreshnessTone.FRESH -> sem.statusDone to sem.statusDoneBg
-        SyncFreshnessTone.PENDING, SyncFreshnessTone.PAUSED -> sem.statusSoon to sem.statusSoonBg
-        SyncFreshnessTone.ERROR -> sem.statusOverdue to sem.statusOverdueBg
-        SyncFreshnessTone.SYNCING ->
-            MaterialTheme.colorScheme.onPrimaryContainer to MaterialTheme.colorScheme.primaryContainer
-        SyncFreshnessTone.UNCONFIGURED, SyncFreshnessTone.NEVER_SYNCED ->
-            sem.statusUpcoming to sem.statusUpcomingBg
+    val fg = when (display.tone) {
+        SyncFreshnessTone.FRESH -> sem.statusDone
+        SyncFreshnessTone.PENDING, SyncFreshnessTone.PAUSED -> sem.statusSoon
+        SyncFreshnessTone.ERROR -> sem.statusOverdue
+        SyncFreshnessTone.SYNCING -> MaterialTheme.colorScheme.primary
+        SyncFreshnessTone.UNCONFIGURED, SyncFreshnessTone.NEVER_SYNCED -> sem.statusUpcoming
     }
     val clickable = display.opensConfig || display.canTapRefresh || display.canTapPause
     val talkBackDesc = when {
-        display.canTapPause -> "${display.label}，点击暂停同步"
-        display.isPaused -> "${display.label}，点击继续同步"
-        clickable -> "${display.label}，点击操作"
-        else -> display.label
+        display.canTapPause -> "宝宝成长记，${display.label}，点击暂停同步"
+        display.isPaused -> "宝宝成长记，${display.label}，点击继续同步"
+        display.opensConfig -> "宝宝成长记，${display.label}，点击打开云同步设置"
+        clickable -> "宝宝成长记，${display.label}，点击立即同步"
+        else -> "宝宝成长记，${display.label}"
     }
-    Box(
-        contentAlignment = Alignment.CenterEnd,
-        modifier = Modifier
+    Column(
+        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+        modifier = modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .clip(RoundedCornerShape(999.dp))
+            .clip(RoundedCornerShape(10.dp))
             .clickable(enabled = clickable, role = Role.Button, onClick = onClick)
             .semantics(mergeDescendants = true) {
-                role = Role.Button
+                if (clickable) role = Role.Button
                 contentDescription = talkBackDesc
-            },
+            }
+            .padding(end = 4.dp),
     ) {
-        Surface(
-            shape = RoundedCornerShape(999.dp),
-            color = bg,
+        Text(
+            text = "宝宝成长记",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onBackground,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-            ) {
-                if (display.tone == SyncFreshnessTone.SYNCING) {
-                    CircularProgressIndicator(
-                        color = fg,
-                        strokeWidth = 1.6.dp,
-                        modifier = Modifier.size(11.dp),
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(fg),
-                    )
-                }
-                Text(
-                    text = display.label,
-                    style = MaterialTheme.typography.labelSmall,
+            if (display.tone == SyncFreshnessTone.SYNCING) {
+                CircularProgressIndicator(
                     color = fg,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    strokeWidth = 1.5.dp,
+                    modifier = Modifier.size(10.dp),
                 )
-                if (display.canTapRefresh) {
-                    Icon(
-                        imageVector = Icons.Default.Refresh,
-                        contentDescription = null,
-                        tint = fg,
-                        modifier = Modifier.size(13.dp),
-                    )
-                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(fg),
+                )
+            }
+            Text(
+                text = display.label,
+                style = MaterialTheme.typography.labelSmall,
+                color = fg,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (display.canTapRefresh) {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = null,
+                    tint = fg,
+                    modifier = Modifier.size(12.dp),
+                )
             }
         }
     }
@@ -2056,32 +1979,41 @@ private fun HandoverQuickPill(
     onClick: () -> Unit,
 ) {
     val sem = AppTheme.colors
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(AppRadius.Pill),
-        color = accent.copy(alpha = if (sem.isDark) 0.16f else 0.09f),
-        border = BorderStroke(0.8.dp, accent.copy(alpha = if (sem.isDark) 0.34f else 0.24f)),
-        modifier = Modifier.defaultMinSize(minHeight = 42.dp),
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .sizeIn(minWidth = 44.dp, minHeight = 42.dp)
+            .clip(RoundedCornerShape(AppRadius.Pill))
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+            },
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        Surface(
+            shape = RoundedCornerShape(AppRadius.Pill),
+            color = accent.copy(alpha = if (sem.isDark) 0.16f else 0.09f),
+            border = BorderStroke(0.8.dp, accent.copy(alpha = if (sem.isDark) 0.34f else 0.24f)),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(accent),
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(accent),
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
