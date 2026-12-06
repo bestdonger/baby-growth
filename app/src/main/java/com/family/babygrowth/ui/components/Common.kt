@@ -47,20 +47,22 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import java.time.Duration
-import java.time.LocalDateTime
 import java.time.ZoneId
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -619,11 +621,18 @@ fun rememberCurrentDate(): LocalDate {
     }
 
     LaunchedEffect(today) {
-        val now = LocalDateTime.now()
-        val nextMidnight = today.plusDays(1).atStartOfDay()
-        val waitMs = Duration.between(now, nextMidnight).toMillis().coerceAtLeast(1_000L) + 200L
-        delay(waitMs)
-        today = LocalDate.now()
+        while (true) {
+            val zone = ZoneId.systemDefault()
+            val nowInstant = Instant.now()
+            val current = nowInstant.atZone(zone).toLocalDate()
+            if (current != today) {
+                today = current
+                break
+            }
+            val nextMidnightInstant = current.plusDays(1).atStartOfDay(zone).toInstant()
+            val waitMs = Duration.between(nowInstant, nextMidnightInstant).toMillis().coerceAtLeast(1_000L) + 200L
+            delay(waitMs)
+        }
     }
 
     return today
@@ -631,4 +640,44 @@ fun rememberCurrentDate(): LocalDate {
 
 fun LocalDate.startOfDayMillis(): Long =
     atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+/**
+ * 首页与照护页共用的秒级实时计时文字叶子组件：
+ * - 秒级状态仅由当前 Text 读取，外层卡片/列表零重组；
+ * - 使用 produceState 单一 key 列表，杜绝 remember 与 LaunchedEffect key 失联；
+ * - 绑定 repeatOnLifecycle(STARTED)，后台暂停省电、亮屏回前台立即校时，并对齐 startMs 整秒边界。
+ */
+@Composable
+fun LiveElapsedDurationText(
+    startMs: Long,
+    style: TextStyle,
+    color: Color,
+    modifier: Modifier = Modifier,
+    fontWeight: FontWeight = FontWeight.Bold,
+) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val nowMillis by produceState(
+        initialValue = System.currentTimeMillis(),
+        key1 = startMs,
+        key2 = lifecycleOwner,
+    ) {
+        value = System.currentTimeMillis()
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val now = System.currentTimeMillis()
+                value = now
+                delay(CareTimeHelper.nextSecondTickDelayMs(startMs, now))
+            }
+        }
+    }
+    val sec = CareTimeHelper.elapsedSeconds(startMs, nowMillis)
+    Text(
+        text = Formatters.timerSeconds(sec),
+        style = style.copy(fontFeatureSettings = "tnum"),
+        color = color,
+        fontWeight = fontWeight,
+        maxLines = 1,
+        modifier = modifier,
+    )
+}
 

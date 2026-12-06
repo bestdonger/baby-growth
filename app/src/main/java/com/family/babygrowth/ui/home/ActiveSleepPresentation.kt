@@ -5,7 +5,7 @@ import com.family.babygrowth.data.db.CareLog
 sealed interface HomeSleepBannerMode {
     data object Loading : HomeSleepBannerMode
     data object LastFeed : HomeSleepBannerMode
-    data class SingleActive(val timer: CareLog, val elapsedMillis: Long) : HomeSleepBannerMode
+    data class SingleActive(val timer: CareLog) : HomeSleepBannerMode
     data class MultipleActive(val count: Int) : HomeSleepBannerMode
 }
 
@@ -17,7 +17,7 @@ data class HomeSleepPresentation(
 /**
  * 首页睡眠计时展示纯函数策略：
  * - 过滤非当前 childId 的残留行，避免切换宝宝时闪现旧计时；
- * - 0 条 → 上次喂养；1 条 → 跨午夜累计时长 + 一键结束；多条 → "N 条睡眠计时中 · 查看" 跳转照护页；
+ * - 0 条 → 上次喂养；1 条 → 独立秒级计时条 + 一键结束；多条 → "N 条睡眠计时中 · 查看" 跳转照护页；
  * - 加载完成前及任意进行中计时存在时，禁用首页一键开始睡觉，防止重复开计时。
  */
 object ActiveSleepPresentation {
@@ -39,7 +39,6 @@ object ActiveSleepPresentation {
     fun resolve(
         expectedChildId: Long,
         activeTimers: List<CareLog>?,
-        nowMillis: Long,
     ): HomeSleepPresentation {
         if (activeTimers == null) {
             return HomeSleepPresentation(
@@ -63,16 +62,10 @@ object ActiveSleepPresentation {
                 mode = HomeSleepBannerMode.LastFeed,
                 canStartInstantSleep = true,
             )
-            1 -> {
-                val timer = scoped.first()
-                HomeSleepPresentation(
-                    mode = HomeSleepBannerMode.SingleActive(
-                        timer = timer,
-                        elapsedMillis = elapsedMillis(timer.start, nowMillis),
-                    ),
-                    canStartInstantSleep = false,
-                )
-            }
+            1 -> HomeSleepPresentation(
+                mode = HomeSleepBannerMode.SingleActive(timer = scoped.first()),
+                canStartInstantSleep = false,
+            )
             else -> HomeSleepPresentation(
                 mode = HomeSleepBannerMode.MultipleActive(count = scoped.size),
                 canStartInstantSleep = false,

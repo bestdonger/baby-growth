@@ -105,6 +105,7 @@ import com.family.babygrowth.ui.components.AppIcons
 import com.family.babygrowth.ui.components.DateTimePickerField
 import com.family.babygrowth.ui.components.EmptyPlaceholder
 import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
+import com.family.babygrowth.ui.components.LiveElapsedDurationText
 import com.family.babygrowth.ui.components.LocalFloatingDockPadding
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.components.rememberCurrentDate
@@ -419,16 +420,23 @@ fun CareScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.fillMaxWidth().padding(16.dp),
                         ) {
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text("睡眠计时中", style = MaterialTheme.typography.titleSmall, color = sem.accentSleep)
-                                ActiveSleepElapsedText(
+                                LiveElapsedDurationText(
                                     startMs = timer.start,
+                                    style = MaterialTheme.typography.headlineSmall,
                                     color = sem.accentSleep,
                                 )
-                                Text("开始于 ${Formatters.time(timer.start)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    "开始于 ${CareTimeHelper.formatSleepStartShort(timer.start, today)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                )
                             }
                             Button(
                                 onClick = {
@@ -440,7 +448,7 @@ fun CareScreen(
                                 colors = ButtonDefaults.buttonColors(containerColor = sem.accentSleep, contentColor = sem.onAccentSleep),
                                 shape = RoundedCornerShape(12.dp),
                             ) {
-                                Text("醒来了", fontWeight = FontWeight.SemiBold)
+                                Text("醒来了", fontWeight = FontWeight.SemiBold, maxLines = 1)
                             }
                         }
                     }
@@ -1262,6 +1270,7 @@ internal fun CareAddSheet(
     val originalNote = rememberSaveable(draftKey) {
         editing?.note ?: ""
     }
+    val today = rememberCurrentDate()
     val initialOpenedMillis = rememberSaveable(draftKey) {
         editing?.start ?: System.currentTimeMillis()
     }
@@ -1309,8 +1318,11 @@ internal fun CareAddSheet(
         recordTimeModified = minsAgo > 0
     }
 
-    fun resolveRecordSaveMillis(useLiveNowIfSelected: Boolean = false): Long = when {
-        useLiveNowIfSelected && !isEditing && selectedQuickMinutesAgo == 0 -> System.currentTimeMillis()
+    fun resolveRecordSaveMillis(
+        useLiveNowIfSelected: Boolean = false,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Long = when {
+        useLiveNowIfSelected && !isEditing && selectedQuickMinutesAgo == 0 -> nowMillis
         quickExactMillis != null -> quickExactMillis!!
         recordTimeModified -> CareTimeHelper.toEpochMillis(recordDate, recordHour, recordMinute)
         else -> initialOpenedMillis
@@ -1335,16 +1347,20 @@ internal fun CareAddSheet(
     val sleepEndTooFuture = plannedSleepEndMillis != null &&
         CareTimeHelper.isFutureTime(plannedSleepEndMillis, sheetNowMillis)
 
-    val futureDeadlineMs = listOfNotNull(
-        selectedRecordMillis.takeIf { isFutureRecordTime },
-        plannedSleepEndMillis?.takeIf { sleepEndTooFuture },
-    ).maxOrNull()
-    LaunchedEffect(futureDeadlineMs) {
-        if (futureDeadlineMs != null) {
+    val isSlightlyFutureWithinTolerance = !isFutureRecordTime &&
+        recordTimeModified &&
+        selectedRecordMillis > sheetNowMillis
+    val sheetClockTargetMs = listOfNotNull(
+        (selectedRecordMillis - CareTimeHelper.FUTURE_TOLERANCE_MS).takeIf { isFutureRecordTime },
+        plannedSleepEndMillis?.let { it - CareTimeHelper.FUTURE_TOLERANCE_MS }?.takeIf { sleepEndTooFuture },
+        selectedRecordMillis.takeIf { isSlightlyFutureWithinTolerance },
+    ).minOrNull()
+    LaunchedEffect(sheetClockTargetMs) {
+        if (sheetClockTargetMs != null) {
             while (true) {
                 val now = System.currentTimeMillis()
                 sheetNowMillis = now
-                val remaining = (futureDeadlineMs - CareTimeHelper.FUTURE_TOLERANCE_MS) - now
+                val remaining = sheetClockTargetMs - now
                 if (remaining <= 0L) break
                 delay(minOf(remaining + 250L, 15_000L))
             }
@@ -1577,6 +1593,30 @@ internal fun CareAddSheet(
 
                 CareKind.SLEEP -> {
                     Text(if (isEditing) "修改睡眠记录" else "记录睡眠", style = MaterialTheme.typography.titleLarge)
+
+                    val sleepTimeError = when {
+                        isFutureRecordTime -> "入睡时间不能晚于当前时间"
+                        sleepEndTooFuture -> "入睡时间 + 睡眠时长晚于当前时间，请调整"
+                        else -> null
+                    }
+                    val hasDurationInput = durationMin.isNotBlank()
+
+                    DateTimePickerField(
+                        label = if (isEditing || recordTimeModified || !hasDurationInput) "入睡时间" else "入睡时间（不改则按刚醒反推）",
+                        date = recordDate,
+                        hour = recordHour,
+                        minute = recordMinute,
+                        onDateChange = onRecordDateChange,
+                        onTimeChange = onRecordTimeChange,
+                        errorText = sleepTimeError,
+                    )
+                    if (!isEditing) {
+                        QuickTimeOffsetRow(
+                            selectedMinutesAgo = selectedQuickMinutesAgo,
+                            onSelectMinutesAgo = onSelectQuickMinutesAgo,
+                        )
+                    }
+
                     if (!isEditing) {
                         if (hasActiveSleepTimer) {
                             Text(
@@ -1585,12 +1625,24 @@ internal fun CareAddSheet(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         } else {
+                            val startButtonText = when {
+                                selectedQuickMinutesAgo == 0 -> "宝宝睡着了（开始计时）"
+                                selectedQuickMinutesAgo == 10 -> "开始睡眠计时（从10分前）"
+                                selectedQuickMinutesAgo == 30 -> "开始睡眠计时（从30分前）"
+                                isSlightlyFutureWithinTolerance -> "开始睡眠计时（按当前时间）"
+                                else -> "开始睡眠计时（从${CareTimeHelper.formatSleepStartShort(selectedRecordMillis, today)}）"
+                            }
                             Button(
                                 onClick = {
+                                    val now = System.currentTimeMillis()
+                                    sheetNowMillis = now
+                                    val rawStart = resolveRecordSaveMillis(useLiveNowIfSelected = true, nowMillis = now)
+                                    val resolvedStart = CareTimeHelper.resolveActiveSleepStartMillis(rawStart, now)
+                                        ?: return@Button
                                     val newSleep = CareLog(
                                         childId = childId,
                                         kind = CareKind.SLEEP,
-                                        start = System.currentTimeMillis(),
+                                        start = resolvedStart,
                                         end = null,
                                         note = note.trim(),
                                     )
@@ -1600,11 +1652,34 @@ internal fun CareAddSheet(
                                         onSave(newSleep)
                                     }
                                 },
-                                enabled = !isSaving,
+                                enabled = !isFutureRecordTime && !hasDurationInput && !isSaving,
                                 modifier = Modifier.fillMaxWidth().height(48.dp),
                                 shape = RoundedCornerShape(12.dp),
-                            ) { Text("宝宝睡着了（开始计时）") }
-                            if (onAutoPlayWhiteNoiseOnSleepChanged != null) {
+                            ) {
+                                Text(
+                                    text = startButtonText,
+                                    maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (hasDurationInput) {
+                                Text(
+                                    text = if (mins != null) {
+                                        "已填写时长，请点击下方「保存补录」；清空时长即可开始实时计时。"
+                                    } else {
+                                        "请输入大于 0 的睡眠分钟数，或清空时长以开始实时计时。"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else if (isSlightlyFutureWithinTolerance) {
+                                Text(
+                                    text = "所选时间略晚于当前，开始计时将按当前时间起算。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (onAutoPlayWhiteNoiseOnSleepChanged != null && !hasDurationInput) {
                                 val sleepAccent = AppTheme.colors.accentSleep
                                 Surface(
                                     onClick = { onAutoPlayWhiteNoiseOnSleepChanged(!autoPlayWhiteNoiseOnSleep) },
@@ -1633,7 +1708,7 @@ internal fun CareAddSheet(
                                             modifier = Modifier.size(16.dp),
                                         )
                                         Text(
-                                            text = "同时播放白噪声（随睡眠结束自动渐弱）",
+                                            text = "开始计时同时播放白噪声（随睡眠结束渐弱）",
                                             style = MaterialTheme.typography.bodySmall,
                                             fontWeight = FontWeight.Medium,
                                             color = MaterialTheme.colorScheme.onSurface,
@@ -1645,28 +1720,6 @@ internal fun CareAddSheet(
                         }
                     }
 
-                    val sleepTimeError = when {
-                        isFutureRecordTime -> "入睡时间不能晚于当前时间"
-                        sleepEndTooFuture -> "入睡时间 + 睡眠时长晚于当前时间，请调整"
-                        else -> null
-                    }
-
-                    DateTimePickerField(
-                        label = if (isEditing || recordTimeModified) "入睡时间" else "补录入睡时间（不改则按刚醒反推）",
-                        date = recordDate,
-                        hour = recordHour,
-                        minute = recordMinute,
-                        onDateChange = onRecordDateChange,
-                        onTimeChange = onRecordTimeChange,
-                        errorText = sleepTimeError,
-                    )
-                    if (!isEditing) {
-                        QuickTimeOffsetRow(
-                            selectedMinutesAgo = selectedQuickMinutesAgo,
-                            onSelectMinutesAgo = onSelectQuickMinutesAgo,
-                        )
-                    }
-
                     if (editing == null || editing.end != null) {
                         OutlinedTextField(
                             value = durationMin,
@@ -1674,7 +1727,7 @@ internal fun CareAddSheet(
                                 durationMin = it
                                 sheetNowMillis = System.currentTimeMillis()
                             },
-                            label = { Text("睡眠时长（分钟）", maxLines = 1) },
+                            label = { Text(if (isEditing) "睡眠时长（分钟）" else "睡眠时长（分钟，已醒补录选填）", maxLines = 1) },
                             placeholder = if (!isEditing) {
                                 {
                                     Text(
@@ -2227,25 +2280,4 @@ private fun QuickTimeOffsetRow(
             )
         }
     }
-}
-
-@Composable
-private fun ActiveSleepElapsedText(
-    startMs: Long,
-    color: Color,
-) {
-    var now by remember(startMs) { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(startMs) {
-        while (true) {
-            now = System.currentTimeMillis()
-            delay(1_000L)
-        }
-    }
-    val sec = ((now - startMs) / 1000L).coerceAtLeast(0L)
-    Text(
-        text = Formatters.timerSeconds(sec),
-        style = MaterialTheme.typography.headlineSmall,
-        color = color,
-        fontWeight = FontWeight.Bold,
-    )
 }

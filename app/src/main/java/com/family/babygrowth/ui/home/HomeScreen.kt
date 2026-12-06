@@ -9,6 +9,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -86,6 +88,7 @@ import coil3.compose.AsyncImage
 import com.family.babygrowth.AppContainer
 import com.family.babygrowth.data.CareKind
 import com.family.babygrowth.data.CareQuickHelper
+import com.family.babygrowth.data.CareTimeHelper
 import com.family.babygrowth.data.Formatters
 import com.family.babygrowth.data.IllnessHandoverSummary
 import com.family.babygrowth.data.IllnessHelper
@@ -114,6 +117,7 @@ import com.family.babygrowth.ui.components.FamilyIdentityPickerSheet
 import com.family.babygrowth.ui.components.FamilyIdentitySwitcherChip
 import com.family.babygrowth.ui.components.JournalIcons
 import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
+import com.family.babygrowth.ui.components.LiveElapsedDurationText
 import com.family.babygrowth.ui.components.LocalFloatingDockPadding
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.components.rememberCurrentDate
@@ -295,11 +299,10 @@ fun HomeScreen(
     }
 
     val nowMillis = careNowMillis
-    val sleepPresentation = remember(child.id, rawActiveSleeps, nowMillis) {
+    val sleepPresentation = remember(child.id, rawActiveSleeps) {
         ActiveSleepPresentation.resolve(
             expectedChildId = child.id,
             activeTimers = rawActiveSleeps,
-            nowMillis = nowMillis,
         )
     }
     val illnessHandover = remember(childMedical, nowMillis) {
@@ -650,15 +653,15 @@ fun HomeScreen(
                         }
                     }
 
-                    // 睡眠进行中时保留显眼的结束计时条（内嵌次级白噪声快捷胶囊）
+                    // 睡眠进行中时保留显眼的结束计时条（内嵌入睡时刻与次级白噪声快捷胶囊）
                     when (val mode = sleepPresentation.mode) {
                         is HomeSleepBannerMode.SingleActive -> {
                             ActiveTimerBanner(
                                 timer = mode.timer,
-                                elapsedMillis = mode.elapsedMillis,
-                                resumeTick = resumeTick,
+                                today = today,
                                 whiteNoiseState = whiteNoiseState,
                                 onOpenWhiteNoise = onOpenWhiteNoise,
+                                onOpenCare = { onOpenCare(com.family.babygrowth.ui.care.CARE_ACTION_FILTER_SLEEP) },
                                 onStop = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     val timerId = mode.timer.id
@@ -746,8 +749,9 @@ fun HomeScreen(
                         )
                     }
 
-                    // 轻量单行交接微胶囊（点击直达最近一次记录详情/编辑弹窗，不抢主视觉）
-                    if (latestMilk != null || activeSleepsForChild.isNotEmpty() || latestCompletedSleep != null || latestDiaper != null) {
+                    // 轻量单行交接微胶囊（有进行中睡眠时顶部已集中展示秒级计时，此处隐藏睡眠胶囊避免重复；清醒态恢复「已清醒」）
+                    val wakeHandoverLog = if (sleepPresentation.mode is HomeSleepBannerMode.LastFeed) latestCompletedSleep else null
+                    if (latestMilk != null || wakeHandoverLog != null || latestDiaper != null) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -761,20 +765,12 @@ fun HomeScreen(
                                     onClick = { inspectingHandoverLog = "最近一次喂奶" to milkLog },
                                 )
                             }
-                            if (activeSleepsForChild.isNotEmpty()) {
+                            wakeHandoverLog?.let { sleepLog ->
                                 HandoverQuickPill(
                                     label = "${handover.wakeLabel} ${handover.wakeElapsed}",
                                     accent = sem.accentSleep,
-                                    onClick = { onOpenCare(com.family.babygrowth.ui.care.CARE_ACTION_FILTER_SLEEP) },
+                                    onClick = { inspectingHandoverLog = "最近一次睡眠" to sleepLog },
                                 )
-                            } else {
-                                latestCompletedSleep?.let { sleepLog ->
-                                    HandoverQuickPill(
-                                        label = "${handover.wakeLabel} ${handover.wakeElapsed}",
-                                        accent = sem.accentSleep,
-                                        onClick = { inspectingHandoverLog = "最近一次睡眠" to sleepLog },
-                                    )
-                                }
                             }
                             latestDiaper?.let { diaperLog ->
                                 val detailPart = handover.diaperDetail.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
@@ -1799,30 +1795,161 @@ private fun UpdateReadyHeaderChip(
 @Composable
 private fun ActiveTimerBanner(
     timer: CareLog,
-    elapsedMillis: Long,
-    resumeTick: Int,
+    today: LocalDate,
     whiteNoiseState: WhiteNoiseState = WhiteNoiseState(),
     onOpenWhiteNoise: () -> Unit = {},
+    onOpenCare: () -> Unit = {},
     onStop: () -> Unit,
 ) {
     val sem = AppTheme.colors
+    val cfg = LocalConfiguration.current
     val isSleep = timer.kind == CareKind.SLEEP
     val accent = if (isSleep) sem.accentSleep else sem.accentMilk
     val onAccent = if (isSleep) sem.onAccentSleep else sem.onAccentMilk
     val containerBg = if (isSleep) sem.accentSleepBg else sem.accentMilkBg
-    // 独立 1 秒局部时钟：对齐 timer.start 整秒边界刷新并在前台恢复瞬间立即校时，避免外层整页重组
-    var liveNowMillis by remember(timer.id, timer.start, elapsedMillis, resumeTick) {
-        mutableLongStateOf(System.currentTimeMillis())
+    val headerText = if (isSleep) {
+        "睡眠进行中"
+    } else {
+        "${CareKind.label(timer.kind)}${timer.side?.let { "（${CareKind.sideLabel(it)}）" } ?: ""} 进行中"
     }
-    LaunchedEffect(timer.id, timer.start, resumeTick) {
-        while (true) {
-            val now = System.currentTimeMillis()
-            liveNowMillis = now
-            val rem = (now - timer.start).coerceAtLeast(0L) % 1_000L
-            delay((1_000L - rem).coerceIn(50L, 1_000L))
+    val startCaption = if (isSleep) "${CareTimeHelper.formatSleepStartShort(timer.start, today)} 入睡" else null
+    val wnActive = isSleep && (
+        whiteNoiseState.status == WhiteNoisePlaybackStatus.PLAYING ||
+            whiteNoiseState.status == WhiteNoisePlaybackStatus.STARTING
+        )
+    val boundToThisSleep = isSleep &&
+        whiteNoiseState.timerMode == WhiteNoiseTimerMode.FOLLOW_SLEEP &&
+        whiteNoiseState.boundSleep?.matches(timer) == true
+    val whiteNoiseLabel = when {
+        wnActive && boundToThisSleep -> "${whiteNoiseState.sound.label}·随睡"
+        wnActive -> whiteNoiseState.sound.label
+        else -> "白噪声"
+    }
+    val minInlineInnerWidth = when {
+        !isSleep -> 250.dp
+        whiteNoiseLabel.length > 4 || (startCaption != null && startCaption.length > 8) -> 336.dp
+        else -> 304.dp
+    }
+
+    @Composable
+    fun TimerInfoRow(modifier: Modifier = Modifier) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = modifier
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(onClick = onOpenCare)
+                .padding(vertical = 2.dp),
+        ) {
+            Icon(
+                imageVector = if (isSleep) AppIcons.SleepMoon else AppIcons.MilkBottle,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(20.dp),
+            )
+            Column(modifier = Modifier.weight(1f, fill = false)) {
+                Text(
+                    text = headerText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                LiveElapsedDurationText(
+                    startMs = timer.start,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = accent,
+                )
+                if (startCaption != null) {
+                    Text(
+                        text = startCaption,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
     }
-    val sec = ((liveNowMillis - timer.start) / 1000L).coerceAtLeast(0L)
+
+    @Composable
+    fun WhiteNoiseActionPill(modifier: Modifier = Modifier) {
+        if (!isSleep) return
+        Surface(
+            onClick = onOpenWhiteNoise,
+            shape = RoundedCornerShape(999.dp),
+            color = MaterialTheme.colorScheme.surface.copy(alpha = if (sem.isDark) 0.72f else 0.86f),
+            border = BorderStroke(0.8.dp, accent.copy(alpha = if (boundToThisSleep || wnActive) 0.55f else 0.28f)),
+            modifier = modifier,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+            ) {
+                Icon(
+                    imageVector = AppIcons.SoundWave,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = whiteNoiseLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = accent,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+
+    @Composable
+    fun StopSleepActionButton() {
+        Button(
+            onClick = onStop,
+            colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = onAccent),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+            shape = RoundedCornerShape(999.dp),
+        ) {
+            Text(
+                text = "结束",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        }
+    }
+
+    @Composable
+    fun TimerActionsRow(
+        stacked: Boolean,
+        modifier: Modifier = Modifier,
+    ) {
+        if (stacked) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+                modifier = modifier.fillMaxWidth(),
+            ) {
+                WhiteNoiseActionPill()
+                StopSleepActionButton()
+            }
+        } else {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = modifier,
+            ) {
+                WhiteNoiseActionPill(modifier = Modifier.widthIn(max = 128.dp))
+                StopSleepActionButton()
+            }
+        }
+    }
+
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = containerBg,
@@ -1830,7 +1957,7 @@ private fun ActiveTimerBanner(
         shadowElevation = if (sem.isDark) 3.dp else 2.dp,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(
@@ -1843,82 +1970,27 @@ private fun ActiveTimerBanner(
                 )
                 .specularTopRim(sem.specular, alpha = 0.24f, insetHorizontal = 12.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 11.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(
-                        imageVector = if (isSleep) AppIcons.SleepMoon else AppIcons.MilkBottle,
-                        contentDescription = null,
-                        tint = accent,
-                        modifier = Modifier.size(20.dp),
-                    )
-                    Column {
-                        Text(
-                            "${CareKind.label(timer.kind)}${timer.side?.let { "（${CareKind.sideLabel(it)}）" } ?: ""} 进行中",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = accent,
-                        )
-                        Text(
-                            Formatters.timerSeconds(sec),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = accent,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
+            val stackActions = cfg.fontScale >= 1.2f || (maxWidth - 28.dp) < minInlineInnerWidth
+            if (stackActions) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                ) {
+                    TimerInfoRow(modifier = Modifier.fillMaxWidth())
+                    TimerActionsRow(stacked = true, modifier = Modifier.align(Alignment.End))
                 }
+            } else {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
                 ) {
-                    if (isSleep) {
-                        val wnActive = whiteNoiseState.status == WhiteNoisePlaybackStatus.PLAYING ||
-                            whiteNoiseState.status == WhiteNoisePlaybackStatus.STARTING
-                        val boundToThisSleep = whiteNoiseState.timerMode == WhiteNoiseTimerMode.FOLLOW_SLEEP &&
-                            whiteNoiseState.boundSleep?.matches(timer) == true
-                        Surface(
-                            onClick = onOpenWhiteNoise,
-                            shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = if (sem.isDark) 0.72f else 0.86f),
-                            border = BorderStroke(0.8.dp, accent.copy(alpha = if (boundToThisSleep || wnActive) 0.55f else 0.28f)),
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                            ) {
-                                Icon(
-                                    imageVector = AppIcons.SoundWave,
-                                    contentDescription = null,
-                                    tint = accent,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                                Text(
-                                    text = when {
-                                        wnActive && boundToThisSleep -> "${whiteNoiseState.sound.label}·随睡"
-                                        wnActive -> whiteNoiseState.sound.label
-                                        else -> "白噪声"
-                                    },
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = accent,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                    }
-                    Button(
-                        onClick = onStop,
-                        colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = onAccent),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        shape = RoundedCornerShape(999.dp),
-                    ) {
-                        Text("结束", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                    }
+                    TimerInfoRow(modifier = Modifier.weight(1f))
+                    TimerActionsRow(stacked = false)
                 }
             }
         }

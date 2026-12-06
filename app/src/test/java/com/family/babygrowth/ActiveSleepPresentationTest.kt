@@ -15,23 +15,23 @@ class ActiveSleepPresentationTest {
     fun zeroOneAndMultipleTimersChooseCorrectAction() {
         val now = 10_000_000L
 
-        val loading = ActiveSleepPresentation.resolve(childId(1), activeTimers = null, nowMillis = now)
+        val loading = ActiveSleepPresentation.resolve(childId(1), activeTimers = null)
         assertEquals(HomeSleepBannerMode.Loading, loading.mode)
         assertFalse(loading.canStartInstantSleep)
 
-        val none = ActiveSleepPresentation.resolve(childId(1), activeTimers = emptyList(), nowMillis = now)
+        val none = ActiveSleepPresentation.resolve(childId(1), activeTimers = emptyList())
         assertEquals(HomeSleepBannerMode.LastFeed, none.mode)
         assertTrue(none.canStartInstantSleep)
 
         val t1 = CareLog(id = 42L, childId = 1L, kind = CareKind.SLEEP, start = now - 1_800_000L, end = null)
-        val single = ActiveSleepPresentation.resolve(childId(1), activeTimers = listOf(t1), nowMillis = now)
+        val single = ActiveSleepPresentation.resolve(childId(1), activeTimers = listOf(t1))
         assertFalse(single.canStartInstantSleep)
         val singleMode = single.mode as HomeSleepBannerMode.SingleActive
         assertEquals(42L, singleMode.timer.id)
-        assertEquals(1_800_000L, singleMode.elapsedMillis)
+        assertEquals(1_800_000L, ActiveSleepPresentation.elapsedMillis(singleMode.timer.start, now))
 
         val t2 = CareLog(id = 43L, childId = 1L, kind = CareKind.SLEEP, start = now - 600_000L, end = null)
-        val multiple = ActiveSleepPresentation.resolve(childId(1), activeTimers = listOf(t1, t2), nowMillis = now)
+        val multiple = ActiveSleepPresentation.resolve(childId(1), activeTimers = listOf(t1, t2))
         assertFalse(multiple.canStartInstantSleep)
         val multiMode = multiple.mode as HomeSleepBannerMode.MultipleActive
         assertEquals(2, multiMode.count)
@@ -44,7 +44,6 @@ class ActiveSleepPresentationTest {
         val staleEmission = ActiveSleepPresentation.resolve(
             expectedChildId = 1L,
             activeTimers = listOf(otherChildTimer),
-            nowMillis = now,
         )
         assertEquals(HomeSleepBannerMode.Loading, staleEmission.mode)
         assertFalse(staleEmission.canStartInstantSleep)
@@ -53,7 +52,6 @@ class ActiveSleepPresentationTest {
         val resolved = ActiveSleepPresentation.resolve(
             expectedChildId = 1L,
             activeTimers = listOf(endedTimer),
-            nowMillis = now,
         )
         assertEquals(HomeSleepBannerMode.LastFeed, resolved.mode)
         assertTrue(resolved.canStartInstantSleep)
@@ -65,8 +63,9 @@ class ActiveSleepPresentationTest {
         val start2330 = 1_700_000_000_000L
         val now0300 = start2330 + 210L * 60_000L
         val overnight = CareLog(id = 1L, childId = 1L, kind = CareKind.SLEEP, start = start2330, end = null)
-        val resOvernight = ActiveSleepPresentation.resolve(1L, listOf(overnight), now0300)
-        assertEquals(210L * 60_000L, (resOvernight.mode as HomeSleepBannerMode.SingleActive).elapsedMillis)
+        val resOvernight = ActiveSleepPresentation.resolve(1L, listOf(overnight))
+        val singleOvernight = resOvernight.mode as HomeSleepBannerMode.SingleActive
+        assertEquals(210L * 60_000L, ActiveSleepPresentation.elapsedMillis(singleOvernight.timer.start, now0300))
         assertEquals("3小时30分", ActiveSleepPresentation.formatElapsedDuration(210L * 60_000L))
 
         // 超过 24 小时
@@ -76,8 +75,9 @@ class ActiveSleepPresentationTest {
 
         // 未来时间戳钳位为 0
         val futureTimer = CareLog(id = 2L, childId = 1L, kind = CareKind.SLEEP, start = now0300 + 120_000L, end = null)
-        val resFuture = ActiveSleepPresentation.resolve(1L, listOf(futureTimer), now0300)
-        assertEquals(0L, (resFuture.mode as HomeSleepBannerMode.SingleActive).elapsedMillis)
+        val resFuture = ActiveSleepPresentation.resolve(1L, listOf(futureTimer))
+        val singleFuture = resFuture.mode as HomeSleepBannerMode.SingleActive
+        assertEquals(0L, ActiveSleepPresentation.elapsedMillis(singleFuture.timer.start, now0300))
     }
 
     private fun childId(id: Long): Long = id
