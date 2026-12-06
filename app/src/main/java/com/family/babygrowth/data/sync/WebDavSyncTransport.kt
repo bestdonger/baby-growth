@@ -357,6 +357,7 @@ internal suspend fun WebDavSyncManager.syncWebDavSplit(
     endpoint: String,
     cfg: WebDavConfig,
     token: SyncTargetToken,
+    onRemoteMerged: ((before: BackupPayload, after: BackupPayload) -> Unit)? = null,
 ): InternalSyncOutcome {
     // 稳态空闲轮询不预先发 MKCOL（节省 50% 空闲 HTTP 请求），仅在首次建目录或写提交前按需创建
     repeat(3) { attempt ->
@@ -432,7 +433,7 @@ internal suspend fun WebDavSyncManager.syncWebDavSplit(
                     if (recovered != null) {
                         ensureTokenCurrent(token)
                         usedLegacyFallback = recovered.first != legacySnap.meta.zipFile
-                        backupManager.reconcileAndApplyRemoteMerge(recovered.second.payload, recovered.second.stagedPhotosDir)
+                        backupManager.reconcileAndApplyRemoteMerge(recovered.second.payload, recovered.second.stagedPhotosDir, onRemoteMerged)
                         migratedRevisions.add(recovered.first)
                     } else if (legacySnap.meta.zipFile.isNotBlank()) {
                         return InternalSyncOutcome.Failed(
@@ -524,7 +525,7 @@ internal suspend fun WebDavSyncManager.syncWebDavSplit(
                 }
 
                 ensureTokenCurrent(token)
-                val mergeRes = backupManager.reconcileAndApplyRemoteMerge(remotePayload, null)
+                val mergeRes = backupManager.reconcileAndApplyRemoteMerge(remotePayload, null, onRemoteMerged)
                 val postMergeSemanticSig = FamilySyncMerger.semanticSignature(mergeRes.merged)
                 val stillMissing = backupManager.missingReferencedPhotos(mergeRes.merged) +
                     backupManager.missingReferencedVideos(mergeRes.merged) +

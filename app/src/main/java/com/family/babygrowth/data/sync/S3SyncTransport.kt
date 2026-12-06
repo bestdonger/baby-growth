@@ -470,6 +470,7 @@ internal suspend fun WebDavSyncManager.syncS3Split(
     cfg: WebDavConfig,
     token: SyncTargetToken,
     isBackgroundAuto: Boolean,
+    onRemoteMerged: ((before: BackupPayload, after: BackupPayload) -> Unit)? = null,
 ): InternalSyncOutcome {
     val myDeviceId = configStore.deviceId
     val ownHeadV2Key = "${WebDavSyncManager.HEADS_V2_PREFIX}/$myDeviceId.json"
@@ -616,7 +617,7 @@ internal suspend fun WebDavSyncManager.syncS3Split(
         }
         val (resolvedStateKey, remotePayload) = recovered
         ensureTokenCurrent(token)
-        val mergeRes = backupManager.reconcileAndApplyRemoteMerge(remotePayload, null)
+        val mergeRes = backupManager.reconcileAndApplyRemoteMerge(remotePayload, null, onRemoteMerged)
         if (mergeRes.localNeedsUpdate) anyLocalUpdated = true
         if (mergeRes.remoteNeedsUpdate) anyRemoteMissingOurData = true
         val healPaths = remotePayload.omittedPhotos.filter { rel ->
@@ -662,7 +663,7 @@ internal suspend fun WebDavSyncManager.syncS3Split(
                 usedFallbackState = true
             }
             ensureTokenCurrent(token)
-            val mergeRes = backupManager.reconcileAndApplyRemoteMerge(staged.payload, staged.stagedPhotosDir)
+            val mergeRes = backupManager.reconcileAndApplyRemoteMerge(staged.payload, staged.stagedPhotosDir, onRemoteMerged)
             if (mergeRes.localNeedsUpdate) {
                 anyLocalUpdated = true
                 anyLegacyImported = true

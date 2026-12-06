@@ -334,6 +334,15 @@ class WebDavConfigStore(context: Context) {
         _configFlow.value.targetIdentity() == token.targetId && targetGeneration == token.generation
     }
 
+    /** 与 save() 共享 cacheLock，确保目标校验与回调执行原子互斥，杜绝切目标瞬间旧尝试发出通知。 */
+    fun runIfCurrentToken(token: SyncTargetToken, block: () -> Unit): Boolean = synchronized(cacheLock) {
+        if (_configFlow.value.targetIdentity() != token.targetId || targetGeneration != token.generation) {
+            return@synchronized false
+        }
+        block()
+        true
+    }
+
     fun lastVerifiedSyncAt(): Long = synchronized(cacheLock) { sp.getLong(KEY_VERIFIED_SYNC_AT, 0L) }
 
     fun lastVerifiedFingerprint(): String = synchronized(cacheLock) { sp.getString(KEY_VERIFIED_FINGERPRINT, "") ?: "" }

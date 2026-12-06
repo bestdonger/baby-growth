@@ -104,6 +104,76 @@ class AppPrefs(context: Context) {
     private val _whiteNoiseAutoPlayOnSleep = MutableStateFlow(sp.getBoolean(KEY_WHITE_NOISE_AUTO_PLAY_ON_SLEEP, false))
     val whiteNoiseAutoPlayOnSleep: StateFlow<Boolean> = _whiteNoiseAutoPlayOnSleep.asStateFlow()
 
+    private val _familyNotifyEnabled = MutableStateFlow(sp.getBoolean(KEY_FAMILY_NOTIFY_ENABLED, true))
+    val familyNotifyEnabled: StateFlow<Boolean> = _familyNotifyEnabled.asStateFlow()
+
+    private val _familyNotifyIncludeCare = MutableStateFlow(sp.getBoolean(KEY_FAMILY_NOTIFY_INCLUDE_CARE, false))
+    val familyNotifyIncludeCare: StateFlow<Boolean> = _familyNotifyIncludeCare.asStateFlow()
+
+    private val _unreadFamilyTabs = MutableStateFlow(loadUnreadFamilyTabs())
+    val unreadFamilyTabs: StateFlow<Set<String>> = _unreadFamilyTabs.asStateFlow()
+
+    private fun loadUnreadFamilyTabs(): Set<String> =
+        sp.getStringSet(KEY_UNREAD_FAMILY_TABS, null)?.toSet().orEmpty()
+
+    fun markFamilyTabsUnread(tabs: Set<String>) = synchronized(this) {
+        if (tabs.isEmpty()) return@synchronized
+        val next = _unreadFamilyTabs.value + tabs
+        if (next == _unreadFamilyTabs.value) return@synchronized
+        sp.edit { putStringSet(KEY_UNREAD_FAMILY_TABS, next) }
+        _unreadFamilyTabs.value = next
+    }
+
+    fun clearFamilyTabUnread(tab: String) = synchronized(this) {
+        if (tab !in _unreadFamilyTabs.value) return@synchronized
+        val next = _unreadFamilyTabs.value - tab
+        sp.edit {
+            if (next.isEmpty()) remove(KEY_UNREAD_FAMILY_TABS)
+            else putStringSet(KEY_UNREAD_FAMILY_TABS, next)
+        }
+        _unreadFamilyTabs.value = next
+    }
+
+    fun clearAllFamilyTabsUnread() = synchronized(this) {
+        sp.edit { remove(KEY_UNREAD_FAMILY_TABS) }
+        _unreadFamilyTabs.value = emptySet()
+    }
+
+    fun setFamilyNotifyEnabled(enabled: Boolean) {
+        _familyNotifyEnabled.value = enabled
+        sp.edit { putBoolean(KEY_FAMILY_NOTIFY_ENABLED, enabled) }
+    }
+
+    fun setFamilyNotifyIncludeCare(enabled: Boolean) {
+        _familyNotifyIncludeCare.value = enabled
+        sp.edit { putBoolean(KEY_FAMILY_NOTIFY_INCLUDE_CARE, enabled) }
+    }
+
+    fun notifiedFamilyEventKeys(): Set<String> = synchronized(this) {
+        val raw = sp.getString(KEY_NOTIFIED_FAMILY_EVENT_KEYS, null) ?: return@synchronized emptySet()
+        runCatching { checkupJson.decodeFromString<List<String>>(raw).toSet() }.getOrDefault(emptySet())
+    }
+
+    fun recordNotifiedFamilyEventKeys(keys: Collection<String>) = synchronized(this) {
+        if (keys.isEmpty()) return@synchronized
+        val existing = sp.getString(KEY_NOTIFIED_FAMILY_EVENT_KEYS, null)?.let { raw ->
+            runCatching { checkupJson.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
+        }.orEmpty()
+        val combined = LinkedHashSet<String>(existing.size + keys.size)
+        combined.addAll(existing)
+        combined.addAll(keys)
+        val trimmed = if (combined.size > MAX_NOTIFIED_FAMILY_KEYS) {
+            combined.toList().takeLast(MAX_NOTIFIED_FAMILY_KEYS)
+        } else {
+            combined.toList()
+        }
+        sp.edit { putString(KEY_NOTIFIED_FAMILY_EVENT_KEYS, checkupJson.encodeToString(trimmed)) }
+    }
+
+    fun clearNotifiedFamilyEventKeys() = synchronized(this) {
+        sp.edit { remove(KEY_NOTIFIED_FAMILY_EVENT_KEYS) }
+    }
+
     fun setWhiteNoiseSoundId(soundId: String) {
         val clean = com.family.babygrowth.data.audio.WhiteNoiseSound.fromId(soundId).id
         _whiteNoiseSoundId.value = clean
@@ -317,6 +387,14 @@ class AppPrefs(context: Context) {
         private const val KEY_WHITE_NOISE_VOLUME = "white_noise_volume_v1"
         private const val KEY_WHITE_NOISE_TIMER_MINUTES = "white_noise_timer_min_v1"
         private const val KEY_WHITE_NOISE_AUTO_PLAY_ON_SLEEP = "white_noise_auto_play_on_sleep_v1"
+        private const val KEY_FAMILY_NOTIFY_ENABLED = "family_notify_enabled_v1"
+        private const val KEY_FAMILY_NOTIFY_INCLUDE_CARE = "family_notify_include_care_v1"
+        private const val KEY_NOTIFIED_FAMILY_EVENT_KEYS = "notified_family_event_keys_v1"
+        private const val KEY_UNREAD_FAMILY_TABS = "unread_family_tabs_v1"
+        private const val MAX_NOTIFIED_FAMILY_KEYS = 300
+        const val TAB_BADGE_DIARY = "diary"
+        const val TAB_BADGE_GROWTH = "growth"
+        const val TAB_BADGE_HEALTH = "health"
     }
 
     fun syncProtocolLevel(): Int = sp.getInt(KEY_SYNC_PROTOCOL_LEVEL, 0)

@@ -21,6 +21,9 @@ import com.family.babygrowth.data.backup.BackupCodec
 import com.family.babygrowth.data.backup.BackupManager
 import com.family.babygrowth.data.backup.BackupPayload
 import com.family.babygrowth.data.backup.StagedRestore
+import com.family.babygrowth.work.FamilySyncUpdateBatch
+import com.family.babygrowth.work.FamilySyncUpdateDetector
+import com.family.babygrowth.work.FamilyUpdateNotifications
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -175,6 +178,9 @@ class WebDavSyncManager(
                     statePhotoRefsCache.clear()
                     if (remoteTargetChanged) {
                         prefs?.setCurrentMemberSyncId(null)
+                        prefs?.clearNotifiedFamilyEventKeys()
+                        prefs?.clearAllFamilyTabsUnread()
+                        runCatching { FamilyUpdateNotifications.cancelAll(context) }
                     }
                 }
                 val updated = SyncFreshnessPolicy.onConfigSaved(
@@ -713,12 +719,69 @@ class WebDavSyncManager(
                         SyncResult.Skipped("同步已被新请求取代")
                     }
                 }
+                val hadVerifiedBaseline = configStore.lastVerifiedSyncAt() > 0L
+                val selfMemberSyncId = prefs?.currentMemberSyncId?.value
+                val alreadyNotifiedKeys = if (hadVerifiedBaseline) {
+                    prefs?.notifiedFamilyEventKeys().orEmpty()
+                } else {
+                    emptySet()
+                }
+                var pendingFamilyUpdates = FamilySyncUpdateBatch()
+                var latestMergedAfter: BackupPayload? = null
+                val onRemoteMerged: ((BackupPayload, BackupPayload) -> Unit)? = if (hadVerifiedBaseline) {
+                    { before, after ->
+                        latestMergedAfter = after
+                        val includeCareNow = prefs?.familyNotifyIncludeCare?.value ?: false
+                        val delta = FamilySyncUpdateDetector.detect(
+                            before = before,
+                            after = after,
+                            currentMemberSyncId = selfMemberSyncId,
+                            includeCareAndHealth = includeCareNow,
+                            alreadyNotifiedKeys = alreadyNotifiedKeys + pendingFamilyUpdates.allEventKeys,
+                        )
+                        if (delta.hasAnySignal) {
+                            pendingFamilyUpdates = pendingFamilyUpdates.mergeWith(delta)
+                        }
+                    }
+                } else {
+                    null
+                }
+                fun dispatchFamilyUpdateNotificationIfAny() {
+                    val rawBatch = pendingFamilyUpdates
+                    val finalAfter = latestMergedAfter
+                    if (!rawBatch.hasAnySignal) return
+                    pendingFamilyUpdates = FamilySyncUpdateBatch()
+                    val reconciled = if (finalAfter != null) rawBatch.filterStillPresentIn(finalAfter) else rawBatch
+                    if (!reconciled.hasAnySignal) return
+                    val currentPrefs = prefs
+                    synchronized(inFlightLock) {
+                        if (activeSyncAttemptId != attemptId) return
+                        configStore.runIfCurrentToken(token) {
+                            if (reconciled.unreadTabs.isNotEmpty()) {
+                                currentPrefs?.markFamilyTabsUnread(reconciled.unreadTabs)
+                            }
+                            if (currentPrefs?.familyNotifyEnabled?.value != true) return@runIfCurrentToken
+                            val effectiveBatch = if (currentPrefs.familyNotifyIncludeCare.value) {
+                                reconciled
+                            } else {
+                                reconciled.withoutCareAndHealth()
+                            }
+                            val notice = FamilySyncUpdateDetector.format(effectiveBatch) ?: return@runIfCurrentToken
+                            val posted = runCatching { FamilyUpdateNotifications.notify(context, notice) }.getOrDefault(false)
+                            if (posted) {
+                                currentPrefs.recordNotifiedFamilyEventKeys(notice.eventKeys)
+                            }
+                        }
+                    }
+                }
+
                 try {
                     val outcome = if (activeCfg.provider == SyncProvider.QINIU_S3 || activeCfg.provider == SyncProvider.CUSTOM_S3) {
-                        syncS3Split(endpoint, activeCfg, token, isBackgroundAuto)
+                        syncS3Split(endpoint, activeCfg, token, isBackgroundAuto, onRemoteMerged)
                     } else {
-                        syncWebDavSplit(endpoint, activeCfg, token)
+                        syncWebDavSplit(endpoint, activeCfg, token, onRemoteMerged)
                     }
+                    dispatchFamilyUpdateNotificationIfAny()
                     when (outcome) {
                         is InternalSyncOutcome.Verified -> {
                             synchronized(inFlightLock) {
@@ -761,10 +824,12 @@ class WebDavSyncManager(
                     updateSyncStatusForAttempt(attemptId) { cur -> SyncFreshnessPolicy.onSkippedOrCancelled(cur, token) }
                     SyncResult.Skipped("云同步目标已切换")
                 } catch (_: UserPausedCancellationException) {
+                    dispatchFamilyUpdateNotificationIfAny()
                     updateSyncStatusForAttempt(attemptId) { cur -> SyncFreshnessPolicy.onPaused(cur, token) }
                     SyncResult.Skipped("同步已暂停，下次将按文件断点继续")
                 } catch (e: CancellationException) {
                     if (configStore.isSyncPaused()) {
+                        dispatchFamilyUpdateNotificationIfAny()
                         updateSyncStatusForAttempt(attemptId) { cur -> SyncFreshnessPolicy.onPaused(cur, token) }
                         SyncResult.Skipped("同步已暂停，下次将按文件断点继续")
                     } else {
@@ -776,9 +841,11 @@ class WebDavSyncManager(
                         updateSyncStatusForAttempt(attemptId) { cur -> SyncFreshnessPolicy.onSkippedOrCancelled(cur, token) }
                         SyncResult.Skipped("云同步目标已切换")
                     } else if (configStore.isSyncPaused()) {
+                        dispatchFamilyUpdateNotificationIfAny()
                         updateSyncStatusForAttempt(attemptId) { cur -> SyncFreshnessPolicy.onPaused(cur, token) }
                         SyncResult.Skipped("同步已暂停，下次将按文件断点继续")
                     } else {
+                        dispatchFamilyUpdateNotificationIfAny()
                         val msg = t.message ?: "同步失败"
                         updateSyncStatusForAttempt(attemptId) { cur -> SyncFreshnessPolicy.onFailed(cur, token, msg) }
                         SyncResult.Error(msg)

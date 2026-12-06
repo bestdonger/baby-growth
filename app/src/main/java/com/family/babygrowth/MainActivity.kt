@@ -67,6 +67,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.family.babygrowth.data.AppPrefs
 import com.family.babygrowth.data.ThemeMode
 import com.family.babygrowth.data.audio.BoundSleepTarget
 import com.family.babygrowth.data.audio.WhiteNoiseService
@@ -95,24 +96,57 @@ import com.family.babygrowth.ui.theme.BabyGrowthTheme
 import com.family.babygrowth.ui.health.HealthHubScreen
 import com.family.babygrowth.ui.health.HealthSubTab
 import com.family.babygrowth.ui.update.AppUpdateDialogHost
+import com.family.babygrowth.work.FamilyUpdateNotifications
 import com.family.babygrowth.work.VaccineNotifications
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
+enum class NotificationDestination {
+    HEALTH_VACCINE,
+    DIARY,
+    CARE,
+    GROWTH,
+}
+
 data class NotificationDeepLink(
-    val subTab: HealthSubTab,
-    val childId: Long?,
+    val subTab: HealthSubTab = HealthSubTab.VACCINE,
+    val childId: Long? = null,
+    val destination: NotificationDestination = NotificationDestination.HEALTH_VACCINE,
 )
 
 object NotificationDeepLinkParser {
     fun parse(navTarget: String?, childId: Long): NotificationDeepLink? {
-        if (navTarget != VaccineNotifications.NAV_TARGET_HEALTH_VACCINE) return null
-        return NotificationDeepLink(
-            subTab = HealthSubTab.VACCINE,
-            childId = childId.takeIf { it > 0L },
-        )
+        val cid = childId.takeIf { it > 0L }
+        return when (navTarget) {
+            VaccineNotifications.NAV_TARGET_HEALTH_VACCINE -> NotificationDeepLink(
+                subTab = HealthSubTab.VACCINE,
+                childId = cid,
+                destination = NotificationDestination.HEALTH_VACCINE,
+            )
+            FamilyUpdateNotifications.NAV_TARGET_DIARY -> NotificationDeepLink(
+                subTab = HealthSubTab.VACCINE,
+                childId = cid,
+                destination = NotificationDestination.DIARY,
+            )
+            FamilyUpdateNotifications.NAV_TARGET_CARE -> NotificationDeepLink(
+                subTab = HealthSubTab.VACCINE,
+                childId = cid,
+                destination = NotificationDestination.CARE,
+            )
+            FamilyUpdateNotifications.NAV_TARGET_GROWTH -> NotificationDeepLink(
+                subTab = HealthSubTab.VACCINE,
+                childId = cid,
+                destination = NotificationDestination.GROWTH,
+            )
+            FamilyUpdateNotifications.NAV_TARGET_HEALTH_MEDICAL -> NotificationDeepLink(
+                subTab = HealthSubTab.MEDICAL,
+                childId = cid,
+                destination = NotificationDestination.HEALTH_VACCINE,
+            )
+            else -> null
+        }
     }
 }
 
@@ -404,9 +438,31 @@ private fun BabyGrowthAppRoot(
         if (targetChildId != null && loadedChildren.any { it.id == targetChildId }) {
             container.repo.selectChild(targetChildId)
         }
-        pendingHealthSubTab = link.subTab
-        navigateToTab(TopTab.VACCINE)
+        when (link.destination) {
+            NotificationDestination.HEALTH_VACCINE -> {
+                pendingHealthSubTab = link.subTab
+                navigateToTab(TopTab.VACCINE)
+            }
+            NotificationDestination.DIARY -> navigateToTab(TopTab.DIARY)
+            NotificationDestination.GROWTH -> navigateToTab(TopTab.GROWTH)
+            NotificationDestination.CARE -> navController.navigate("care") { launchSingleTop = true }
+        }
         onDeepLinkConsumed()
+    }
+
+    val unreadFamilyTabs by container.prefs.unreadFamilyTabs.collectAsState()
+    LaunchedEffect(currentRoute, unreadFamilyTabs) {
+        when (currentRoute) {
+            TopTab.DIARY.route -> if (AppPrefs.TAB_BADGE_DIARY in unreadFamilyTabs) {
+                container.prefs.clearFamilyTabUnread(AppPrefs.TAB_BADGE_DIARY)
+            }
+            TopTab.GROWTH.route -> if (AppPrefs.TAB_BADGE_GROWTH in unreadFamilyTabs) {
+                container.prefs.clearFamilyTabUnread(AppPrefs.TAB_BADGE_GROWTH)
+            }
+            TopTab.VACCINE.route -> if (AppPrefs.TAB_BADGE_HEALTH in unreadFamilyTabs) {
+                container.prefs.clearFamilyTabUnread(AppPrefs.TAB_BADGE_HEALTH)
+            }
+        }
     }
 
     val rootDensity = LocalDensity.current
@@ -414,16 +470,23 @@ private fun BabyGrowthAppRoot(
     val effectiveDockPadding = if (measuredBottomChromeHeight > 0.dp) measuredBottomChromeHeight + 8.dp else 0.dp
     val selectedDockIndex = TopTab.entries.indexOfFirst { it.route == currentRoute }.coerceAtLeast(0)
     val hasAppUpdateBadge = latestAvailableUpdate != null || readyUpdate != null
-    val dockItems = remember(hasAppUpdateBadge) {
+    val dockItems = remember(hasAppUpdateBadge, unreadFamilyTabs) {
         TopTab.entries.map { tab ->
+            val hasFamilyUnread = when (tab) {
+                TopTab.DIARY -> AppPrefs.TAB_BADGE_DIARY in unreadFamilyTabs
+                TopTab.GROWTH -> AppPrefs.TAB_BADGE_GROWTH in unreadFamilyTabs
+                TopTab.VACCINE -> AppPrefs.TAB_BADGE_HEALTH in unreadFamilyTabs
+                else -> false
+            }
+            val showBadge = (tab == TopTab.ME && hasAppUpdateBadge) || hasFamilyUnread
             DockTabItem(
                 label = tab.label,
                 icon = tab.icon(),
-                showBadge = tab == TopTab.ME && hasAppUpdateBadge,
-                contentDescription = if (tab == TopTab.ME && hasAppUpdateBadge) {
-                    "${tab.label}（有新版本）"
-                } else {
-                    tab.label
+                showBadge = showBadge,
+                contentDescription = when {
+                    tab == TopTab.ME && hasAppUpdateBadge -> "${tab.label}（有新版本）"
+                    hasFamilyUnread -> "${tab.label}（有家人新内容）"
+                    else -> tab.label
                 },
             )
         }

@@ -22,6 +22,7 @@ import com.family.babygrowth.data.sync.WebDavSyncManager
 import com.family.babygrowth.data.update.AppUpdateManager
 import com.family.babygrowth.data.vaccine.VaccineCatalog
 import com.family.babygrowth.data.vaccine.VaccineCatalogLoader
+import com.family.babygrowth.work.FamilyUpdateNotifications
 import com.family.babygrowth.work.VaccineNotifications
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -74,6 +75,7 @@ class BabyApp : Application() {
             runCatching { container.whoLms.table(com.family.babygrowth.data.growth.GrowthMetric.HEIGHT) }
             runCatching {
                 VaccineNotifications.ensureChannel(this@BabyApp)
+                FamilyUpdateNotifications.ensureChannel(this@BabyApp)
                 if (container.prefs.reminderEnabled.value) {
                     VaccineNotifications.scheduleDaily(this@BabyApp)
                 } else {

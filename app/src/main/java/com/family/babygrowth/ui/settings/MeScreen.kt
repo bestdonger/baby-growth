@@ -1,5 +1,6 @@
 package com.family.babygrowth.ui.settings
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -127,6 +128,8 @@ import com.family.babygrowth.ui.theme.ThemePalettes
 import com.family.babygrowth.ui.vaccine.VaccineOptionsSheet
 import com.family.babygrowth.data.backup.BackupPayload
 import com.family.babygrowth.data.backup.BackupPreviewInfo
+import com.family.babygrowth.work.FamilyNotifyChannelState
+import com.family.babygrowth.work.FamilyUpdateNotifications
 import com.family.babygrowth.work.VaccineChannelState
 import com.family.babygrowth.work.VaccineNotifications
 import kotlinx.coroutines.launch
@@ -154,6 +157,8 @@ fun MeScreen(
     val familyMembers by container.repo.familyMembers.collectAsState(initial = emptyList())
     val activeMember by container.repo.activeFamilyMember.collectAsState(initial = null)
     val activeFamilyMembers = remember(familyMembers) { familyMembers.filter { !it.archived } }
+    val familyNotifyEnabled by container.prefs.familyNotifyEnabled.collectAsState()
+    val familyNotifyIncludeCare by container.prefs.familyNotifyIncludeCare.collectAsState()
 
     var editingChild by remember { mutableStateOf<Child?>(null) }
     var editingAvatarPath by remember { mutableStateOf<String?>(null) }
@@ -164,6 +169,7 @@ fun MeScreen(
     var showFamilyPickerSheet by remember { mutableStateOf(false) }
     var editingMember by remember { mutableStateOf<FamilyMember?>(null) }
     var showWebDavSheet by remember { mutableStateOf(false) }
+    var showFamilyNotifySheet by remember { mutableStateOf(false) }
     var showAppearanceSheet by remember { mutableStateOf(false) }
     var showLocalBackupSheet by remember { mutableStateOf(false) }
     var pendingExportIncludePhotos by rememberSaveable { mutableStateOf(true) }
@@ -451,6 +457,17 @@ fun MeScreen(
                         },
                     )
                     HorizontalDivider()
+                    val familyNotifySubtitle = when {
+                        !familyNotifyEnabled -> "已关闭 · 仅保留底部标签新动态红点"
+                        familyNotifyIncludeCare -> "已开启 · 日记、照片、评论与照护健康记录"
+                        else -> "已开启 · 仅提醒新日记、照片视频与评论"
+                    }
+                    MenuRow(
+                        title = "家人新动态通知",
+                        subtitle = familyNotifySubtitle,
+                        onClick = { showFamilyNotifySheet = true },
+                    )
+                    HorizontalDivider()
                     MenuRow(
                         title = "本地备份与恢复",
                         subtitle = "完整备份（含照片）/ 轻量文字备份，或从备份 ZIP 覆盖恢复全家庭数据",
@@ -579,6 +596,16 @@ fun MeScreen(
                 Spacer(Modifier.height(20.dp))
             }
         }
+    }
+
+    if (showFamilyNotifySheet) {
+        FamilyNotifySettingsSheet(
+            enabled = familyNotifyEnabled,
+            includeCare = familyNotifyIncludeCare,
+            onToggleEnabled = { container.prefs.setFamilyNotifyEnabled(it) },
+            onToggleIncludeCare = { container.prefs.setFamilyNotifyIncludeCare(it) },
+            onDismiss = { showFamilyNotifySheet = false },
+        )
     }
 
     if (showAppearanceSheet) {
@@ -1669,6 +1696,180 @@ internal fun WebDavConfigSheet(
                 ) { Text("保存配置") }
             }
             Spacer(Modifier.height(20.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FamilyNotifySettingsSheet(
+    enabled: Boolean,
+    includeCare: Boolean,
+    onToggleEnabled: (Boolean) -> Unit,
+    onToggleIncludeCare: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var channelState by remember { mutableStateOf(FamilyUpdateNotifications.inspectChannelState(context)) }
+    var askedRuntimePermission by remember { mutableStateOf(false) }
+
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                channelState = FamilyUpdateNotifications.inspectChannelState(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {
+        askedRuntimePermission = true
+        channelState = FamilyUpdateNotifications.inspectChannelState(context)
+    }
+
+    fun openSystemNotificationSettings(openChannel: Boolean) {
+        val intent = if (openChannel) {
+            Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                putExtra(Settings.EXTRA_CHANNEL_ID, FamilyUpdateNotifications.CHANNEL_ID)
+            }
+        } else {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            }
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("家人新动态通知", style = MaterialTheme.typography.titleLarge)
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("对方上传新内容时通知我", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "同步到爸爸或妈妈的新日记、照片视频或评论时发出系统通知",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = { on ->
+                        onToggleEnabled(on)
+                        if (on) {
+                            FamilyUpdateNotifications.ensureChannel(context)
+                            channelState = FamilyUpdateNotifications.inspectChannelState(context)
+                            if (Build.VERSION.SDK_INT >= 33 && channelState == FamilyNotifyChannelState.PERMISSION_DENIED) {
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        }
+                    },
+                )
+            }
+            if (enabled) {
+                if (channelState != FamilyNotifyChannelState.READY) {
+                    val isBlocked = channelState != FamilyNotifyChannelState.CHANNEL_SILENT
+                    val warnText = when (channelState) {
+                        FamilyNotifyChannelState.PERMISSION_DENIED -> "系统尚未授予通知权限，对方上传新内容时将无法弹出通知。"
+                        FamilyNotifyChannelState.APP_NOTIFICATIONS_DISABLED -> "本应用系统通知总开关已关闭，动态通知将无法弹出。"
+                        FamilyNotifyChannelState.CHANNEL_BLOCKED -> "「家人动态通知」渠道已在系统设置中被关闭，通知将无法送达。"
+                        FamilyNotifyChannelState.CHANNEL_SILENT -> "「家人动态通知」渠道当前为静音/低优先级，可能会被折叠在通知栏底部。"
+                        FamilyNotifyChannelState.READY -> ""
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isBlocked) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(12.dp),
+                        ) {
+                            Text(
+                                text = warnText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isBlocked) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            TextButton(
+                                onClick = {
+                                    if (Build.VERSION.SDK_INT >= 33 &&
+                                        channelState == FamilyNotifyChannelState.PERMISSION_DENIED &&
+                                        !askedRuntimePermission
+                                    ) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    } else {
+                                        openSystemNotificationSettings(
+                                            openChannel = channelState == FamilyNotifyChannelState.CHANNEL_BLOCKED ||
+                                                channelState == FamilyNotifyChannelState.CHANNEL_SILENT,
+                                        )
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                            ) {
+                                Text(
+                                    text = when {
+                                        Build.VERSION.SDK_INT >= 33 &&
+                                            channelState == FamilyNotifyChannelState.PERMISSION_DENIED &&
+                                            !askedRuntimePermission -> "立即授予通知权限 ›"
+                                        channelState == FamilyNotifyChannelState.CHANNEL_BLOCKED ||
+                                            channelState == FamilyNotifyChannelState.CHANNEL_SILENT -> "去开启家人动态通知渠道 ›"
+                                        else -> "去系统设置开启通知 ›"
+                                    },
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+                HorizontalDivider()
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("同时通知照护与健康记录", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "开启后，对方新增喂奶、睡眠、尿布、生长或疫苗记录也会提醒（默认关闭）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = includeCare,
+                        onCheckedChange = onToggleIncludeCare,
+                    )
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "说明：系统后台定时同步最短约 15 分钟，且只提醒对方新上传的内容（不会给自己发通知）。打开应用时也会自动同步，并在底部对应标签亮起小红点。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                )
+            }
+            Spacer(Modifier.height(16.dp))
         }
     }
 }

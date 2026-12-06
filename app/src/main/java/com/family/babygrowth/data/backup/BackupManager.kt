@@ -816,13 +816,16 @@ class BackupManager(
     suspend fun reconcileAndApplyRemoteMerge(
         remotePayload: BackupPayload,
         remoteStagedPhotosDir: File?,
+        onCommitted: ((before: BackupPayload, after: BackupPayload) -> Unit)? = null,
     ): com.family.babygrowth.data.sync.FamilyMergeResult = withContext(Dispatchers.IO + NonCancellable) {
         val now = System.currentTimeMillis()
         var removedPhotos: Set<String> = emptySet()
         var nextActiveId: Long? = null
+        var committedBefore: BackupPayload? = null
 
         val result = db.withTransaction {
             val freshLocal = buildPayloadInTransaction(now)
+            committedBefore = freshLocal
             val currentActiveSyncId = prefs.activeChildId.value?.let { id ->
                 freshLocal.children.firstOrNull { it.id == id }?.syncId
             }
@@ -890,6 +893,9 @@ class BackupManager(
             prefs.setActiveChildId(nextActiveId)
             // 仅删除本次合并中确实被移除的旧引用照片，不扫描删除未保存的编辑器草稿照片
             removedPhotos.forEach { photoStore.delete(it) }
+            committedBefore?.let { before ->
+                runCatching { onCommitted?.invoke(before, result.merged) }
+            }
         }
 
         result
