@@ -670,27 +670,28 @@ fun HomeScreen(
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                                         ) {
                                             Icon(
                                                 imageVector = AppIcons.SoundWave,
                                                 contentDescription = null,
                                                 tint = sem.accentSleep,
-                                                modifier = Modifier.size(14.dp),
+                                                modifier = Modifier.size(15.dp),
                                             )
                                             Text(
                                                 text = if (wnPlaying) whiteNoiseState.sound.label else "白噪声",
-                                                style = MaterialTheme.typography.labelMedium,
+                                                style = MaterialTheme.typography.labelLarge,
                                                 color = sem.accentSleep,
                                                 fontWeight = FontWeight.SemiBold,
                                                 maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
                                     }
                                 }
                             }
                             Box(
-                                contentAlignment = Alignment.CenterEnd,
+                                contentAlignment = Alignment.Center,
                                 modifier = Modifier
                                     .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                     .clip(RoundedCornerShape(AppRadius.Pill))
@@ -715,6 +716,8 @@ fun HomeScreen(
                                             style = MaterialTheme.typography.labelLarge,
                                             color = sem.onBrandContainer,
                                             fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                         Icon(
                                             imageVector = JournalIcons.ChevronRight,

@@ -853,29 +853,16 @@ class WhiteNoiseService : Service() {
             audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()
         }.getOrNull()?.takeIf { it in 22_050..96_000 } ?: WhiteNoiseSynthesizer.DEFAULT_SAMPLE_RATE
 
-        val hairdryerSample = controller.cachedHairdryerSampleOrNull()
         val synth = WhiteNoiseSynthesizer(
             sampleRate = nativeRate,
             initialSound = sound,
             initialVolume = volume,
             seedBase = SystemClock.elapsedRealtimeNanos() xor (sessionId * 0x9E3779B97F4A7C15UL.toLong()) xor runnerGen,
-            hairdryerSample = hairdryerSample,
         ).apply {
             startFadeIn(durationSeconds = fadeInSeconds, fromZero = true)
         }
         synchronized(synthLock) {
             synthesizer = synth
-        }
-        // 若冷启动极速点击尚未完成后台预热，在 IO 线程补载样本后无感热切换至实录（零主线程磁盘 IO）
-        if (hairdryerSample == null) {
-            serviceScope.launch(Dispatchers.IO) {
-                val loaded = controller.getOrLoadHairdryerSample() ?: return@launch
-                synchronized(synthLock) {
-                    if (synthesizer === synth) {
-                        synth.attachHairdryerSample(loaded)
-                    }
-                }
-            }
         }
 
         val runner = AudioOutputRunner(

@@ -537,18 +537,7 @@ fun KeepsakeFloatingDock(
         ),
     )
 
-    val glassBorderBrush = Brush.verticalGradient(
-        colors = listOf(
-            sem.specular.copy(alpha = if (sem.isDark) 0.42f else 0.85f),
-            sem.dockBorder.copy(alpha = if (sem.isDark) 0.34f else 0.32f),
-        ),
-    )
-    val glassSheenBrush = Brush.verticalGradient(
-        colors = listOf(
-            sem.specular.copy(alpha = if (sem.isDark) 0.10f else 0.28f),
-            Color.Transparent,
-        ),
-    )
+    val dockBorderColor = sem.dockBorder.copy(alpha = if (sem.isDark) 0.36f else 0.26f)
     val activePillBrush = Brush.verticalGradient(listOf(sem.primaryTop, sem.primaryBottom))
 
     Box(
@@ -562,20 +551,14 @@ fun KeepsakeFloatingDock(
     ) {
         Surface(
             shape = dockShape,
-            color = sem.dockBg.copy(alpha = if (sem.isDark) 0.88f else 0.84f),
-            border = BorderStroke(0.9.dp, glassBorderBrush),
-            shadowElevation = if (sem.isDark) 10.dp else 7.dp,
+            color = sem.dockBg.copy(alpha = if (sem.isDark) 0.94f else 0.96f),
+            border = BorderStroke(0.8.dp, dockBorderColor),
+            shadowElevation = if (sem.isDark) 10.dp else 6.dp,
             modifier = Modifier.fillMaxWidth(),
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(glassSheenBrush)
-                    .specularTopRim(
-                        color = sem.specular,
-                        alpha = if (sem.isDark) 0.38f else 0.78f,
-                        insetHorizontal = 20.dp,
-                    )
                     .padding(innerPad),
             ) {
                 BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -609,8 +592,7 @@ fun KeepsakeFloatingDock(
                                         .fillMaxHeight()
                                         .shadow(elevation = if (sem.isDark) 4.dp else 2.dp, shape = activePillShape, clip = false)
                                         .clip(activePillShape)
-                                        .background(activePillBrush)
-                                        .specularTopRim(sem.specular, alpha = 0.28f, insetHorizontal = 10.dp),
+                                        .background(activePillBrush),
                                 )
                             }
                         }

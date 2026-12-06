@@ -1,16 +1,16 @@
 package com.family.babygrowth
 
-import com.family.babygrowth.data.audio.ImaAdpcmDecoder
 import com.family.babygrowth.data.audio.WhiteNoiseSound
 import com.family.babygrowth.data.audio.WhiteNoiseSynthesizer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.log10
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 class WhiteNoiseDspTest {
@@ -205,10 +205,11 @@ class WhiteNoiseDspTest {
         }
         val minRms = windowRms.min()
         val maxRms = windowRms.max()
-        assertTrue("Shush trough should retain gentle ambient floor (>0.008): $minRms", minRms > 0.008)
-        assertTrue("Shush crest ($maxRms) should clearly modulate above trough ($minRms)", maxRms > minRms * 1.8)
+        assertTrue("Shush trough should retain gentle ambient floor (>0.012): $minRms", minRms > 0.012)
+        assertTrue("Shush crest ($maxRms) should gently modulate above trough ($minRms)", maxRms > minRms * 1.35)
+        assertTrue("Shush swing should not feel like an abrupt air-pump ($maxRms vs $minRms)", maxRms < minRms * 3.5)
 
-        // 2. 暖风吹风机：持续稳定饱满中低频输出，窗口波动平缓（标准差低）
+        // 2. 吹风机：持续稳定宽带湍流输出，窗口波动平缓
         val dryer = WhiteNoiseSynthesizer(sr, WhiteNoiseSound.HAIRDRYER, initialVolume = 0.8f, seedBase = 202L)
         dryer.startFadeIn(0.02f, fromZero = true)
         repeat(3) { dryer.renderPcm16(win) }
@@ -221,163 +222,77 @@ class WhiteNoiseDspTest {
             }
             sqrt(sumSq / win.size)
         }
-        assertTrue("Hairdryer should be steady without big silence dips", dryerRms.min() > dryerRms.max() * 0.65)
+        assertTrue("Hairdryer should be steady without big silence dips", dryerRms.min() > dryerRms.max() * 0.72)
     }
 
     @Test
-    fun bundledCc0HairdryerAdpcmAsset_decodesCleanlyLoopsSeamlesslyAndResamples() {
-        val candidates = listOf(
-            File("src/main/assets/audio/hairdryer_cc0.adpcm"),
-            File("app/src/main/assets/audio/hairdryer_cc0.adpcm"),
-        )
-        val assetFile = candidates.firstOrNull { it.exists() && it.isFile }
-        assertNotNull("Missing hairdryer_cc0.adpcm asset", assetFile)
-        val decoded = ImaAdpcmDecoder.decode(assetFile!!.readBytes())
-        assertNotNull("Failed to decode hairdryer_cc0.adpcm", decoded)
-        assertTrue(decoded!!.isValid)
-        assertEquals(24_000, decoded.sampleRate)
-        assertTrue("Expected >= 10s loop, got ${decoded.samples.size} samples", decoded.samples.size >= 240_000)
-
-        // 校验零交叉无缝首尾衔接与直流偏移
-        val seamJump = abs(decoded.samples.first().toInt() - decoded.samples.last().toInt()) / 32767.0
-        assertTrue("Loop wrap seam jump too large: $seamJump", seamJump < 0.02)
-        val meanNorm = abs(decoded.samples.sumOf { it.toLong() }.toDouble() / decoded.samples.size) / 32767.0
-        assertTrue("Decoded hairdryer DC offset too large: $meanNorm", meanNorm < 0.005)
-
-        // 校验 44.1kHz 与 48kHz 设备原生采样率下连续跨循环播放与热切换
-        for (sr in listOf(44_100, 48_000)) {
-            val synth = WhiteNoiseSynthesizer(
-                sampleRate = sr,
-                initialSound = WhiteNoiseSound.HAIRDRYER,
-                initialVolume = 0.8f,
-                seedBase = 303L,
-                hairdryerSample = decoded,
-            )
-            synth.startFadeIn(0.05f, fromZero = true)
-            val buf = ShortArray(2048)
-            var peak = 0
-            var sumSq = 0.0
-            var total = 0L
-            // 跑满 >12 秒（完整穿越循环接缝至少一次）
-            val chunks = (sr * 12) / buf.size
-            repeat(chunks) {
-                assertFalse(synth.renderPcm16(buf))
-                for (s in buf) {
-                    val v = s.toInt()
-                    val a = abs(v)
-                    if (a > peak) peak = a
-                    sumSq += v.toDouble() * v.toDouble()
-                }
-                total += buf.size
-            }
-            val rmsNorm = sqrt(sumSq / total) / 32767.0
-            assertTrue("Sample hairdryer@$sr RMS out of range: $rmsNorm", rmsNorm in 0.04..0.28)
-            assertTrue("Sample hairdryer@$sr peak clipped: $peak", peak <= 32_200)
-        }
-    }
-
-    @Test
-    fun imaAdpcmDecoder_rejectsCorruptTruncatedAndTrailingBytes_andHandlesOddSampleCount() {
-        fun header(sampleRate: Int, numSamples: Int, payloadLen: Int): ByteArray {
-            val out = ByteArray(12 + payloadLen)
-            out[0] = 'I'.code.toByte()
-            out[1] = 'A'.code.toByte()
-            out[2] = 'D'.code.toByte()
-            out[3] = '1'.code.toByte()
-            out[4] = (sampleRate and 0xFF).toByte()
-            out[5] = ((sampleRate ushr 8) and 0xFF).toByte()
-            out[6] = ((sampleRate ushr 16) and 0xFF).toByte()
-            out[7] = ((sampleRate ushr 24) and 0xFF).toByte()
-            out[8] = (numSamples and 0xFF).toByte()
-            out[9] = ((numSamples ushr 8) and 0xFF).toByte()
-            out[10] = ((numSamples ushr 16) and 0xFF).toByte()
-            out[11] = ((numSamples ushr 24) and 0xFF).toByte()
-            return out
-        }
-
-        // 奇数采样数 1025 需要 (1025 + 1) / 2 = 513 字节负载
-        val oddValid = header(24_000, 1_025, 513)
-        val decodedOdd = ImaAdpcmDecoder.decode(oddValid)
-        assertNotNull(decodedOdd)
-        assertEquals(1_025, decodedOdd!!.samples.size)
-
-        // 截断（少 1 字节）与尾随脏字节（多 1 字节）都应拒绝
-        assertNull(ImaAdpcmDecoder.decode(header(24_000, 1_025, 512)))
-        assertNull(ImaAdpcmDecoder.decode(header(24_000, 1_025, 514)))
-
-        // 非法魔数、超界采样率与采样数应拒绝
-        val badMagic = header(24_000, 1_024, 512).apply { this[0] = 'X'.code.toByte() }
-        assertNull(ImaAdpcmDecoder.decode(badMagic))
-        assertNull(ImaAdpcmDecoder.decode(header(4_000, 1_024, 512)))
-        assertNull(ImaAdpcmDecoder.decode(header(24_000, 1_023, 512)))
-    }
-
-    @Test
-    fun attachHairdryerSample_upgradesCleanlyWithoutOverwritingQueuedSound() {
+    fun allEightVoices_phoneBandLoudnessMatchedAndOceanSwingConverged() {
         val sr = 48_000
-        val dummySample = ImaAdpcmDecoder.decode(
-            ByteArray(12 + 1_024).apply {
-                this[0] = 'I'.code.toByte()
-                this[1] = 'A'.code.toByte()
-                this[2] = 'D'.code.toByte()
-                this[3] = '1'.code.toByte()
-                // 24000 = 0x5DC0
-                this[4] = 0xC0.toByte()
-                this[5] = 0x5D.toByte()
-                // 2048 = 0x0800
-                this[8] = 0x00.toByte()
-                this[9] = 0x08.toByte()
-            },
-        )!!
-        val chunk = ShortArray(4_800) // 100ms
+        val warmup = ShortArray(sr * 2)
+        val totalSamples = sr * 18
+        val buf = ShortArray(totalSamples)
+        val winSize = sr / 10 // 100ms
 
-        // 场景 1：稳定播放合成吹风机时挂载样本 -> 经 0.4s 淡化升级为实录
-        val steady = WhiteNoiseSynthesizer(sr, WhiteNoiseSound.HAIRDRYER, 0.7f, seedBase = 1L)
-        steady.startFadeIn(0.05f, fromZero = true)
-        assertFalse(steady.isUsingHairdryerSample)
-        steady.attachHairdryerSample(dummySample)
-        assertTrue(steady.isUsingHairdryerSample)
-        repeat(6) { steady.renderPcm16(chunk) }
-        assertEquals(WhiteNoiseSound.HAIRDRYER, steady.currentActiveSound)
-        assertTrue(steady.isUsingHairdryerSample)
+        // 二阶 300 Hz Butterworth 高通模拟手机小扬声器低频滚降
+        fun newPhoneHpf(): (Double) -> Double {
+            val w0 = 2.0 * PI * 300.0 / sr
+            val c = cos(w0)
+            val a = sin(w0) / (2.0 * 0.7071)
+            val a0 = 1.0 + a
+            val b0 = (1.0 + c) * 0.5 / a0
+            val b1 = -(1.0 + c) / a0
+            val b2 = b0
+            val a1 = -2.0 * c / a0
+            val a2 = (1.0 - a) / a0
+            var z1 = 0.0
+            var z2 = 0.0
+            return { x ->
+                val y = b0 * x + z1
+                z1 = b1 * x - a1 * y + z2
+                z2 = b2 * x - a2 * y
+                y
+            }
+        }
 
-        // 场景 2（P1 回归）：PINK -> HAIRDRYER 淡化中用户排队 RAIN，样本此时到达不得覆盖 RAIN
-        val queuedRain = WhiteNoiseSynthesizer(sr, WhiteNoiseSound.PINK, 0.7f, seedBase = 2L)
-        queuedRain.startFadeIn(0.05f, fromZero = true)
-        queuedRain.switchSound(WhiteNoiseSound.HAIRDRYER, crossfadeSeconds = 0.4f)
-        queuedRain.renderPcm16(chunk) // 走 100ms（仍在交叉淡化中）
-        queuedRain.switchSound(WhiteNoiseSound.RAIN, crossfadeSeconds = 0.4f)
-        queuedRain.attachHairdryerSample(dummySample)
-        repeat(10) { queuedRain.renderPcm16(chunk) } // 1.0s，足够走完两段 0.4s 淡化
-        assertEquals(WhiteNoiseSound.RAIN, queuedRain.currentActiveSound)
-        assertFalse(queuedRain.isUsingHairdryerSample)
-        // 之后用户再切回吹风机时，直接命中实录样本
-        queuedRain.switchSound(WhiteNoiseSound.HAIRDRYER, crossfadeSeconds = 0.4f)
-        assertEquals(WhiteNoiseSound.HAIRDRYER, queuedRain.currentActiveSound)
-        assertTrue(queuedRain.isUsingHairdryerSample)
+        val phoneDbBySound = mutableMapOf<WhiteNoiseSound, Double>()
+        for (sound in WhiteNoiseSound.entries) {
+            val synth = WhiteNoiseSynthesizer(sr, sound, initialVolume = 0.45f, seedBase = 12_345L)
+            synth.startFadeIn(0.01f, fromZero = true)
+            synth.renderPcm16(warmup)
+            assertFalse(synth.renderPcm16(buf))
 
-        // 场景 3（P2 回归）：PINK -> HAIRDRYER 淡化中（无排队）样本到达 -> 淡化完成后自动升级实录
-        val midFadeUpgrade = WhiteNoiseSynthesizer(sr, WhiteNoiseSound.PINK, 0.7f, seedBase = 3L)
-        midFadeUpgrade.startFadeIn(0.05f, fromZero = true)
-        midFadeUpgrade.switchSound(WhiteNoiseSound.HAIRDRYER, crossfadeSeconds = 0.4f)
-        midFadeUpgrade.renderPcm16(chunk) // 走 100ms
-        assertFalse(midFadeUpgrade.isUsingHairdryerSample)
-        midFadeUpgrade.attachHairdryerSample(dummySample)
-        repeat(10) { midFadeUpgrade.renderPcm16(chunk) }
-        assertEquals(WhiteNoiseSound.HAIRDRYER, midFadeUpgrade.currentActiveSound)
-        assertTrue(midFadeUpgrade.isUsingHairdryerSample)
+            val hpf = newPhoneHpf()
+            var sumPhoneSq = 0.0
+            val wrms = DoubleArray(totalSamples / winSize)
+            var wSum = 0.0
+            var wi = 0
+            var wc = 0
+            for (s in buf) {
+                val ph = hpf(s / 32767.0)
+                sumPhoneSq += ph * ph
+                wSum += ph * ph
+                if (++wc == winSize) {
+                    wrms[wi++] = sqrt(wSum / winSize)
+                    wSum = 0.0
+                    wc = 0
+                }
+            }
+            val phoneDb = 20.0 * log10(sqrt(sumPhoneSq / totalSamples) + 1e-12)
+            phoneDbBySound[sound] = phoneDb
 
-        // 场景 4：PINK -> HAIRDRYER 淡化中样本到达、先排队 RAIN 又改回 HAIRDRYER -> 完成后仍升级实录
-        val flipBack = WhiteNoiseSynthesizer(sr, WhiteNoiseSound.PINK, 0.7f, seedBase = 4L)
-        flipBack.startFadeIn(0.05f, fromZero = true)
-        flipBack.switchSound(WhiteNoiseSound.HAIRDRYER, crossfadeSeconds = 0.4f)
-        flipBack.renderPcm16(chunk)
-        flipBack.attachHairdryerSample(dummySample)
-        flipBack.switchSound(WhiteNoiseSound.RAIN, crossfadeSeconds = 0.4f)
-        flipBack.switchSound(WhiteNoiseSound.HAIRDRYER, crossfadeSeconds = 0.4f)
-        repeat(10) { flipBack.renderPcm16(chunk) }
-        assertEquals(WhiteNoiseSound.HAIRDRYER, flipBack.currentActiveSound)
-        assertTrue(flipBack.isUsingHairdryerSample)
+            if (sound == WhiteNoiseSound.OCEAN) {
+                wrms.sort()
+                val p5 = wrms[(wrms.size * 0.05).toInt()]
+                val p95 = wrms[(wrms.size * 0.95).toInt()]
+                val swingDb = 20.0 * log10((p95 + 1e-12) / (p5 + 1e-12))
+                assertTrue("Ocean swing should stay calm (2.5..6.5 dB), got $swingDb", swingDb in 2.5..6.5)
+            }
+        }
+
+        val minDb = phoneDbBySound.values.min()
+        val maxDb = phoneDbBySound.values.max()
+        val spreadDb = maxDb - minDb
+        assertTrue("Phone-band loudness spread across 8 sounds too large (${spreadDb} dB): $phoneDbBySound", spreadDb <= 2.5)
     }
 
     @Test
