@@ -57,6 +57,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -223,6 +224,9 @@ internal fun DiaryDetailAndCommentSheet(
     activeMember: FamilyMember?,
     focusCommentInput: Boolean,
     photoStore: PhotoStore,
+    anchorRegistry: MediaAnchorRegistry? = null,
+    detailInstanceId: Long = 0L,
+    listState: LazyListState = rememberLazyListState(),
     onDismiss: () -> Unit,
     onEditDiary: () -> Unit,
     onPhotoClick: (Int) -> Unit,
@@ -379,6 +383,7 @@ internal fun DiaryDetailAndCommentSheet(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
             LazyColumn(
+                state = listState,
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
@@ -409,6 +414,9 @@ internal fun DiaryDetailAndCommentSheet(
                                 items = galleryItems,
                                 photoStore = photoStore,
                                 onMediaClick = onPhotoClick,
+                                anchorRegistry = anchorRegistry,
+                                anchorSource = ViewerSource.DETAIL_SHEET,
+                                sourceInstanceId = detailInstanceId,
                             )
                         }
                     }

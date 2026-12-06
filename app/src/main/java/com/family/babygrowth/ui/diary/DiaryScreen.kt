@@ -19,12 +19,15 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -73,6 +76,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
@@ -106,6 +110,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -117,6 +122,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -209,6 +215,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
+import kotlin.math.abs
 
 
 private data class DiaryJumpTarget(
@@ -256,6 +263,18 @@ fun DiaryScreen(
     var showIdentityPicker by remember { mutableStateOf(false) }
     var detailEntryId by remember(child.id) { mutableStateOf<Long?>(null) }
     var detailFocusCommentInput by remember(child.id) { mutableStateOf(false) }
+    var detailSheetInstanceId by remember(child.id) { androidx.compose.runtime.mutableLongStateOf(0L) }
+    val detailListState = remember(child.id, detailEntryId, detailSheetInstanceId) { LazyListState() }
+    val anchorRegistry = remember(child.id) { MediaAnchorRegistry() }
+    var scrollToTopJob by remember { mutableStateOf<Job?>(null) }
+
+    fun openDetailSheet(entryId: Long, focusComment: Boolean) {
+        if (detailEntryId != entryId) {
+            detailSheetInstanceId += 1L
+        }
+        detailEntryId = entryId
+        detailFocusCommentInput = focusComment
+    }
 
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 }) // 0=全部日记, 1=里程碑, 2=照片墙
     val selectedTab = pagerState.currentPage
@@ -273,18 +292,42 @@ fun DiaryScreen(
 
     var lastChildId by rememberSaveable { androidx.compose.runtime.mutableLongStateOf(child.id) }
     LaunchedEffect(child.id) {
+        scrollToTopJob?.cancel()
+        anchorRegistry.clearHiddenTarget()
         if (lastChildId != child.id) {
             lastChildId = child.id
             if (pagerState.currentPage != 0) pagerState.scrollToPage(0)
         }
     }
     LaunchedEffect(pagerState.currentPage) {
+        scrollToTopJob?.cancel()
         if (pagerState.currentPage == 2 && searchOpen) {
             searchQuery = ""
             searchOpen = false
             pendingSearchFocus = false
             keyboardController?.hide()
             focusManager.clearFocus()
+        }
+    }
+
+    fun triggerScrollToTop(tabIndex: Int) {
+        val targetState = when (tabIndex) {
+            1 -> milestoneListState
+            2 -> wallListState
+            else -> diaryListState
+        }
+        if (targetState.firstVisibleItemIndex == 0 && targetState.firstVisibleItemScrollOffset == 0) return
+        val jumpAnchor = if (tabIndex == 2) 8 else 4
+        scrollToTopJob?.cancel()
+        scrollToTopJob = scope.launch {
+            val anchor = MediaTransitionGeometry.computeJumpBeforeAnimateAnchor(
+                firstVisibleIndex = targetState.firstVisibleItemIndex,
+                jumpAnchorIndex = jumpAnchor,
+            )
+            if (anchor != null) {
+                targetState.scrollToItem(index = anchor, scrollOffset = 0)
+            }
+            targetState.animateScrollToItem(index = 0, scrollOffset = 0)
         }
     }
 
@@ -392,6 +435,36 @@ fun DiaryScreen(
     val sem = AppTheme.colors
     val diaryCfg = LocalConfiguration.current
     val diaryDensity = LocalDensity.current
+    val dockPaddingPx = with(diaryDensity) { dockPadding.toPx() }
+    SideEffect {
+        anchorRegistry.mainTabBottomOcclusionPx = dockPaddingPx
+    }
+    val scrollTopOffsetThresholdPx = with(diaryDensity) { 420.dp.roundToPx() }
+    val showScrollToTopButton by remember(selectedTab, diaryListState, milestoneListState, wallListState, scrollTopOffsetThresholdPx) {
+        derivedStateOf {
+            val activeState = when (selectedTab) {
+                1 -> milestoneListState
+                2 -> wallListState
+                else -> diaryListState
+            }
+            MediaTransitionGeometry.shouldShowScrollToTop(
+                firstVisibleIndex = activeState.firstVisibleItemIndex,
+                firstVisibleScrollOffsetPx = activeState.firstVisibleItemScrollOffset,
+                minIndexThreshold = if (selectedTab == 2) 3 else 1,
+                minOffsetPxThreshold = if (selectedTab == 2) Int.MAX_VALUE else scrollTopOffsetThresholdPx,
+            )
+        }
+    }
+    val cancelScrollToTopOnUserDrag = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y != 0f) {
+                    scrollToTopJob?.cancel()
+                }
+                return Offset.Zero
+            }
+        }
+    }
     val diaryWindowWidthDp = with(diaryDensity) {
         androidx.compose.ui.platform.LocalWindowInfo.current.containerSize.width.toDp().value
     }
@@ -528,14 +601,18 @@ fun DiaryScreen(
                     ),
                     selectedIndex = selectedTab,
                     onSelect = { idx ->
-                        if (idx == 2 && searchOpen) {
-                            searchQuery = ""
-                            searchOpen = false
-                            pendingSearchFocus = false
-                            keyboardController?.hide()
-                            focusManager.clearFocus()
+                        if (idx == pagerState.settledPage && !pagerState.isScrollInProgress) {
+                            triggerScrollToTop(idx)
+                        } else {
+                            if (idx == 2 && searchOpen) {
+                                searchQuery = ""
+                                searchOpen = false
+                                pendingSearchFocus = false
+                                keyboardController?.hide()
+                                focusManager.clearFocus()
+                            }
+                            scope.launch { pagerState.animateScrollToPage(idx) }
                         }
-                        scope.launch { pagerState.animateScrollToPage(idx) }
                     },
                     pagerProgress = { pagerState.currentPage + pagerState.currentPageOffsetFraction },
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
@@ -627,7 +704,9 @@ fun DiaryScreen(
                         bottom = 24.dp + dockPadding,
                     ),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .nestedScroll(cancelScrollToTopOnUserDrag),
                 ) {
                     if (wallLayout.rows.isEmpty()) {
                         item(key = "wall_empty") {
@@ -662,6 +741,13 @@ fun DiaryScreen(
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .aspectRatio(1f)
+                                                    .registerMediaAnchor(
+                                                        registry = anchorRegistry,
+                                                        source = ViewerSource.WALL,
+                                                        sourceInstanceId = 0L,
+                                                        identity = item.identity,
+                                                        cornerRadius = 12.dp,
+                                                    )
                                                     .clip(RoundedCornerShape(12.dp))
                                                     .then(
                                                         if (borderColor != Color.Transparent) {
@@ -673,10 +759,18 @@ fun DiaryScreen(
                                                     .clickable {
                                                         val idx = wallLayout.photos.indexOfFirst { it.identity == item.identity }
                                                         if (idx >= 0) {
+                                                            val openingAnchor = anchorRegistry.resolveAnchor(
+                                                                source = ViewerSource.WALL,
+                                                                sourceInstanceId = 0L,
+                                                                identity = item.identity,
+                                                                entryId = item.entryId,
+                                                            )
                                                             viewerSession = PhotoViewerSession(
                                                                 photos = wallLayout.photos,
                                                                 initialIndex = idx,
                                                                 source = ViewerSource.WALL,
+                                                                sourceInstanceId = 0L,
+                                                                openingAnchor = openingAnchor,
                                                             )
                                                         }
                                                     },
@@ -765,6 +859,7 @@ fun DiaryScreen(
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                     modifier = Modifier
                         .fillMaxSize()
+                        .nestedScroll(cancelScrollToTopOnUserDrag)
                         .then(if (searchOpen) Modifier.nestedScroll(hideKeyboardOnUserDrag) else Modifier),
                 ) {
                     if (!isMilestoneTab && showMemoriesCard) {
@@ -772,10 +867,7 @@ fun DiaryScreen(
                             DiaryMemoriesCard(
                                 memories = memories,
                                 photoStore = container.photoStore,
-                                onOpenMemory = { mem ->
-                                    detailEntryId = mem.entry.id
-                                    detailFocusCommentInput = false
-                                },
+                                onOpenMemory = { mem -> openDetailSheet(mem.entry.id, focusComment = false) },
                                 onDismiss = { dismissedMemoryEpochDay = today.toEpochDay() },
                             )
                         }
@@ -818,6 +910,7 @@ fun DiaryScreen(
                                 label = "card_highlight",
                             )
                             val entryComments = if (entry.syncId.isNotBlank()) commentsByDiarySyncId[entry.syncId].orEmpty() else emptyList()
+                            val cardSource = if (isMilestoneTab) ViewerSource.MILESTONE_CARD else ViewerSource.DIARY_CARD
                             DiaryCard(
                                 child = child,
                                 entry = entry,
@@ -827,24 +920,30 @@ fun DiaryScreen(
                                 searchQuery = searchQuery,
                                 photoStore = container.photoStore,
                                 highlightBorderColor = cardBorder,
-                                onClick = {
-                                    detailEntryId = entry.id
-                                    detailFocusCommentInput = false
-                                },
-                                onCommentClick = {
-                                    detailEntryId = entry.id
-                                    detailFocusCommentInput = true
-                                },
+                                anchorRegistry = anchorRegistry,
+                                anchorSource = cardSource,
+                                onClick = { openDetailSheet(entry.id, focusComment = false) },
+                                onCommentClick = { openDetailSheet(entry.id, focusComment = true) },
                                 onEdit = {
                                     editing = entry to photos
                                     showEditor = true
                                 },
                                 onPhotoClick = { photoIndex ->
                                     if (entryGallery.isNotEmpty()) {
+                                        val safeIdx = photoIndex.coerceIn(0, entryGallery.lastIndex)
+                                        val clicked = entryGallery[safeIdx]
+                                        val openingAnchor = anchorRegistry.resolveAnchor(
+                                            source = cardSource,
+                                            sourceInstanceId = 0L,
+                                            identity = clicked.identity,
+                                            entryId = clicked.entryId,
+                                        )
                                         viewerSession = PhotoViewerSession(
                                             photos = entryGallery,
-                                            initialIndex = photoIndex.coerceIn(0, entryGallery.lastIndex),
-                                            source = if (isMilestoneTab) ViewerSource.MILESTONE_CARD else ViewerSource.DIARY_CARD,
+                                            initialIndex = safeIdx,
+                                            source = cardSource,
+                                            sourceInstanceId = 0L,
+                                            openingAnchor = openingAnchor,
                                         )
                                     }
                                 },
@@ -857,7 +956,37 @@ fun DiaryScreen(
                 }
             }
         }
-    }
+        }
+
+        // 右下角悬浮「回到顶部」按钮：复用 LocalFloatingDockPadding 紧贴悬浮 Dock 上方，48dp 触控区
+        AnimatedVisibility(
+            visible = isLoaded && showScrollToTopButton && viewerSession == null && !showEditor && detailEntryId == null,
+            enter = fadeIn() + scaleIn(initialScale = 0.85f),
+            exit = fadeOut() + scaleOut(targetScale = 0.85f),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 18.dp, bottom = 14.dp + dockPadding),
+        ) {
+            Surface(
+                onClick = { triggerScrollToTop(selectedTab) },
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                shadowElevation = 6.dp,
+                border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+                modifier = Modifier
+                    .size(48.dp)
+                    .semantics { contentDescription = "回到顶部" },
+            ) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                    Icon(
+                        imageVector = Icons.Default.KeyboardArrowUp,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+            }
+        }
     }
 
     // 删除日记二次确认弹窗
@@ -907,8 +1036,7 @@ fun DiaryScreen(
             onOpenAchievedEntry = { achieved ->
                 showMilestoneGuide = false
                 if (entries.any { it.first.id == achieved.id }) {
-                    detailEntryId = achieved.id
-                    detailFocusCommentInput = false
+                    openDetailSheet(achieved.id, focusComment = false)
                 }
             },
         )
@@ -957,9 +1085,81 @@ fun DiaryScreen(
 
     viewerSession?.let { session ->
         val entriesById = remember(entries) { entries.associateBy { it.first.id } }
+
+        // 按来源在背景全黑时预先将目标行/卡片与目标缩略图滚动至无遮挡视口内，确保下拉露底或关闭飞回时目标缩略图已就位
+        suspend fun ensureSourceTargetMounted(targetIndex: Int): MediaAnchorSnapshot? {
+            val photo = session.photos.getOrNull(targetIndex) ?: return null
+            if (!anchorRegistry.isAnchorCurrentlyVisible(session.source, session.sourceInstanceId, photo.identity, photo.entryId)) {
+                val targetListState: LazyListState
+                val targetLazyIndex: Int?
+                when (session.source) {
+                    ViewerSource.WALL -> {
+                        val target = DiaryGalleryHelper.resolveWallReturnTarget(
+                            layout = wallLayout,
+                            snapshotGallery = session.photos,
+                            dismissedIndex = targetIndex,
+                        )
+                        targetListState = wallListState
+                        targetLazyIndex = target?.rowIndex
+                    }
+                    ViewerSource.DIARY_CARD -> {
+                        val idx = DiaryGalleryHelper.resolveEntryIndex(displayedDiaryEntries, photo.entryId, photo.entrySyncId)
+                        val headerOffset = if (showMemoriesCard) 1 else 0
+                        targetListState = diaryListState
+                        targetLazyIndex = idx?.let { it + headerOffset }
+                    }
+                    ViewerSource.MILESTONE_CARD -> {
+                        val idx = DiaryGalleryHelper.resolveEntryIndex(displayedMilestoneEntries, photo.entryId, photo.entrySyncId)
+                        val headerOffset = if (searchQuery.isBlank()) 1 else 0
+                        targetListState = milestoneListState
+                        targetLazyIndex = idx?.let { it + headerOffset }
+                    }
+                    ViewerSource.DETAIL_SHEET -> {
+                        targetListState = detailListState
+                        targetLazyIndex = 0
+                    }
+                }
+                if (targetLazyIndex != null) {
+                    var currentSnap = anchorRegistry.resolveAnchor(
+                        source = session.source,
+                        sourceInstanceId = session.sourceInstanceId,
+                        identity = photo.identity,
+                        entryId = photo.entryId,
+                    )
+                    if (currentSnap == null) {
+                        scrollListToTargetIfNeeded(targetListState, targetLazyIndex)
+                        withFrameNanos {}
+                        withFrameNanos {}
+                        currentSnap = anchorRegistry.resolveAnchor(
+                            source = session.source,
+                            sourceInstanceId = session.sourceInstanceId,
+                            identity = photo.identity,
+                            entryId = photo.entryId,
+                        )
+                    }
+                    // 超长手记卡片或详情页已挂载但具体某张缩略图被顶部栏/底部 Dock 裁剪：按真实像素差滚入完整无遮挡视口
+                    if (currentSnap != null && currentSnap.visibleRatio < 0.92f) {
+                        val deltaY = (currentSnap.screenTop + currentSnap.height / 2f) - currentSnap.desiredCenterScreenY
+                        if (deltaY.isFinite() && abs(deltaY) > 12f) {
+                            targetListState.scrollBy(deltaY)
+                            withFrameNanos {}
+                            withFrameNanos {}
+                        }
+                    }
+                }
+            }
+            return anchorRegistry.resolveAnchor(
+                source = session.source,
+                sourceInstanceId = session.sourceInstanceId,
+                identity = photo.identity,
+                entryId = photo.entryId,
+            )
+        }
+
         DiaryPhotoViewerDialog(
             session = session,
             photoStore = container.photoStore,
+            anchorRegistry = anchorRegistry,
             authorLabelForEntry = { entryId ->
                 val e = entriesById[entryId]?.first
                 if (e != null) {
@@ -973,16 +1173,24 @@ fun DiaryScreen(
                 val sid = entrySyncId.ifBlank { entriesById[entryId]?.first?.syncId.orEmpty() }
                 if (sid.isNotBlank()) commentsByDiarySyncId[sid].orEmpty().size else 0
             },
-            onOpenComments = { entryId ->
+            onSettledPageChanged = { settledIndex ->
+                ensureSourceTargetMounted(settledIndex)
+            },
+            onPrepareCloseAnchor = { closingIndex ->
+                ensureSourceTargetMounted(closingIndex)
+            },
+            onOpenComments = { entryId, focusInput ->
+                anchorRegistry.clearHiddenTarget()
                 if (detailEntryId == entryId) {
                     viewerSession = null
-                    detailFocusCommentInput = true
+                    detailFocusCommentInput = focusInput
                 } else if (entriesById.containsKey(entryId)) {
-                    detailEntryId = entryId
-                    detailFocusCommentInput = false
+                    viewerSession = null
+                    openDetailSheet(entryId, focusComment = focusInput)
                 }
             },
-            onDismiss = { dismissedIndex ->
+            onDismiss = { dismissedIndex, didMorphToAnchor ->
+                anchorRegistry.clearHiddenTarget()
                 viewerSession = null
                 when (session.source) {
                     ViewerSource.WALL -> {
@@ -992,9 +1200,13 @@ fun DiaryScreen(
                             dismissedIndex = dismissedIndex,
                         )
                         if (target != null) {
-                            scope.launch {
-                                scrollListToTargetIfNeeded(wallListState, target.rowIndex)
+                            if (didMorphToAnchor) {
                                 highlightedPhoto = target.highlightIdentity
+                            } else {
+                                scope.launch {
+                                    scrollListToTargetIfNeeded(wallListState, target.rowIndex)
+                                    highlightedPhoto = target.highlightIdentity
+                                }
                             }
                         }
                     }
@@ -1005,10 +1217,14 @@ fun DiaryScreen(
                             val idx = DiaryGalleryHelper.resolveEntryIndex(displayedDiaryEntries, photo.entryId, photo.entrySyncId)
                             if (idx != null) {
                                 val matchedEntryId = displayedDiaryEntries[idx].first.id
-                                val headerOffset = if (showMemoriesCard) 1 else 0
-                                scope.launch {
-                                    scrollListToTargetIfNeeded(diaryListState, idx + headerOffset)
+                                if (didMorphToAnchor) {
                                     highlightedEntryId = matchedEntryId
+                                } else {
+                                    val headerOffset = if (showMemoriesCard) 1 else 0
+                                    scope.launch {
+                                        scrollListToTargetIfNeeded(diaryListState, idx + headerOffset)
+                                        highlightedEntryId = matchedEntryId
+                                    }
                                 }
                             }
                         }
@@ -1020,18 +1236,25 @@ fun DiaryScreen(
                             val idx = DiaryGalleryHelper.resolveEntryIndex(displayedMilestoneEntries, photo.entryId, photo.entrySyncId)
                             if (idx != null) {
                                 val matchedEntryId = displayedMilestoneEntries[idx].first.id
-                                val headerOffset = if (searchQuery.isBlank()) 1 else 0
-                                scope.launch {
-                                    scrollListToTargetIfNeeded(milestoneListState, idx + headerOffset)
+                                if (didMorphToAnchor) {
                                     highlightedEntryId = matchedEntryId
+                                } else {
+                                    val headerOffset = if (searchQuery.isBlank()) 1 else 0
+                                    scope.launch {
+                                        scrollListToTargetIfNeeded(milestoneListState, idx + headerOffset)
+                                        highlightedEntryId = matchedEntryId
+                                    }
                                 }
                             }
                         }
                     }
+
+                    ViewerSource.DETAIL_SHEET -> Unit
                 }
             },
             onJumpToEntry = if (session.source == ViewerSource.WALL) {
                 { entryId, entrySyncId ->
+                    anchorRegistry.clearHiddenTarget()
                     viewerSession = null
                     searchQuery = ""
                     searchOpen = false
@@ -1065,6 +1288,9 @@ fun DiaryScreen(
                 activeMember = activeMember,
                 focusCommentInput = detailFocusCommentInput,
                 photoStore = container.photoStore,
+                anchorRegistry = anchorRegistry,
+                detailInstanceId = detailSheetInstanceId,
+                listState = detailListState,
                 onDismiss = {
                     detailEntryId = null
                     detailFocusCommentInput = false
@@ -1077,10 +1303,20 @@ fun DiaryScreen(
                 },
                 onPhotoClick = { idx ->
                     if (entryGallery.isNotEmpty() && viewerSession == null) {
+                        val safeIdx = idx.coerceIn(0, entryGallery.lastIndex)
+                        val clicked = entryGallery[safeIdx]
+                        val openingAnchor = anchorRegistry.resolveAnchor(
+                            source = ViewerSource.DETAIL_SHEET,
+                            sourceInstanceId = detailSheetInstanceId,
+                            identity = clicked.identity,
+                            entryId = clicked.entryId,
+                        )
                         viewerSession = PhotoViewerSession(
                             photos = entryGallery,
-                            initialIndex = idx.coerceIn(0, entryGallery.lastIndex),
-                            source = ViewerSource.DIARY_CARD,
+                            initialIndex = safeIdx,
+                            source = ViewerSource.DETAIL_SHEET,
+                            sourceInstanceId = detailSheetInstanceId,
+                            openingAnchor = openingAnchor,
                         )
                     }
                 },
@@ -1175,6 +1411,8 @@ private fun DiaryCard(
     searchQuery: String,
     photoStore: PhotoStore,
     highlightBorderColor: Color,
+    anchorRegistry: MediaAnchorRegistry? = null,
+    anchorSource: ViewerSource = ViewerSource.DIARY_CARD,
     onClick: () -> Unit,
     onCommentClick: () -> Unit,
     onEdit: () -> Unit,
@@ -1360,6 +1598,9 @@ private fun DiaryCard(
                         items = galleryItems,
                         photoStore = photoStore,
                         onMediaClick = onPhotoClick,
+                        anchorRegistry = anchorRegistry,
+                        anchorSource = anchorSource,
+                        sourceInstanceId = 0L,
                     )
                 }
 
@@ -1677,18 +1918,23 @@ internal fun DiaryMediaGrid(
     items: List<DiaryGalleryPhoto>,
     photoStore: PhotoStore,
     onMediaClick: (Int) -> Unit,
+    anchorRegistry: MediaAnchorRegistry? = null,
+    anchorSource: ViewerSource = ViewerSource.DIARY_CARD,
+    sourceInstanceId: Long = 0L,
 ) {
     if (items.isEmpty()) return
     when (items.size) {
         1 -> {
+            val single = items.first()
             DiaryMediaTile(
-                item = items.first(),
+                item = single,
                 photoStore = photoStore,
                 decodeWidth = 960,
                 decodeHeight = 600,
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 10f)
+                    .registerMediaAnchor(anchorRegistry, anchorSource, sourceInstanceId, single.identity, 16.dp)
                     .clip(RoundedCornerShape(16.dp)),
                 onClick = { onMediaClick(0) },
             )
@@ -1707,6 +1953,7 @@ internal fun DiaryMediaGrid(
                     modifier = Modifier
                         .weight(1.45f)
                         .fillMaxSize()
+                        .registerMediaAnchor(anchorRegistry, anchorSource, sourceInstanceId, items[0].identity, 14.dp)
                         .clip(RoundedCornerShape(14.dp)),
                     onClick = { onMediaClick(0) },
                 )
@@ -1718,6 +1965,7 @@ internal fun DiaryMediaGrid(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxSize()
+                        .registerMediaAnchor(anchorRegistry, anchorSource, sourceInstanceId, items[1].identity, 14.dp)
                         .clip(RoundedCornerShape(14.dp)),
                     onClick = { onMediaClick(1) },
                 )
@@ -1744,6 +1992,7 @@ internal fun DiaryMediaGrid(
                                 modifier = Modifier
                                     .weight(1f)
                                     .aspectRatio(1f)
+                                    .registerMediaAnchor(anchorRegistry, anchorSource, sourceInstanceId, item.identity, 12.dp)
                                     .clip(RoundedCornerShape(12.dp)),
                                 onClick = { onMediaClick(idx) },
                             )
@@ -1776,6 +2025,14 @@ internal fun DiaryMediaGrid(
                                 modifier = Modifier
                                     .weight(1f)
                                     .aspectRatio(1f)
+                                    .registerMediaAnchor(
+                                        registry = anchorRegistry,
+                                        source = anchorSource,
+                                        sourceInstanceId = sourceInstanceId,
+                                        identity = item.identity,
+                                        cornerRadius = 10.dp,
+                                        isOverflowSlot = isLastOverflow,
+                                    )
                                     .clip(RoundedCornerShape(10.dp)),
                                 onClick = { onMediaClick(idx) },
                                 overflowCount = if (isLastOverflow) extraCount else 0,

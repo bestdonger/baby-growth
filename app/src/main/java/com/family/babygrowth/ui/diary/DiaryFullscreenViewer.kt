@@ -1,8 +1,11 @@
 package com.family.babygrowth.ui.diary
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
+import androidx.exifinterface.media.ExifInterface
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -17,12 +20,20 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
@@ -36,6 +47,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.exclude
@@ -46,12 +58,15 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
@@ -104,6 +119,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -111,12 +127,15 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -128,20 +147,28 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -158,7 +185,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -202,7 +231,9 @@ import com.family.babygrowth.ui.components.JournalIcons
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.components.rememberCurrentDate
 import com.family.babygrowth.ui.theme.AppTheme
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -213,39 +244,250 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
+import kotlin.math.abs
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 
-internal enum class ViewerSource {
-    WALL,
-    DIARY_CARD,
-    MILESTONE_CARD,
+private enum class ViewerPhase {
+    ENTERING,
+    OPEN,
+    EXITING,
 }
 
-internal data class PhotoViewerSession(
-    val photos: List<DiaryGalleryPhoto>,
-    val initialIndex: Int,
-    val source: ViewerSource,
+private data class ActiveTransitionSpec(
+    val item: DiaryGalleryPhoto,
+    val thumbnailLocalRect: RectF,
+    val thumbnailCornerPx: Float,
+    val expandedLocalRect: RectF,
+    val expandedCornerPx: Float,
+    val contentAspectRatio: Float,
+    val cachedPainter: Painter? = null,
+    val capturedVideoFrame: Bitmap? = null,
+    val fadeIntoOverflowSlot: Boolean = false,
 )
 
+private data class FallbackExitSpec(
+    val startDragX: Float = 0f,
+    val startDragY: Float = 0f,
+    val startScale: Float = 1f,
+    val startCornerPx: Float = 0f,
+    val startBackdropAlpha: Float = 1f,
+    val capturedVideoFrame: Bitmap? = null,
+)
 
 @Composable
 internal fun DiaryPhotoViewerDialog(
     session: PhotoViewerSession,
     photoStore: PhotoStore,
+    anchorRegistry: MediaAnchorRegistry? = null,
     authorLabelForEntry: (Long) -> String = { "" },
     commentCountForEntry: (Long, String) -> Int = { _, _ -> 0 },
-    onOpenComments: ((Long) -> Unit)? = null,
-    onDismiss: (Int) -> Unit,
+    onSettledPageChanged: (suspend (Int) -> Unit)? = null,
+    onPrepareCloseAnchor: (suspend (Int) -> MediaAnchorSnapshot?)? = null,
+    onOpenComments: ((entryId: Long, focusInput: Boolean) -> Unit)? = null,
+    onDismiss: (dismissedIndex: Int, didMorphToAnchor: Boolean) -> Unit,
     onJumpToEntry: ((Long, String) -> Unit)? = null,
 ) {
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val viewConfig = LocalViewConfiguration.current
+    val latestOnSettledPageChanged by rememberUpdatedState(onSettledPageChanged)
+    val latestOnPrepareCloseAnchor by rememberUpdatedState(onPrepareCloseAnchor)
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+
     val initialPage = session.initialIndex.coerceIn(0, (session.photos.size - 1).coerceAtLeast(0))
     val pagerState = rememberPagerState(initialPage = initialPage) { session.photos.size }
     var activePageZoomed by remember { mutableStateOf(false) }
+    val realtimeScaleRef = remember { floatArrayOf(1f) }
+    val realtimeOffsetRef = remember { arrayOf(Offset.Zero) }
     var showOverlay by remember { mutableStateOf(true) }
     val videoBridge = remember { ActiveVideoControlBridge() }
 
+    var phase by remember(session) { mutableStateOf(ViewerPhase.ENTERING) }
+    var closeCommitted by remember(session) { mutableStateOf(false) }
+    var entryJob by remember(session) { mutableStateOf<Job?>(null) }
+    var preScrollJob by remember(session) { mutableStateOf<Job?>(null) }
+    var reboundJob by remember(session) { mutableStateOf<Job?>(null) }
+
+    val transitionProgress = remember(session) { Animatable(0f) }
+    val fallbackExitAlpha = remember(session) { Animatable(1f) }
+    var activeTransition by remember(session) { mutableStateOf<ActiveTransitionSpec?>(null) }
+    var fallbackExitSpec by remember(session) { mutableStateOf<FallbackExitSpec?>(null) }
+    var transitionBackdropStartAlpha by remember(session) { mutableFloatStateOf(1f) }
+
+    var isDraggingDown by remember(session) { mutableStateOf(false) }
+    var dragGeneration by remember(session) { mutableIntStateOf(0) }
+    var liveDragOffsetX by remember(session) { mutableFloatStateOf(0f) }
+    var liveDragOffsetY by remember(session) { mutableFloatStateOf(0f) }
+
+    var viewerRootCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+    val pageAspectRatios = remember(session) { mutableStateMapOf<PhotoIdentity, Float>() }
+    // 仅保留当前页 1 张 Painter 引用，避免在照片墙大图会话中连续翻页累积位图内存
+    var currentPagePainter by remember(session) { mutableStateOf<Pair<PhotoIdentity, Painter>?>(null) }
+    var entryOverlayImageReady by remember(session) { mutableStateOf(false) }
+
+    val dragCornerMaxPx = with(density) { 14.dp.toPx() }
+    val dismissDistancePx = with(density) { 110.dp.toPx() }
+    val dismissVelocityPx = with(density) { 800.dp.toPx() }
+
     LaunchedEffect(pagerState.currentPage) {
         activePageZoomed = false
+        realtimeScaleRef[0] = 1f
+        realtimeOffsetRef[0] = Offset.Zero
+        val activeId = session.photos.getOrNull(pagerState.currentPage)?.identity
+        if (currentPagePainter?.first != activeId) {
+            currentPagePainter = null
+        }
+    }
+
+    fun screenAnchorToLocalRect(anchor: MediaAnchorSnapshot): RectF? {
+        val root = viewerRootCoords?.takeIf { it.isAttached } ?: return null
+        return runCatching {
+            val tl = root.screenToLocal(Offset(anchor.screenLeft, anchor.screenTop))
+            val br = root.screenToLocal(Offset(anchor.screenLeft + anchor.width, anchor.screenTop + anchor.height))
+            val w = abs(br.x - tl.x)
+            val h = abs(br.y - tl.y)
+            if (w <= 4f || h <= 4f || !tl.x.isFinite() || !tl.y.isFinite()) null
+            else RectF(min(tl.x, br.x), min(tl.y, br.y), w, h)
+        }.getOrNull()
+    }
+
+    suspend fun probeImageAspectRatio(item: DiaryGalleryPhoto): Float? = withContext(Dispatchers.IO) {
+        val file = item.path.takeIf { it.isNotBlank() }
+            ?.let { photoStore.fileOfOrNull(it) }
+            ?.takeIf { it.exists() && it.isFile }
+            ?: return@withContext null
+        runCatching {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+            var w = opts.outWidth
+            var h = opts.outHeight
+            if (w <= 0 || h <= 0) return@runCatching null
+            val orientation = runCatching {
+                ExifInterface(file.absolutePath).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+            if (orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+                orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+                orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+                orientation == ExifInterface.ORIENTATION_TRANSVERSE
+            ) {
+                val tmp = w; w = h; h = tmp
+            }
+            (w.toFloat() / h.toFloat()).takeIf { it.isFinite() && it > 0.01f }
+        }.getOrNull()
+    }
+
+    suspend fun resolveContentAspectRatio(item: DiaryGalleryPhoto, fallbackRect: RectF?): Float {
+        val known = pageAspectRatios[item.identity]
+        if (known != null && known.isFinite() && known > 0.01f) return known
+        val probed = probeImageAspectRatio(item)
+        if (probed != null) {
+            pageAspectRatios[item.identity] = probed
+            return probed
+        }
+        if (fallbackRect != null && fallbackRect.width > 0f && fallbackRect.height > 0f) {
+            return (fallbackRect.width / fallbackRect.height).coerceIn(0.02f, 50f)
+        }
+        return 0.75f
+    }
+
+    // 1. 开场动画：等浏览器根节点完成首帧布局后，从来源缩略图平滑展开到全屏（无锚点则轻淡入）
+    LaunchedEffect(session) {
+        entryJob = coroutineContext[Job]
+        try {
+            val firstItem = session.photos.getOrNull(initialPage)
+            var waitFrames = 0
+            while ((viewportSize.width <= 0 || viewerRootCoords == null) && waitFrames < 6) {
+                withFrameNanos {}
+                waitFrames++
+            }
+            if (!isActive || closeCommitted) return@LaunchedEffect
+            val anchor = session.openingAnchor?.takeIf { it.isUsableForTransition }
+            val localThumb = anchor?.let(::screenAnchorToLocalRect)
+            if (firstItem != null && anchor != null && localThumb != null && viewportSize.width > 0 && viewportSize.height > 0) {
+                val aspect = resolveContentAspectRatio(firstItem, localThumb)
+                if (!isActive || closeCommitted) return@LaunchedEffect
+                val fitRect = MediaTransitionGeometry.computeFitRect(
+                    viewportWidth = viewportSize.width.toFloat(),
+                    viewportHeight = viewportSize.height.toFloat(),
+                    contentAspectRatio = aspect,
+                )
+                val entryCachedPainter = currentPagePainter?.takeIf { it.first == firstItem.identity }?.second
+                entryOverlayImageReady = entryCachedPainter != null
+                activeTransition = ActiveTransitionSpec(
+                    item = firstItem,
+                    thumbnailLocalRect = localThumb,
+                    thumbnailCornerPx = anchor.cornerRadiusPx,
+                    expandedLocalRect = fitRect,
+                    expandedCornerPx = 0f,
+                    contentAspectRatio = aspect,
+                    cachedPainter = entryCachedPainter,
+                    fadeIntoOverflowSlot = anchor.isOverflowFallback,
+                )
+                transitionBackdropStartAlpha = 1f
+                transitionProgress.snapTo(0f)
+                transitionProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = spring(
+                        dampingRatio = 0.88f,
+                        stiffness = 520f,
+                    ),
+                )
+            } else {
+                transitionProgress.snapTo(0f)
+                transitionProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+                )
+            }
+            if (isActive && !closeCommitted && phase == ViewerPhase.ENTERING) {
+                phase = ViewerPhase.OPEN
+            }
+        } finally {
+            if (!closeCommitted) {
+                activeTransition = null
+                anchorRegistry?.clearHiddenTarget()
+            }
+        }
+    }
+
+    // 仅在开场过渡层图像真正解码就绪后隐藏来源缩略图，避免冷缓存开场出现空白洞
+    LaunchedEffect(phase, activeTransition, entryOverlayImageReady, closeCommitted) {
+        val spec = activeTransition
+        if (phase == ViewerPhase.ENTERING && !closeCommitted && spec != null && !spec.fadeIntoOverflowSlot && entryOverlayImageReady) {
+            anchorRegistry?.setHiddenTarget(
+                source = session.source,
+                sourceInstanceId = session.sourceInstanceId,
+                identity = spec.item.identity,
+                entryId = spec.item.entryId,
+                useOverflowSlot = false,
+            )
+        }
+    }
+
+    // 2. 后台静默预滚：联合监听就绪态、翻页态与落定页，确保首次进入及每次翻页都能提前定位来源列表
+    LaunchedEffect(session, pagerState) {
+        snapshotFlow {
+            Triple(
+                phase == ViewerPhase.OPEN && !isDraggingDown && !closeCommitted,
+                pagerState.isScrollInProgress,
+                pagerState.settledPage,
+            )
+        }
+            .distinctUntilChanged()
+            .collect { (ready, scrolling, settled) ->
+                if (ready && !scrolling) {
+                    preScrollJob?.cancel()
+                    preScrollJob = launch {
+                        latestOnSettledPageChanged?.invoke(settled)
+                    }
+                }
+            }
     }
 
     val currentItem = session.photos.getOrNull(pagerState.currentPage)
@@ -254,8 +496,8 @@ internal fun DiaryPhotoViewerDialog(
         videoBridge.isPrepared
 
     // 播放中且未拖动进度条时，2.5 秒后自动隐藏顶部/底部控制栏，还给宝宝纯净全屏画面
-    LaunchedEffect(showOverlay, currentItem?.identity, videoBridge.isPlaying, videoBridge.isScrubbing, isCurrentVideoPlayable) {
-        if (showOverlay && isCurrentVideoPlayable && videoBridge.isPlaying && !videoBridge.isScrubbing) {
+    LaunchedEffect(showOverlay, currentItem?.identity, videoBridge.isPlaying, videoBridge.isScrubbing, isCurrentVideoPlayable, isDraggingDown, phase) {
+        if (phase == ViewerPhase.OPEN && !isDraggingDown && showOverlay && isCurrentVideoPlayable && videoBridge.isPlaying && !videoBridge.isScrubbing) {
             delay(2_500L)
             showOverlay = false
         }
@@ -266,14 +508,204 @@ internal fun DiaryPhotoViewerDialog(
         return page.coerceIn(0, (session.photos.size - 1).coerceAtLeast(0))
     }
 
+    // 3. 统一退场动画（顶部关闭按钮、系统返回键、下滑松手均汇入此处，单事务拥有者杜绝重入与状态错乱）
+    fun requestAnimatedClose(
+        fromDrag: Boolean,
+        startDragX: Float = 0f,
+        startDragY: Float = 0f,
+    ) {
+        if (closeCommitted || phase == ViewerPhase.EXITING) return
+        closeCommitted = true
+        val wasEntering = phase == ViewerPhase.ENTERING
+        val entrySnap = activeTransition
+        val entryProgress = transitionProgress.value.coerceIn(0f, 1f)
+        phase = ViewerPhase.EXITING
+        showOverlay = false
+
+        entryJob?.cancel()
+        preScrollJob?.cancel()
+        reboundJob?.cancel()
+
+        val closingIndex = resolveDismissIndex()
+        val closingItem = session.photos.getOrNull(closingIndex)
+
+        scope.launch {
+            var didMorphToAnchor = false
+            try {
+                // 若是视频，先抓取轻量当前静帧并立即暂停音频，保证缩回丝滑无杂音
+                val capturedFrame = if (closingItem?.isVideo == true && videoBridge.identity == closingItem.identity) {
+                    val bmp = runCatching { videoBridge.captureFrame?.invoke() }.getOrNull()
+                    videoBridge.pauseImmediately?.invoke()
+                    bmp
+                } else {
+                    null
+                }
+
+                // 若在开场半途点返回：已有开场过渡帧则从当前进度顺滑反向缩回；尚未显影则直接按当前透明进度收尾，绝不闪出全屏
+                if (wasEntering && !fromDrag) {
+                    if (entrySnap != null) {
+                        didMorphToAnchor = true
+                        if (!entrySnap.fadeIntoOverflowSlot && entryOverlayImageReady) {
+                            anchorRegistry?.setHiddenTarget(
+                                source = session.source,
+                                sourceInstanceId = session.sourceInstanceId,
+                                identity = entrySnap.item.identity,
+                                entryId = entrySnap.item.entryId,
+                                useOverflowSlot = false,
+                            )
+                        }
+                        activeTransition = entrySnap
+                        transitionBackdropStartAlpha = 1f
+                        transitionProgress.snapTo(entryProgress)
+                        transitionProgress.animateTo(
+                            targetValue = 0f,
+                            animationSpec = spring(dampingRatio = 0.90f, stiffness = 560f),
+                        )
+                    } else if (entryProgress > 0.02f) {
+                        fallbackExitSpec = FallbackExitSpec(startBackdropAlpha = 1f)
+                        fallbackExitAlpha.snapTo(entryProgress)
+                        fallbackExitAlpha.animateTo(
+                            targetValue = 0f,
+                            animationSpec = tween(durationMillis = 120, easing = FastOutSlowInEasing),
+                        )
+                    }
+                } else {
+                    // 下拉已露底时冻结背景列表不再跳滚；点按钮/返回键（背景全黑）时先补滚确保目标缩略图就位
+                    val targetAnchor = if (closingItem != null) {
+                        if (!fromDrag && latestOnPrepareCloseAnchor != null) {
+                            latestOnPrepareCloseAnchor?.invoke(closingIndex)
+                        } else {
+                            anchorRegistry?.resolveAnchor(
+                                source = session.source,
+                                sourceInstanceId = session.sourceInstanceId,
+                                identity = closingItem.identity,
+                                entryId = closingItem.entryId,
+                            )
+                        }
+                    } else {
+                        null
+                    }
+
+                    val localThumb = targetAnchor?.takeIf { it.isUsableForTransition }?.let(::screenAnchorToLocalRect)
+                    val vw = viewportSize.width.toFloat()
+                    val vh = viewportSize.height.toFloat()
+
+                    if (closingItem != null && targetAnchor != null && localThumb != null && vw > 0f && vh > 0f) {
+                        didMorphToAnchor = true
+                        val aspect = resolveContentAspectRatio(closingItem, localThumb)
+                        val fitRect = MediaTransitionGeometry.computeFitRect(vw, vh, aspect)
+                        val startRect: RectF
+                        val startCornerPx: Float
+                        val startBackdrop: Float
+                        if (fromDrag) {
+                            val visuals = MediaTransitionGeometry.computeDragVisuals(startDragY, vh)
+                            startRect = MediaTransitionGeometry.computeDraggedMediaRect(
+                                fitRect = fitRect,
+                                viewportWidth = vw,
+                                viewportHeight = vh,
+                                dragOffsetX = startDragX,
+                                dragOffsetY = startDragY,
+                                dragScale = visuals.scale,
+                            )
+                            startCornerPx = dragCornerMaxPx * visuals.cornerFraction
+                            startBackdrop = visuals.backdropAlpha
+                        } else if (realtimeScaleRef[0] > 1.01f) {
+                            // 放大浏览时按返回键：从当前缩放与平移真实位置顺滑飞回缩略图，绝不先闪回 1x
+                            startRect = MediaTransitionGeometry.computeDraggedMediaRect(
+                                fitRect = fitRect,
+                                viewportWidth = vw,
+                                viewportHeight = vh,
+                                dragOffsetX = realtimeOffsetRef[0].x,
+                                dragOffsetY = realtimeOffsetRef[0].y,
+                                dragScale = realtimeScaleRef[0],
+                            )
+                            startCornerPx = 0f
+                            startBackdrop = 1f
+                        } else {
+                            startRect = fitRect
+                            startCornerPx = 0f
+                            startBackdrop = 1f
+                        }
+
+                        // +N 溢出回落（第10+张图）时保持真实 +N 瓦片可见，让来图在上方缩入淡出，避免空洞闪切
+                        if (targetAnchor.isOverflowFallback) {
+                            anchorRegistry?.clearHiddenTarget()
+                        } else {
+                            anchorRegistry?.setHiddenTarget(
+                                source = session.source,
+                                sourceInstanceId = session.sourceInstanceId,
+                                identity = closingItem.identity,
+                                entryId = closingItem.entryId,
+                                useOverflowSlot = false,
+                            )
+                        }
+                        transitionBackdropStartAlpha = startBackdrop
+                        activeTransition = ActiveTransitionSpec(
+                            item = closingItem,
+                            thumbnailLocalRect = localThumb,
+                            thumbnailCornerPx = targetAnchor.cornerRadiusPx,
+                            expandedLocalRect = startRect,
+                            expandedCornerPx = startCornerPx,
+                            contentAspectRatio = aspect,
+                            cachedPainter = currentPagePainter?.takeIf { it.first == closingItem.identity }?.second,
+                            capturedVideoFrame = capturedFrame,
+                            fadeIntoOverflowSlot = targetAnchor.isOverflowFallback,
+                        )
+                        isDraggingDown = false
+                        liveDragOffsetX = 0f
+                        liveDragOffsetY = 0f
+                        transitionProgress.snapTo(1f)
+                        transitionProgress.animateTo(
+                            targetValue = 0f,
+                            animationSpec = spring(
+                                dampingRatio = 0.90f,
+                                stiffness = 560f,
+                            ),
+                        )
+                    } else {
+                        // 目标被删除或已离屏：保留当前拖拽姿态/视频静帧就地缩放淡出，绝不跳回居中黑屏或闪回封面
+                        val dragVisuals = if (fromDrag && vh > 0f) {
+                            MediaTransitionGeometry.computeDragVisuals(startDragY, vh)
+                        } else {
+                            DragDismissVisuals(scale = 1f, backdropAlpha = 1f, cornerFraction = 0f)
+                        }
+                        fallbackExitSpec = FallbackExitSpec(
+                            startDragX = if (fromDrag) startDragX else 0f,
+                            startDragY = if (fromDrag) startDragY else 0f,
+                            startScale = dragVisuals.scale,
+                            startCornerPx = dragCornerMaxPx * dragVisuals.cornerFraction,
+                            startBackdropAlpha = dragVisuals.backdropAlpha,
+                            capturedVideoFrame = capturedFrame,
+                        )
+                        isDraggingDown = false
+                        liveDragOffsetX = 0f
+                        liveDragOffsetY = 0f
+                        fallbackExitAlpha.snapTo(1f)
+                        fallbackExitAlpha.animateTo(
+                            targetValue = 0f,
+                            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                        )
+                    }
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    activeTransition = null
+                    fallbackExitSpec = null
+                    anchorRegistry?.clearHiddenTarget()
+                }
+            }
+            latestOnDismiss(closingIndex, didMorphToAnchor)
+        }
+    }
+
     Dialog(
-        onDismissRequest = { onDismiss(resolveDismissIndex()) },
+        onDismissRequest = { requestAnimatedClose(fromDrag = false) },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false,
         ),
     ) {
-        // 确保弹窗自身窗口真正边到边全黑覆盖（含底部导航手势条与刘海区），彻底杜绝底部透出白条日记内容
+        // 透明边到边窗口 + 清除系统 dim 与弹窗动画，由 Compose 绘制唯一背景遮罩，下滑时实时透出下方列表
         val dialogView = LocalView.current
         DisposableEffect(dialogView) {
             val window = (dialogView.parent as? DialogWindowProvider)?.window
@@ -283,54 +715,342 @@ internal fun DiaryPhotoViewerDialog(
                     WindowManager.LayoutParams.MATCH_PARENT,
                     WindowManager.LayoutParams.MATCH_PARENT,
                 )
-                window.setBackgroundDrawableResource(android.R.color.black)
+                window.setBackgroundDrawableResource(android.R.color.transparent)
+                window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                window.setDimAmount(0f)
+                window.setWindowAnimations(0)
                 WindowCompat.getInsetsController(window, dialogView).apply {
                     isAppearanceLightStatusBars = false
                     isAppearanceLightNavigationBars = false
                 }
             }
-            onDispose {}
+            onDispose {
+                anchorRegistry?.clearHiddenTarget()
+            }
+        }
+
+        val currentDragVisuals = if (isDraggingDown && viewportSize.height > 0) {
+            MediaTransitionGeometry.computeDragVisuals(liveDragOffsetY, viewportSize.height.toFloat())
+        } else {
+            DragDismissVisuals(scale = 1f, backdropAlpha = 1f, cornerFraction = 0f)
+        }
+        val activeFallback = fallbackExitSpec
+        val effectiveBackdropAlpha = when {
+            activeTransition != null -> (transitionBackdropStartAlpha * transitionProgress.value).coerceIn(0f, 1f)
+            phase == ViewerPhase.ENTERING -> transitionProgress.value.coerceIn(0f, 1f)
+            phase == ViewerPhase.EXITING -> ((activeFallback?.startBackdropAlpha ?: 1f) * fallbackExitAlpha.value).coerceIn(0f, 1f)
+            isDraggingDown -> currentDragVisuals.backdropAlpha
+            else -> 1f
         }
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black),
+                .onGloballyPositioned { coords ->
+                    if (coords.isAttached) viewerRootCoords = coords
+                }
+                .onSizeChanged { viewportSize = it }
+                .background(Color.Black.copy(alpha = effectiveBackdropAlpha)),
         ) {
-            HorizontalPager(
-                state = pagerState,
-                userScrollEnabled = !activePageZoomed,
-                beyondViewportPageCount = 1,
-                modifier = Modifier.fillMaxSize(),
-            ) { page ->
-                val item = session.photos[page]
-                if (item.isVideo) {
-                    val isSettledActive = pagerState.settledPage == page && !pagerState.isScrollInProgress
-                    FullscreenVideoPlayerPage(
-                        item = item,
-                        photoStore = photoStore,
-                        isSettledActive = isSettledActive,
-                        videoBridge = videoBridge,
-                        onSingleTap = { showOverlay = !showOverlay },
+            val showPagerContent = activeTransition == null
+            val fallbackT = fallbackExitAlpha.value.coerceIn(0f, 1f)
+            val pagerLayerAlpha = when {
+                !showPagerContent -> 0f
+                phase == ViewerPhase.ENTERING -> transitionProgress.value.coerceIn(0f, 1f)
+                phase == ViewerPhase.EXITING -> fallbackT
+                else -> 1f
+            }
+            val pagerLayerScale = when {
+                phase == ViewerPhase.EXITING && activeTransition == null ->
+                    (activeFallback?.startScale ?: 1f) * MediaTransitionGeometry.lerp(0.84f, 1f, fallbackT)
+                isDraggingDown -> currentDragVisuals.scale
+                else -> 1f
+            }
+            val pagerTranslationX = when {
+                phase == ViewerPhase.EXITING && activeTransition == null -> activeFallback?.startDragX ?: 0f
+                isDraggingDown -> liveDragOffsetX
+                else -> 0f
+            }
+            val pagerTranslationY = when {
+                phase == ViewerPhase.EXITING && activeTransition == null -> activeFallback?.startDragY ?: 0f
+                isDraggingDown -> liveDragOffsetY
+                else -> 0f
+            }
+            val pagerCornerPx = when {
+                phase == ViewerPhase.EXITING && activeTransition == null -> activeFallback?.startCornerPx ?: 0f
+                isDraggingDown -> dragCornerMaxPx * currentDragVisuals.cornerFraction
+                else -> 0f
+            }
+
+            // 媒体主容器：仅包裹 Pager（顶部/底部 HUD 与视频进度条位于外层兄弟节点，触控绝不互抢）
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(session, dismissDistancePx, dismissVelocityPx) {
+                        // 单指 1x 下滑关闭手势仲裁（Initial 阶段主轴裁决）：斜向下拉可靠锁定退场，横向翻页/双指缩放零干扰
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            if (phase != ViewerPhase.OPEN ||
+                                closeCommitted ||
+                                realtimeScaleRef[0] > 1.01f ||
+                                pagerState.isScrollInProgress ||
+                                videoBridge.isScrubbing
+                            ) {
+                                return@awaitEachGesture
+                            }
+                            val pointerId = down.id
+                            val touchSlop = viewConfig.touchSlop
+                            var totalDx = 0f
+                            var totalDy = 0f
+                            var lockedVertical = false
+                            var aborted = false
+                            val velocityTracker = VelocityTracker()
+                            velocityTracker.addPosition(down.uptimeMillis, down.position)
+
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val activePointers = event.changes.count { it.pressed }
+                                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                if (!change.pressed) {
+                                    // 系统取消手势会以已消费的抬起事件送达，绝不可误提交关闭
+                                    if (change.isConsumed) aborted = true
+                                    break
+                                }
+                                if (activePointers > 1 ||
+                                    realtimeScaleRef[0] > 1.01f ||
+                                    videoBridge.isScrubbing ||
+                                    phase != ViewerPhase.OPEN ||
+                                    closeCommitted
+                                ) {
+                                    aborted = true
+                                    break
+                                }
+                                val delta = change.positionChange()
+                                totalDx += delta.x
+                                totalDy += delta.y
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+
+                                if (!lockedVertical) {
+                                    if (pagerState.isScrollInProgress) {
+                                        aborted = true
+                                        break
+                                    }
+                                    val absX = abs(totalDx)
+                                    val absY = abs(totalDy)
+                                    if (absX > touchSlop || absY > touchSlop) {
+                                        if (totalDy > touchSlop && totalDy > absX * 1.15f) {
+                                            lockedVertical = true
+                                            dragGeneration += 1
+                                            reboundJob?.cancel()
+                                            preScrollJob?.cancel()
+                                            isDraggingDown = true
+                                            liveDragOffsetX = totalDx
+                                            liveDragOffsetY = totalDy.coerceAtLeast(0f)
+                                            // 开始下拉即隐藏非溢出目标缩略图，透出下方列表时绝不出现双影
+                                            val draggingItem = session.photos.getOrNull(pagerState.currentPage)
+                                            if (draggingItem != null) {
+                                                val liveAnchor = anchorRegistry?.resolveAnchor(
+                                                    source = session.source,
+                                                    sourceInstanceId = session.sourceInstanceId,
+                                                    identity = draggingItem.identity,
+                                                    entryId = draggingItem.entryId,
+                                                )
+                                                if (liveAnchor != null && liveAnchor.isUsableForTransition && !liveAnchor.isOverflowFallback) {
+                                                    anchorRegistry.setHiddenTarget(
+                                                        source = session.source,
+                                                        sourceInstanceId = session.sourceInstanceId,
+                                                        identity = draggingItem.identity,
+                                                        entryId = draggingItem.entryId,
+                                                        useOverflowSlot = false,
+                                                    )
+                                                }
+                                            }
+                                            change.consume()
+                                        } else {
+                                            // 水平滑动或向上滑动：立即放手交给 HorizontalPager / 子组件
+                                            aborted = true
+                                            break
+                                        }
+                                    }
+                                } else {
+                                    change.consume()
+                                    liveDragOffsetX = totalDx
+                                    liveDragOffsetY = totalDy.coerceAtLeast(0f)
+                                }
+                            }
+
+                            if (lockedVertical) {
+                                val finalX = liveDragOffsetX
+                                val finalY = liveDragOffsetY
+                                val vy = if (aborted) 0f else velocityTracker.calculateVelocity().y
+                                if (!aborted && MediaTransitionGeometry.shouldCommitDragDismiss(
+                                        dragOffsetY = finalY,
+                                        velocityY = vy,
+                                        dismissDistancePx = dismissDistancePx,
+                                        dismissVelocityPxPerSec = dismissVelocityPx,
+                                    )
+                                ) {
+                                    requestAnimatedClose(
+                                        fromDrag = true,
+                                        startDragX = finalX,
+                                        startDragY = finalY,
+                                    )
+                                } else {
+                                    // 未达关闭阈值或手势被取消：带代数令牌的单一可取消弹性回弹，绝不会被后续新拖拽的取消竞争误清状态
+                                    val myGen = dragGeneration
+                                    reboundJob?.cancel()
+                                    reboundJob = scope.launch {
+                                        val anim = Animatable(1f)
+                                        try {
+                                            anim.animateTo(0f, spring(dampingRatio = 0.85f, stiffness = 500f)) {
+                                                if (myGen == dragGeneration) {
+                                                    liveDragOffsetX = finalX * value
+                                                    liveDragOffsetY = finalY * value
+                                                }
+                                            }
+                                        } finally {
+                                            if (myGen == dragGeneration && phase == ViewerPhase.OPEN && !closeCommitted) {
+                                                liveDragOffsetX = 0f
+                                                liveDragOffsetY = 0f
+                                                isDraggingDown = false
+                                                anchorRegistry?.clearHiddenTarget()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+            ) {
+                val fallbackVideoBmp = activeFallback?.capturedVideoFrame
+                if (phase == ViewerPhase.EXITING && activeTransition == null && fallbackVideoBmp != null && !fallbackVideoBmp.isRecycled) {
+                    Image(
+                        bitmap = fallbackVideoBmp.asImageBitmap(),
+                        contentDescription = currentItem?.caption,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                alpha = pagerLayerAlpha
+                                translationX = pagerTranslationX
+                                translationY = pagerTranslationY
+                                scaleX = pagerLayerScale
+                                scaleY = pagerLayerScale
+                                if (pagerCornerPx > 0.5f) {
+                                    clip = true
+                                    shape = RoundedCornerShape(pagerCornerPx)
+                                }
+                            },
                     )
                 } else {
-                    ZoomablePhotoPage(
-                        item = item,
-                        photoStore = photoStore,
-                        isCurrentPage = pagerState.currentPage == page,
-                        onZoomedChanged = { zoomed ->
-                            if (pagerState.currentPage == page) {
-                                activePageZoomed = zoomed
-                            }
-                        },
-                        onSingleTap = { showOverlay = !showOverlay },
-                    )
+                    HorizontalPager(
+                        state = pagerState,
+                        userScrollEnabled = phase == ViewerPhase.OPEN && !activePageZoomed && !isDraggingDown,
+                        beyondViewportPageCount = 1,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                alpha = pagerLayerAlpha
+                                translationX = pagerTranslationX
+                                translationY = pagerTranslationY
+                                scaleX = pagerLayerScale
+                                scaleY = pagerLayerScale
+                                if (pagerCornerPx > 0.5f) {
+                                    clip = true
+                                    shape = RoundedCornerShape(pagerCornerPx)
+                                }
+                            },
+                    ) { page ->
+                        val item = session.photos[page]
+                        if (item.isVideo) {
+                            val isSettledActive = phase == ViewerPhase.OPEN &&
+                                pagerState.settledPage == page &&
+                                !pagerState.isScrollInProgress
+                            FullscreenVideoPlayerPage(
+                                item = item,
+                                photoStore = photoStore,
+                                isSettledActive = isSettledActive,
+                                videoBridge = videoBridge,
+                                onAspectRatioKnown = { ratio ->
+                                    if (ratio.isFinite() && ratio > 0.01f) {
+                                        pageAspectRatios[item.identity] = ratio
+                                    }
+                                },
+                                onSingleTap = {
+                                    if (phase == ViewerPhase.OPEN && !isDraggingDown) {
+                                        showOverlay = !showOverlay
+                                    }
+                                },
+                            )
+                        } else {
+                            ZoomablePhotoPage(
+                                item = item,
+                                photoStore = photoStore,
+                                isCurrentPage = pagerState.currentPage == page,
+                                onZoomedChanged = { zoomed ->
+                                    if (pagerState.currentPage == page) {
+                                        activePageZoomed = zoomed
+                                    }
+                                },
+                                onRealtimeTransformChanged = { liveScale, liveOffset ->
+                                    if (pagerState.currentPage == page) {
+                                        realtimeScaleRef[0] = liveScale
+                                        realtimeOffsetRef[0] = liveOffset
+                                    }
+                                },
+                                onIntrinsicAspectRatio = { ratio ->
+                                    if (ratio.isFinite() && ratio > 0.01f) {
+                                        pageAspectRatios[item.identity] = ratio
+                                    }
+                                },
+                                onBasePainterReady = { painter ->
+                                    if (pagerState.currentPage == page) {
+                                        currentPagePainter = item.identity to painter
+                                    }
+                                },
+                                onSingleTap = {
+                                    if (phase == ViewerPhase.OPEN && !isDraggingDown) {
+                                        showOverlay = !showOverlay
+                                    }
+                                },
+                            )
+                        }
+                    }
                 }
             }
 
+            // 开场展开 / 退场飞回专属过渡层（Crop <-> Fit 裁剪框与等比内容分离插值，强制 LTR 绝对定位防 RTL 镜像）
+            activeTransition?.let { spec ->
+                val progress = transitionProgress.value.coerceIn(0f, 1f)
+                val frame = MediaTransitionGeometry.computeTransitionFrame(
+                    thumbnailRect = spec.thumbnailLocalRect,
+                    thumbnailCornerPx = spec.thumbnailCornerPx,
+                    expandedRect = spec.expandedLocalRect,
+                    expandedCornerPx = spec.expandedCornerPx,
+                    contentAspectRatio = spec.contentAspectRatio,
+                    progress = progress,
+                )
+                val overflowAlpha = if (spec.fadeIntoOverflowSlot && progress < 0.35f) {
+                    (progress / 0.35f).coerceIn(0f, 1f)
+                } else {
+                    1f
+                }
+                TransitionMediaOverlay(
+                    item = spec.item,
+                    photoStore = photoStore,
+                    frame = frame,
+                    cachedPainter = spec.cachedPainter,
+                    capturedVideoFrame = spec.capturedVideoFrame,
+                    contentAlpha = overflowAlpha,
+                    onImageReady = { entryOverlayImageReady = true },
+                )
+            }
+
+            val hudVisible = phase == ViewerPhase.OPEN && !isDraggingDown && showOverlay
+
             // 顶部信息栏：柔和渐变遮罩 + 页码 + 关闭按钮
             AnimatedVisibility(
-                visible = showOverlay,
+                visible = hudVisible,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier.align(Alignment.TopCenter),
@@ -359,7 +1079,7 @@ internal fun DiaryPhotoViewerDialog(
                         color = Color.White,
                         fontWeight = FontWeight.Medium,
                     )
-                    IconButton(onClick = { onDismiss(resolveDismissIndex()) }) {
+                    IconButton(onClick = { requestAnimatedClose(fromDrag = false) }) {
                         Icon(Icons.Default.Close, contentDescription = "关闭大图", tint = Color.White)
                     }
                 }
@@ -383,7 +1103,7 @@ internal fun DiaryPhotoViewerDialog(
             val hasMetaOrActions = currentItem != null &&
                 (currentItem.caption.isNotBlank() || currentAuthor.isNotBlank() || onOpenComments != null || onJumpToEntry != null)
             AnimatedVisibility(
-                visible = showOverlay && (isCurrentVideoPlayable || hasMetaOrActions),
+                visible = hudVisible && (isCurrentVideoPlayable || hasMetaOrActions),
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier.align(Alignment.BottomCenter),
@@ -393,7 +1113,7 @@ internal fun DiaryPhotoViewerDialog(
                     if (onOpenComments != null && currentItem != null) {
                         val commentActionLabel = if (currentCommentCount > 0) "查看 $currentCommentCount 条评论" else "写评论"
                         Surface(
-                            onClick = { onOpenComments(currentItem.entryId) },
+                            onClick = { onOpenComments(currentItem.entryId, currentCommentCount == 0) },
                             shape = RoundedCornerShape(999.dp),
                             color = Color.White.copy(alpha = 0.18f),
                             modifier = Modifier
@@ -609,11 +1329,93 @@ internal fun DiaryPhotoViewerDialog(
 }
 
 @Composable
+private fun TransitionMediaOverlay(
+    item: DiaryGalleryPhoto,
+    photoStore: PhotoStore,
+    frame: TransitionFrame,
+    cachedPainter: Painter?,
+    capturedVideoFrame: Bitmap?,
+    contentAlpha: Float,
+    onImageReady: () -> Unit = {},
+) {
+    val density = LocalDensity.current
+    val mediaFile = remember(item.path) {
+        item.path.takeIf { it.isNotBlank() }?.let { photoStore.fileOfOrNull(it) }?.takeIf { it.exists() && it.isFile }
+    }
+    val clipWidthDp = with(density) { frame.clipRect.width.toDp() }
+    val clipHeightDp = with(density) { frame.clipRect.height.toDp() }
+    val contentWidthDp = with(density) { frame.contentWidth.toDp() }
+    val contentHeightDp = with(density) { frame.contentHeight.toDp() }
+    val cornerDp = with(density) { frame.cornerRadiusPx.coerceAtLeast(0f).toDp() }
+
+    LaunchedEffect(item.identity, cachedPainter, capturedVideoFrame, mediaFile) {
+        if ((capturedVideoFrame != null && !capturedVideoFrame.isRecycled) || cachedPainter != null || mediaFile == null) {
+            onImageReady()
+        }
+    }
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .wrapContentSize(align = Alignment.TopStart, unbounded = true),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .absoluteOffset {
+                        IntOffset(
+                            x = frame.clipRect.left.roundToInt(),
+                            y = frame.clipRect.top.roundToInt(),
+                        )
+                    }
+                    .size(clipWidthDp, clipHeightDp)
+                    .graphicsLayer { alpha = contentAlpha }
+                    .clip(RoundedCornerShape(cornerDp)),
+            ) {
+                if (capturedVideoFrame != null && !capturedVideoFrame.isRecycled) {
+                    Image(
+                        bitmap = capturedVideoFrame.asImageBitmap(),
+                        contentDescription = item.caption,
+                        contentScale = ContentScale.FillBounds,
+                        modifier = Modifier.requiredSize(contentWidthDp, contentHeightDp),
+                    )
+                } else if (cachedPainter != null) {
+                    Image(
+                        painter = cachedPainter,
+                        contentDescription = item.caption,
+                        contentScale = ContentScale.FillBounds,
+                        modifier = Modifier.requiredSize(contentWidthDp, contentHeightDp),
+                    )
+                } else if (mediaFile != null) {
+                    AsyncImage(
+                        model = mediaFile,
+                        contentDescription = item.caption,
+                        contentScale = ContentScale.FillBounds,
+                        onSuccess = { onImageReady() },
+                        modifier = Modifier.requiredSize(contentWidthDp, contentHeightDp),
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xFF1F242D)),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ZoomablePhotoPage(
     item: DiaryGalleryPhoto,
     photoStore: PhotoStore,
     isCurrentPage: Boolean,
     onZoomedChanged: (Boolean) -> Unit,
+    onRealtimeTransformChanged: (Float, Offset) -> Unit,
+    onIntrinsicAspectRatio: (Float) -> Unit,
+    onBasePainterReady: (Painter) -> Unit,
     onSingleTap: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -683,6 +1485,12 @@ private fun ZoomablePhotoPage(
         }
     }
 
+    LaunchedEffect(isCurrentPage, basePainter) {
+        if (isCurrentPage) {
+            basePainter?.let(onBasePainterReady)
+        }
+    }
+
     val transformableState = rememberTransformableState { centroid, zoomChange, panChange, _ ->
         if (file == null || loadFailed) return@rememberTransformableState
         val prevScale = scale
@@ -698,6 +1506,7 @@ private fun ZoomablePhotoPage(
         }
         scale = nextScale
         offset = nextOffset
+        onRealtimeTransformChanged(nextScale, nextOffset)
     }
 
     // 仅在捏合手势结束后将微小残余缩放吸附回 1f，避免慢速双指捏合被逐帧清零
@@ -705,6 +1514,7 @@ private fun ZoomablePhotoPage(
         if (!transformableState.isTransformInProgress && scale < 1.03f && scale != 1f) {
             scale = 1f
             offset = Offset.Zero
+            onRealtimeTransformChanged(1f, Offset.Zero)
         }
     }
 
@@ -730,12 +1540,15 @@ private fun ZoomablePhotoPage(
                         if (scale > 1.01f) {
                             scale = 1f
                             offset = Offset.Zero
+                            onRealtimeTransformChanged(1f, Offset.Zero)
                         } else {
                             val targetScale = 2.5f
                             val center = Offset(containerSize.width / 2f, containerSize.height / 2f)
                             val desiredOffset = (center - tapOffset) * (targetScale - 1f)
+                            val clamped = clampOffset(desiredOffset, targetScale)
                             scale = targetScale
-                            offset = clampOffset(desiredOffset, targetScale)
+                            offset = clamped
+                            onRealtimeTransformChanged(targetScale, clamped)
                         }
                     },
                 )
@@ -786,10 +1599,12 @@ private fun ZoomablePhotoPage(
                         baseLoaded = true
                         baseMemoryCacheKey = state.result.memoryCacheKey
                         basePainter = state.painter
+                        onBasePainterReady(state.painter)
                     }
                     val sz = state.painter.intrinsicSize
                     if (sz.isSpecified && sz.width > 0f && sz.height > 0f) {
                         imageIntrinsicSize = sz
+                        onIntrinsicAspectRatio(sz.width / sz.height)
                     }
                 },
                 onError = {
@@ -825,6 +1640,8 @@ private class ActiveVideoControlBridge {
     var isScrubbing by mutableStateOf(false)
     var togglePlayPause: (() -> Unit)? = null
     var seekToMs: ((Int) -> Unit)? = null
+    var pauseImmediately: (() -> Unit)? = null
+    var captureFrame: (() -> Bitmap?)? = null
 }
 
 @Composable
@@ -833,6 +1650,7 @@ private fun FullscreenVideoPlayerPage(
     photoStore: PhotoStore,
     isSettledActive: Boolean,
     videoBridge: ActiveVideoControlBridge,
+    onAspectRatioKnown: (Float) -> Unit,
     onSingleTap: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -845,6 +1663,7 @@ private fun FullscreenVideoPlayerPage(
     val lifecycleOwner = LocalLifecycleOwner.current
     val latestIsSettledActive by rememberUpdatedState(isSettledActive)
     var isPrepared by remember(item.identity) { mutableStateOf(false) }
+    var hasFirstVideoFrame by remember(item.identity) { mutableStateOf(false) }
     var isPlaying by remember(item.identity) { mutableStateOf(false) }
     var userPaused by remember(item.identity) { mutableStateOf(false) }
     var playbackError by remember(item.identity) { mutableStateOf(false) }
@@ -982,7 +1801,25 @@ private fun FullscreenVideoPlayerPage(
                 surface = null
                 pendingSeek = false
                 isPrepared = false
+                hasFirstVideoFrame = false
                 isPlaying = false
+            }
+
+            fun captureSmallFrame(): Bitmap? {
+                val tv = textureView ?: return null
+                if (!tv.isAvailable || !hasFirstVideoFrame || videoWidth <= 0 || videoHeight <= 0) return null
+                val maxDim = 540
+                val ratio = videoWidth.toFloat() / videoHeight.toFloat()
+                val cw: Int
+                val ch: Int
+                if (ratio >= 1f) {
+                    cw = maxDim
+                    ch = (maxDim / ratio).roundToInt().coerceAtLeast(1)
+                } else {
+                    ch = maxDim
+                    cw = (maxDim * ratio).roundToInt().coerceAtLeast(1)
+                }
+                return runCatching { tv.getBitmap(cw, ch) }.getOrNull()
             }
 
             fun openOnSurface(st: SurfaceTexture) {
@@ -1002,6 +1839,7 @@ private fun FullscreenVideoPlayerPage(
                         if (width > 0 && height > 0) {
                             videoWidth = width
                             videoHeight = height
+                            onAspectRatioKnown(width.toFloat() / height.toFloat())
                             applyFitTransform()
                         }
                     }
@@ -1019,6 +1857,7 @@ private fun FullscreenVideoPlayerPage(
                         if (preparedMp.videoWidth > 0 && preparedMp.videoHeight > 0) {
                             videoWidth = preparedMp.videoWidth
                             videoHeight = preparedMp.videoHeight
+                            onAspectRatioKnown(videoWidth.toFloat() / videoHeight.toFloat())
                             applyFitTransform()
                         }
                         if (resumePositionMs > 0 && (d <= 0 || resumePositionMs < d)) {
@@ -1059,11 +1898,15 @@ private fun FullscreenVideoPlayerPage(
             videoBridge.durationMs = durationMs
             videoBridge.togglePlayPause = { playerHolder.togglePlayPause() }
             videoBridge.seekToMs = { ms -> playerHolder.seekTo(ms) }
+            videoBridge.pauseImmediately = { playerHolder.pauseInternal(fromUser = false) }
+            videoBridge.captureFrame = { playerHolder.captureSmallFrame() }
         } else if (videoBridge.identity == item.identity) {
             videoBridge.isPrepared = false
             videoBridge.isPlaying = false
             videoBridge.togglePlayPause = null
             videoBridge.seekToMs = null
+            videoBridge.pauseImmediately = null
+            videoBridge.captureFrame = null
         }
     }
 
@@ -1120,6 +1963,8 @@ private fun FullscreenVideoPlayerPage(
                 videoBridge.isPlaying = false
                 videoBridge.togglePlayPause = null
                 videoBridge.seekToMs = null
+                videoBridge.pauseImmediately = null
+                videoBridge.captureFrame = null
             }
             playerHolder.releasePlayer()
         }
@@ -1174,7 +2019,11 @@ private fun FullscreenVideoPlayerPage(
                                     return true
                                 }
 
-                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                                    if (!hasFirstVideoFrame && isPrepared) {
+                                        hasFirstVideoFrame = true
+                                    }
+                                }
                             }
                         }
                     },
@@ -1188,11 +2037,18 @@ private fun FullscreenVideoPlayerPage(
                     modifier = Modifier.fillMaxSize(),
                 )
             }
-            if ((!isSettledActive || !isPrepared) && posterFile != null) {
+            // 保持封面可见直至 TextureView 真正绘制出首帧，彻底消除视频开场闪黑
+            if ((!isSettledActive || !isPrepared || !hasFirstVideoFrame) && posterFile != null) {
                 AsyncImage(
                     model = posterFile,
                     contentDescription = item.caption,
                     contentScale = ContentScale.Fit,
+                    onSuccess = { state ->
+                        val sz = state.painter.intrinsicSize
+                        if (sz.isSpecified && sz.width > 0f && sz.height > 0f) {
+                            onAspectRatioKnown(sz.width / sz.height)
+                        }
+                    },
                     modifier = Modifier.fillMaxSize(),
                 )
             }
