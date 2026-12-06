@@ -12,7 +12,8 @@ import kotlin.math.sqrt
 class WhiteNoiseDspTest {
 
     @Test
-    fun allSixSounds_produceFiniteBoundedLowDcAudioAcrossSampleRates() {
+    fun allEightSounds_produceFiniteBoundedLowDcAudioAcrossSampleRates() {
+        assertEquals(8, WhiteNoiseSound.entries.size)
         for (sampleRate in listOf(44_100, 48_000)) {
             for (sound in WhiteNoiseSound.entries) {
                 val synth = WhiteNoiseSynthesizer(
@@ -146,10 +147,12 @@ class WhiteNoiseDspTest {
 
         // 连续每 50ms 切换音色（远小于 400ms 交叉淡化窗口），验证排队切换不丢混合、无大幅跃变
         val sequence = listOf(
+            WhiteNoiseSound.WOMB,
+            WhiteNoiseSound.SHUSH,
+            WhiteNoiseSound.HAIRDRYER,
             WhiteNoiseSound.OCEAN,
             WhiteNoiseSound.BROWN,
             WhiteNoiseSound.RAIN,
-            WhiteNoiseSound.WOMB,
             WhiteNoiseSound.SOFT_WHITE,
         )
         var prevSample = buf.last().toInt()
@@ -177,6 +180,44 @@ class WhiteNoiseDspTest {
             }
         }
         assertTrue("Rapid sound switch produced suspicious click jump: $maxJump", maxJump < 16_000)
+    }
+
+    @Test
+    fun shushAndHairdryer_exhibitExpectedAcousticEnvelopes() {
+        val sr = 48_000
+        // 1. 轻柔嘘声：呼气波峰 RMS 明显高于换气波谷，且波谷保留温和底噪而非数字零静音
+        val shush = WhiteNoiseSynthesizer(sr, WhiteNoiseSound.SHUSH, initialVolume = 0.8f, seedBase = 101L)
+        shush.startFadeIn(0.02f, fromZero = true)
+        val win = ShortArray(sr / 10) // 100ms 窗口
+        repeat(3) { shush.renderPcm16(win) }
+        val windowRms = (0 until 30).map { // 覆盖 3.0s（完整 2.15s 呼吸周期）
+            shush.renderPcm16(win)
+            var sumSq = 0.0
+            for (s in win) {
+                val x = s / 32767.0
+                sumSq += x * x
+            }
+            sqrt(sumSq / win.size)
+        }
+        val minRms = windowRms.min()
+        val maxRms = windowRms.max()
+        assertTrue("Shush trough should retain gentle ambient floor (>0.008): $minRms", minRms > 0.008)
+        assertTrue("Shush crest ($maxRms) should clearly modulate above trough ($minRms)", maxRms > minRms * 1.8)
+
+        // 2. 暖风吹风机：持续稳定饱满中低频输出，窗口波动平缓（标准差低）
+        val dryer = WhiteNoiseSynthesizer(sr, WhiteNoiseSound.HAIRDRYER, initialVolume = 0.8f, seedBase = 202L)
+        dryer.startFadeIn(0.02f, fromZero = true)
+        repeat(3) { dryer.renderPcm16(win) }
+        val dryerRms = (0 until 20).map {
+            dryer.renderPcm16(win)
+            var sumSq = 0.0
+            for (s in win) {
+                val x = s / 32767.0
+                sumSq += x * x
+            }
+            sqrt(sumSq / win.size)
+        }
+        assertTrue("Hairdryer should be steady without big silence dips", dryerRms.min() > dryerRms.max() * 0.65)
     }
 
     @Test

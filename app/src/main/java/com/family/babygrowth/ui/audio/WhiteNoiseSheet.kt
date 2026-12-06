@@ -503,8 +503,10 @@ fun WhiteNoiseSheet(
 internal fun iconForWhiteNoiseSound(sound: WhiteNoiseSound): ImageVector = when (sound) {
     WhiteNoiseSound.PINK -> AppIcons.SoundWave
     WhiteNoiseSound.BROWN -> AppIcons.SleepMoon
-    WhiteNoiseSound.SOFT_WHITE -> AppIcons.SoftWind
+    WhiteNoiseSound.WOMB -> AppIcons.WombHeart
+    WhiteNoiseSound.SHUSH -> AppIcons.ShushWave
+    WhiteNoiseSound.HAIRDRYER -> AppIcons.HairDryer
     WhiteNoiseSound.RAIN -> AppIcons.RainDrop
     WhiteNoiseSound.OCEAN -> AppIcons.OceanWave
-    WhiteNoiseSound.WOMB -> AppIcons.WombHeart
+    WhiteNoiseSound.SOFT_WHITE -> AppIcons.SoftWind
 }

@@ -581,4 +581,55 @@ object AppIcons {
             }
         }
     }
+
+    /** 轻柔嘘声：柔和弧形气波 */
+    val ShushWave: ImageVector by lazy {
+        outlineIcon("ShushWave") {
+            strokePath(2.0f) {
+                moveTo(5.5f, 12f)
+                arcToRelative(1.2f, 1.2f, 0f, true, false, 2.4f, 0f)
+                arcToRelative(1.2f, 1.2f, 0f, true, false, -2.4f, 0f)
+            }
+            strokePath(1.9f) {
+                moveTo(11f, 8.8f)
+                curveTo(12.6f, 10.5f, 12.6f, 13.5f, 11f, 15.2f)
+            }
+            strokePath(1.9f) {
+                moveTo(14.6f, 6.6f)
+                curveTo(17.1f, 9.5f, 17.1f, 14.5f, 14.6f, 17.4f)
+            }
+            strokePath(1.8f) {
+                moveTo(18.2f, 5f)
+                curveTo(21.2f, 8.9f, 21.2f, 15.1f, 18.2f, 19f)
+            }
+        }
+    }
+
+    /** 暖风吹风机：极简线性吹风机 + 暖风线条 */
+    val HairDryer: ImageVector by lazy {
+        outlineIcon("HairDryer") {
+            strokePath(1.9f) {
+                moveTo(7.5f, 6.2f)
+                lineTo(15.2f, 7.6f)
+                verticalLineTo(12.8f)
+                lineTo(7.5f, 14.2f)
+                arcToRelative(4f, 4f, 0f, true, true, 0f, -8f)
+                close()
+            }
+            strokePath(1.9f) {
+                moveTo(8.2f, 14.2f)
+                lineTo(6.8f, 19.5f)
+                horizontalLineTo(9.8f)
+                lineTo(10.8f, 13.6f)
+            }
+            strokePath(1.7f) {
+                moveTo(17.6f, 8.2f)
+                horizontalLineTo(20.6f)
+                moveTo(17.6f, 10.6f)
+                horizontalLineTo(21.2f)
+                moveTo(17.6f, 13f)
+                horizontalLineTo(20f)
+            }
+        }
+    }
 }

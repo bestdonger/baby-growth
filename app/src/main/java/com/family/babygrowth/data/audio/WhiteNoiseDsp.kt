@@ -9,7 +9,7 @@ import kotlin.math.sin
 import kotlin.math.tanh
 
 /**
- * 精选 6 种零体积、无缝实时合成助眠音色。
+ * 精选 8 种零体积、无缝实时合成助眠音色（按儿科护耳与哄睡综合友好度排序）。
  */
 enum class WhiteNoiseSound(
     val id: String,
@@ -18,10 +18,12 @@ enum class WhiteNoiseSound(
 ) {
     PINK("pink", "粉红噪声", "温暖柔顺 · 默认推荐"),
     BROWN("brown", "棕噪声", "低沉厚实 · 安心包裹"),
-    SOFT_WHITE("soft_white", "柔和白噪", "细腻空气 · 屏蔽杂音"),
+    WOMB("womb", "柔和胎音", "温暖低频 · 熟悉心跳"),
+    SHUSH("shush", "轻柔嘘声", "5S 节律 · 舒缓哭闹"),
+    HAIRDRYER("hairdryer", "暖风吹风机", "饱满气流 · 止哭遮蔽"),
     RAIN("rain", "轻柔雨声", "绵密细雨 · 舒缓入睡"),
     OCEAN("ocean", "海浪声", "缓慢呼吸 · 潮起潮落"),
-    WOMB("womb", "柔和胎音", "温暖低频 · 熟悉心跳");
+    SOFT_WHITE("soft_white", "柔和白噪", "细腻空气 · 屏蔽杂音");
 
     companion object {
         fun fromId(raw: String?): WhiteNoiseSound {
@@ -286,6 +288,119 @@ private class WombSoundVoice(sampleRate: Int, seed: Long) : WhiteNoiseVoice {
 }
 
 /**
+ * 轻柔嘘声（5S 安抚法节律）：
+ * - 约 2.15 秒自然呼吸周期，柔缓起音 + 温暖「嘘——」带通滤波（压低 >3.2kHz 尖锐嘶声）+ 轻柔尾韵；
+ * - 吸气停顿期保留柔和粉红环境底声，绝不出现电子开关式的死寂断层。
+ */
+private class GentleShushVoice(sampleRate: Int, seed: Long) : WhiteNoiseVoice {
+    private val sr = sampleRate.coerceIn(16_000, 96_000)
+    private val prng = FastNoisePrng(seed)
+    private val pink = PinkNoiseFilter()
+    private val shushHp = DcBlocker(820f, sr)
+    private val shushLpAlpha = onePoleLowPassAlpha(3_000f, sr)
+    private val bedLpAlpha = onePoleLowPassAlpha(1_800f, sr)
+    private val outDc = DcBlocker(40f, sr)
+    private val cycleSamples = (sr * 2.15).toFloat()
+    private val driftStep = (2.0 * PI * 0.13 / sr).toFloat()
+    private var shushLp1 = 0f
+    private var shushLp2 = 0f
+    private var bedLp = 0f
+    private var cursor = 0f
+    private var driftPhase = 0.5f
+
+    override fun nextSample(): Float {
+        val w = prng.nextSignedFloat()
+        val p = pink.process(w)
+
+        // 温暖气声主体：820Hz..3000Hz 柔化声道带通，避免刺耳高频「嘶嘶」声
+        val bp = shushHp.process(w * 0.52f + p * 0.65f)
+        shushLp1 += shushLpAlpha * (bp - shushLp1)
+        shushLp2 += shushLpAlpha * (shushLp1 - shushLp2)
+
+        // 柔和底噪房声，保证换气间隔平顺不突兀
+        bedLp += bedLpAlpha * (p - bedLp)
+
+        val t = cursor / cycleSamples
+        cursor += 1f
+        if (cursor >= cycleSamples) cursor -= cycleSamples
+
+        driftPhase += driftStep
+        if (driftPhase > TWO_PI_F) driftPhase -= TWO_PI_F
+        val organicDepth = 0.92f + 0.08f * sin(driftPhase)
+
+        // 非对称自然呼气包络：0..0.16 柔起，0.16..0.54 稳嘘，0.54..0.78 缓收，0.78..1.00 轻吸停顿
+        val env = when {
+            t < 0.16f -> 0.5f * (1f - cos(PI.toFloat() * (t / 0.16f)))
+            t < 0.54f -> 1f - 0.10f * ((t - 0.16f) / 0.38f)
+            t < 0.78f -> 0.90f * 0.5f * (1f + cos(PI.toFloat() * ((t - 0.54f) / 0.24f)))
+            else -> 0f
+        }
+
+        val shushSignal = shushLp2 * (env * organicDepth) * 1.15f
+        val ambientBed = bedLp * 0.24f
+        return outDc.process(shushSignal + ambientBed)
+    }
+
+    companion object {
+        private const val TWO_PI_F = (2.0 * PI).toFloat()
+    }
+}
+
+/**
+ * 暖风吹风机：
+ * - 饱满中低频宽带气流（110Hz..1900Hz 二阶柔化低通）+ 极克制的柔和马达温润嗡鸣（168Hz + 336Hz 轻度慢速飘移），
+ *   还原吹风机安心的暖风遮蔽感，同时过滤掉真吹风机刺耳的高频啸叫。
+ */
+private class HairdryerVoice(sampleRate: Int, seed: Long) : WhiteNoiseVoice {
+    private val sr = sampleRate.coerceIn(16_000, 96_000)
+    private val prng = FastNoisePrng(seed)
+    private val pink = PinkNoiseFilter()
+    private val airHp = DcBlocker(115f, sr)
+    private val airLpAlpha = onePoleLowPassAlpha(1_950f, sr)
+    private val warmBodyLpAlpha = onePoleLowPassAlpha(680f, sr)
+    private val outDc = DcBlocker(35f, sr)
+    private val hum1Step = (2.0 * PI * 168.0 / sr).toFloat()
+    private val hum2Step = (2.0 * PI * 336.0 / sr).toFloat()
+    private val flutterStep = (2.0 * PI * 0.21 / sr).toFloat()
+    private var airLp1 = 0f
+    private var airLp2 = 0f
+    private var warmBodyLp = 0f
+    private var hum1Phase = 0f
+    private var hum2Phase = 0.7f
+    private var flutterPhase = 0f
+
+    override fun nextSample(): Float {
+        val w = prng.nextSignedFloat()
+        val p = pink.process(w)
+
+        // 主暖风气流：厚实宽带中低频，无刺耳高频嘶声
+        val airIn = airHp.process(p * 0.78f + w * 0.34f)
+        airLp1 += airLpAlpha * (airIn - airLp1)
+        airLp2 += airLpAlpha * (airLp1 - airLp2)
+
+        // 中低频暖风风道厚实感
+        warmBodyLp += warmBodyLpAlpha * (p - warmBodyLp)
+
+        // 轻柔旋转风扇电机基频与二次谐波（低比例、微幅自然起伏，不产生生硬电音感）
+        hum1Phase += hum1Step
+        if (hum1Phase > TWO_PI_F) hum1Phase -= TWO_PI_F
+        hum2Phase += hum2Step
+        if (hum2Phase > TWO_PI_F) hum2Phase -= TWO_PI_F
+        flutterPhase += flutterStep
+        if (flutterPhase > TWO_PI_F) flutterPhase -= TWO_PI_F
+
+        val flutter = 0.96f + 0.04f * sin(flutterPhase)
+        val softMotorHum = (sin(hum1Phase) * 0.052f + sin(hum2Phase) * 0.024f) * flutter
+
+        return outDc.process((airLp2 * 0.86f + warmBodyLp * 0.36f) * flutter + softMotorHum)
+    }
+
+    companion object {
+        private const val TWO_PI_F = (2.0 * PI).toFloat()
+    }
+}
+
+/**
  * 宝宝睡眠白噪声主合成器：
  * - 单实例复用，支持 1.5s 渐入、4.0s 渐出、0.4s 等功率音色交叉淡化与 40ms 音量平滑防拉链声；
  * - 全链路数字增益软上限（MAX_DIGITAL_GAIN = 0.65f）与末端 tanh 软限幅，杜绝削波和突发尖峰。
@@ -325,10 +440,12 @@ internal class WhiteNoiseSynthesizer(
         return when (sound) {
             WhiteNoiseSound.PINK -> PinkNoiseVoice(safeSampleRate, seed)
             WhiteNoiseSound.BROWN -> BrownNoiseVoice(safeSampleRate, seed)
-            WhiteNoiseSound.SOFT_WHITE -> SoftWhiteNoiseVoice(safeSampleRate, seed)
+            WhiteNoiseSound.WOMB -> WombSoundVoice(safeSampleRate, seed)
+            WhiteNoiseSound.SHUSH -> GentleShushVoice(safeSampleRate, seed)
+            WhiteNoiseSound.HAIRDRYER -> HairdryerVoice(safeSampleRate, seed)
             WhiteNoiseSound.RAIN -> GentleRainVoice(safeSampleRate, seed)
             WhiteNoiseSound.OCEAN -> OceanWavesVoice(safeSampleRate, seed)
-            WhiteNoiseSound.WOMB -> WombSoundVoice(safeSampleRate, seed)
+            WhiteNoiseSound.SOFT_WHITE -> SoftWhiteNoiseVoice(safeSampleRate, seed)
         }
     }
 
