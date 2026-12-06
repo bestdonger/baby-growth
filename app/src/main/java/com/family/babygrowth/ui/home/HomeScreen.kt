@@ -1812,7 +1812,7 @@ private fun ActiveTimerBanner(
     } else {
         "${CareKind.label(timer.kind)}${timer.side?.let { "（${CareKind.sideLabel(it)}）" } ?: ""} 进行中"
     }
-    val startCaption = if (isSleep) "${CareTimeHelper.formatSleepStartShort(timer.start, today)} 入睡" else null
+    val startCaption = if (isSleep) "${CareTimeHelper.formatSleepStartShort(timer.start, today)}入睡" else null
     val wnActive = isSleep && (
         whiteNoiseState.status == WhiteNoisePlaybackStatus.PLAYING ||
             whiteNoiseState.status == WhiteNoisePlaybackStatus.STARTING
@@ -1825,11 +1825,6 @@ private fun ActiveTimerBanner(
         wnActive -> whiteNoiseState.sound.label
         else -> "白噪声"
     }
-    val minInlineInnerWidth = when {
-        !isSleep -> 250.dp
-        whiteNoiseLabel.length > 4 || (startCaption != null && startCaption.length > 8) -> 336.dp
-        else -> 304.dp
-    }
 
     @Composable
     fun TimerInfoRow(modifier: Modifier = Modifier) {
@@ -1839,36 +1834,43 @@ private fun ActiveTimerBanner(
             modifier = modifier
                 .clip(RoundedCornerShape(10.dp))
                 .clickable(onClick = onOpenCare)
-                .padding(vertical = 2.dp),
+                .padding(vertical = 1.dp),
         ) {
             Icon(
                 imageVector = if (isSleep) AppIcons.SleepMoon else AppIcons.MilkBottle,
                 contentDescription = null,
                 tint = accent,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(19.dp),
             )
-            Column(modifier = Modifier.weight(1f, fill = false)) {
-                Text(
-                    text = headerText,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = accent,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            Column(
+                verticalArrangement = Arrangement.spacedBy(1.dp),
+                modifier = Modifier.weight(1f, fill = false),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        text = headerText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = accent,
+                        maxLines = 1,
+                    )
+                    if (startCaption != null) {
+                        Text(
+                            text = startCaption,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
                 LiveElapsedDurationText(
                     startMs = timer.start,
                     style = MaterialTheme.typography.titleMedium,
                     color = accent,
                 )
-                if (startCaption != null) {
-                    Text(
-                        text = startCaption,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
             }
         }
     }
@@ -1886,7 +1888,7 @@ private fun ActiveTimerBanner(
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
             ) {
                 Icon(
                     imageVector = AppIcons.SoundWave,
@@ -1911,8 +1913,9 @@ private fun ActiveTimerBanner(
         Button(
             onClick = onStop,
             colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = onAccent),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+            contentPadding = PaddingValues(horizontal = 13.dp, vertical = 0.dp),
             shape = RoundedCornerShape(999.dp),
+            modifier = Modifier.height(34.dp),
         ) {
             Text(
                 text = "结束",
@@ -1931,7 +1934,7 @@ private fun ActiveTimerBanner(
         if (stacked) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
                 itemVerticalAlignment = Alignment.CenterVertically,
                 modifier = modifier.fillMaxWidth(),
             ) {
@@ -1941,10 +1944,10 @@ private fun ActiveTimerBanner(
         } else {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = modifier,
             ) {
-                WhiteNoiseActionPill(modifier = Modifier.widthIn(max = 128.dp))
+                WhiteNoiseActionPill(modifier = Modifier.widthIn(max = 112.dp))
                 StopSleepActionButton()
             }
         }
@@ -1970,13 +1973,13 @@ private fun ActiveTimerBanner(
                 )
                 .specularTopRim(sem.specular, alpha = 0.24f, insetHorizontal = 12.dp),
         ) {
-            val stackActions = cfg.fontScale >= 1.2f || (maxWidth - 28.dp) < minInlineInnerWidth
+            val stackActions = cfg.fontScale >= 1.35f || maxWidth < 290.dp
             if (stackActions) {
                 Column(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
                 ) {
                     TimerInfoRow(modifier = Modifier.fillMaxWidth())
                     TimerActionsRow(stacked = true, modifier = Modifier.align(Alignment.End))
@@ -1987,7 +1990,7 @@ private fun ActiveTimerBanner(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
                 ) {
                     TimerInfoRow(modifier = Modifier.weight(1f))
                     TimerActionsRow(stacked = false)

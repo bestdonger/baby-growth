@@ -1708,10 +1708,12 @@ internal fun CareAddSheet(
                                             modifier = Modifier.size(16.dp),
                                         )
                                         Text(
-                                            text = "开始计时同时播放白噪声（随睡眠结束渐弱）",
+                                            text = "同时播白噪声（睡醒自动渐弱）",
                                             style = MaterialTheme.typography.bodySmall,
                                             fontWeight = FontWeight.Medium,
                                             color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f),
                                         )
                                     }
