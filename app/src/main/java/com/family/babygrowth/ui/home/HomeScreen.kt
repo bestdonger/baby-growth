@@ -92,6 +92,10 @@ import com.family.babygrowth.data.IllnessHelper
 import com.family.babygrowth.data.IllnessPreset
 import com.family.babygrowth.data.MeasureSite
 import com.family.babygrowth.data.SolidFoodLedger
+import com.family.babygrowth.data.audio.BoundSleepTarget
+import com.family.babygrowth.data.audio.WhiteNoisePlaybackStatus
+import com.family.babygrowth.data.audio.WhiteNoiseState
+import com.family.babygrowth.data.audio.WhiteNoiseTimerMode
 import com.family.babygrowth.data.db.CareLog
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.growth.GrowthMetric
@@ -141,6 +145,7 @@ fun HomeScreen(
     onOpenMedical: () -> Unit,
     onOpenIllness: (openEditor: Boolean) -> Unit,
     onOpenShareCard: () -> Unit,
+    onOpenWhiteNoise: () -> Unit = {},
 ) {
     val sem = AppTheme.colors
     val scope = rememberCoroutineScope()
@@ -214,6 +219,8 @@ fun HomeScreen(
 
     // 同步新鲜度状态（O(1) 持久化变更代次判定，每次记账 0 次全表扫描）
     val syncStatus by container.webDavSync.syncStatus.collectAsState()
+    val whiteNoiseState by container.whiteNoiseController.state.collectAsState()
+    val autoPlayWhiteNoiseOnSleep by container.prefs.whiteNoiseAutoPlayOnSleep.collectAsState()
     val localMutationGen by container.prefs.localMutationGeneration.collectAsState()
     val verifiedMutationGen by container.webDavSync.verifiedMutationGeneration.collectAsState()
     var resumeTick by remember { mutableIntStateOf(0) }
@@ -301,6 +308,7 @@ fun HomeScreen(
 
     var quickCareSheetKind by remember(child.id) { mutableStateOf<String?>(null) }
     var editingCareLog by remember(child.id) { mutableStateOf<CareLog?>(null) }
+    var isSavingCare by remember(child.id) { mutableStateOf(false) }
     var inspectingHandoverLog by remember(child.id) { mutableStateOf<Pair<String, CareLog>?>(null) }
     var lastQuickTapAt by remember { mutableLongStateOf(0L) }
 
@@ -633,51 +641,102 @@ fun HomeScreen(
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onBackground,
                         )
-                        Box(
-                            contentAlignment = Alignment.CenterEnd,
-                            modifier = Modifier
-                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                .clip(RoundedCornerShape(AppRadius.Pill))
-                                .clickable(role = Role.Button, onClick = { onOpenCare(null) })
-                                .semantics(mergeDescendants = true) {
-                                    role = Role.Button
-                                    contentDescription = "打开完整照护手账"
-                                },
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Surface(
-                                shape = RoundedCornerShape(AppRadius.Pill),
-                                color = sem.brandContainer.copy(alpha = if (sem.isDark) 0.55f else 0.72f),
-                                border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.primary.copy(alpha = if (sem.isDark) 0.34f else 0.22f)),
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            if (sleepPresentation.mode !is HomeSleepBannerMode.SingleActive) {
+                                val wnPlaying = whiteNoiseState.status == WhiteNoisePlaybackStatus.PLAYING ||
+                                    whiteNoiseState.status == WhiteNoisePlaybackStatus.STARTING
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .clip(RoundedCornerShape(AppRadius.Pill))
+                                        .clickable(role = Role.Button, onClick = onOpenWhiteNoise)
+                                        .semantics(mergeDescendants = true) {
+                                            role = Role.Button
+                                            contentDescription = if (wnPlaying) "白噪声播放中，点击调整" else "打开睡眠白噪声"
+                                        },
                                 ) {
-                                    Text(
-                                        text = "完整手账",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = sem.onBrandContainer,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Icon(
-                                        imageVector = JournalIcons.ChevronRight,
-                                        contentDescription = null,
-                                        tint = sem.onBrandContainer,
-                                        modifier = Modifier.size(15.dp),
-                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(AppRadius.Pill),
+                                        color = if (wnPlaying) sem.accentSleepBg else MaterialTheme.colorScheme.surfaceContainerLow,
+                                        border = BorderStroke(
+                                            0.8.dp,
+                                            sem.accentSleep.copy(alpha = if (wnPlaying) 0.48f else 0.24f),
+                                        ),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = AppIcons.SoundWave,
+                                                contentDescription = null,
+                                                tint = sem.accentSleep,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Text(
+                                                text = if (wnPlaying) whiteNoiseState.sound.label else "白噪声",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = sem.accentSleep,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            Box(
+                                contentAlignment = Alignment.CenterEnd,
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .clip(RoundedCornerShape(AppRadius.Pill))
+                                    .clickable(role = Role.Button, onClick = { onOpenCare(null) })
+                                    .semantics(mergeDescendants = true) {
+                                        role = Role.Button
+                                        contentDescription = "打开完整照护手账"
+                                    },
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(AppRadius.Pill),
+                                    color = sem.brandContainer.copy(alpha = if (sem.isDark) 0.55f else 0.72f),
+                                    border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.primary.copy(alpha = if (sem.isDark) 0.34f else 0.22f)),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    ) {
+                                        Text(
+                                            text = "完整手账",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = sem.onBrandContainer,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Icon(
+                                            imageVector = JournalIcons.ChevronRight,
+                                            contentDescription = null,
+                                            tint = sem.onBrandContainer,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
 
-                    // 睡眠进行中时保留显眼的结束计时条
+                    // 睡眠进行中时保留显眼的结束计时条（内嵌次级白噪声快捷胶囊）
                     when (val mode = sleepPresentation.mode) {
                         is HomeSleepBannerMode.SingleActive -> {
                             ActiveTimerBanner(
                                 timer = mode.timer,
                                 elapsedMillis = mode.elapsedMillis,
                                 resumeTick = resumeTick,
+                                whiteNoiseState = whiteNoiseState,
+                                onOpenWhiteNoise = onOpenWhiteNoise,
                                 onStop = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     val timerId = mode.timer.id
@@ -1271,6 +1330,44 @@ fun HomeScreen(
             hasActiveSleepTimer = !sleepPresentation.canStartInstantSleep,
             existingSolidLogs = childSolidLogs,
             solidHistoryLoaded = true,
+            isSaving = isSavingCare,
+            autoPlayWhiteNoiseOnSleep = autoPlayWhiteNoiseOnSleep,
+            onAutoPlayWhiteNoiseOnSleepChanged = { enabled ->
+                container.prefs.setWhiteNoiseAutoPlayOnSleep(enabled)
+            },
+            onStartSleepTimer = { log, playWhiteNoise ->
+                if (isSavingCare) return@CareAddSheet
+                scope.launch {
+                    isSavingCare = true
+                    val saved = try {
+                        container.repo.startActiveSleepIfNone(
+                            childId = log.childId,
+                            startMillis = log.start,
+                            note = log.note,
+                        )
+                    } finally {
+                        isSavingCare = false
+                    }
+                    quickCareSheetKind = null
+                    editingCareLog = null
+                    if (saved == null) {
+                        snackbarHostState.showSnackbar("已有进行中的睡眠计时")
+                    } else if (playWhiteNoise && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        val ok = container.whiteNoiseController.play(
+                            timerMode = WhiteNoiseTimerMode.FOLLOW_SLEEP,
+                            boundSleep = BoundSleepTarget(
+                                childId = saved.childId,
+                                careLogId = saved.id,
+                                careLogSyncId = saved.syncId,
+                                childName = child.name,
+                            ),
+                        )
+                        if (!ok) {
+                            snackbarHostState.showSnackbar("睡眠已记录，白噪声未能播放")
+                        }
+                    }
+                }
+            },
             onDismiss = {
                 quickCareSheetKind = null
                 editingCareLog = null
@@ -1281,8 +1378,14 @@ fun HomeScreen(
                 quickLogCare(log, label)
             },
             onSave = { log ->
+                if (isSavingCare) return@CareAddSheet
                 scope.launch {
-                    val savedId = container.repo.saveCare(log)
+                    isSavingCare = true
+                    val savedId = try {
+                        container.repo.saveCare(log)
+                    } finally {
+                        isSavingCare = false
+                    }
                     if (log.id > 0L && savedId <= 0L) {
                         snackbarHostState.showSnackbar("该记录已被家人同步删除，无法保存修改")
                     }
@@ -1772,6 +1875,8 @@ private fun ActiveTimerBanner(
     timer: CareLog,
     elapsedMillis: Long,
     resumeTick: Int,
+    whiteNoiseState: WhiteNoiseState = WhiteNoiseState(),
+    onOpenWhiteNoise: () -> Unit = {},
     onStop: () -> Unit,
 ) {
     val sem = AppTheme.colors
@@ -1840,13 +1945,54 @@ private fun ActiveTimerBanner(
                         )
                     }
                 }
-                Button(
-                    onClick = onStop,
-                    colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = onAccent),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(999.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("结束", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    if (isSleep) {
+                        val wnActive = whiteNoiseState.status == WhiteNoisePlaybackStatus.PLAYING ||
+                            whiteNoiseState.status == WhiteNoisePlaybackStatus.STARTING
+                        val boundToThisSleep = whiteNoiseState.timerMode == WhiteNoiseTimerMode.FOLLOW_SLEEP &&
+                            whiteNoiseState.boundSleep?.matches(timer) == true
+                        Surface(
+                            onClick = onOpenWhiteNoise,
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = if (sem.isDark) 0.72f else 0.86f),
+                            border = BorderStroke(0.8.dp, accent.copy(alpha = if (boundToThisSleep || wnActive) 0.55f else 0.28f)),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            ) {
+                                Icon(
+                                    imageVector = AppIcons.SoundWave,
+                                    contentDescription = null,
+                                    tint = accent,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = when {
+                                        wnActive && boundToThisSleep -> "${whiteNoiseState.sound.label}·随睡"
+                                        wnActive -> whiteNoiseState.sound.label
+                                        else -> "白噪声"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = accent,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                    Button(
+                        onClick = onStop,
+                        colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = onAccent),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(999.dp),
+                    ) {
+                        Text("结束", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }

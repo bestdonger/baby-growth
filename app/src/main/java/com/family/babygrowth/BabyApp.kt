@@ -6,6 +6,7 @@ import androidx.room.Room
 import com.family.babygrowth.data.AppPrefs
 import com.family.babygrowth.data.BabyRepository
 import com.family.babygrowth.data.PhotoStore
+import com.family.babygrowth.data.audio.WhiteNoiseController
 import com.family.babygrowth.data.backup.BackupManager
 import com.family.babygrowth.data.db.AppDatabase
 import com.family.babygrowth.data.db.MIGRATION_1_2
@@ -42,6 +43,7 @@ class AppContainer(context: Context) {
     val webDavConfigStore = WebDavConfigStore(context)
     val webDavSync = WebDavSyncManager(context, webDavConfigStore, backupManager, prefs)
     val appUpdateManager = AppUpdateManager(context, prefs)
+    val whiteNoiseController = WhiteNoiseController(context.applicationContext, prefs)
 }
 
 class BabyApp : Application() {

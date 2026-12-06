@@ -1869,6 +1869,11 @@ private fun FullscreenVideoPlayerPage(
                             startIfAllowed()
                         }
                     }
+                    mp.setOnCompletionListener { doneMp ->
+                        if (mediaPlayer !== doneMp || doneMp.isLooping) return@setOnCompletionListener
+                        isPlaying = false
+                        abandonAudioFocus()
+                    }
                     mp.setOnErrorListener { errorMp, _, _ ->
                         if (mediaPlayer !== errorMp) return@setOnErrorListener true
                         playbackError = true

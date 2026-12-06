@@ -15,8 +15,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
@@ -62,9 +66,13 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.family.babygrowth.data.ThemeMode
+import com.family.babygrowth.data.audio.BoundSleepTarget
+import com.family.babygrowth.data.audio.WhiteNoiseService
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.sync.SyncResult
 import com.family.babygrowth.data.update.AppUpdateManager
+import com.family.babygrowth.ui.audio.WhiteNoiseMiniBar
+import com.family.babygrowth.ui.audio.WhiteNoiseSheet
 import com.family.babygrowth.ui.care.CareScreen
 import com.family.babygrowth.ui.care.SolidFoodLedgerScreen
 import com.family.babygrowth.ui.child.OnboardingScreen
@@ -108,9 +116,13 @@ object NotificationDeepLinkParser {
 
 class MainActivity : ComponentActivity() {
     private val pendingDeepLinkFlow = MutableStateFlow<NotificationDeepLink?>(null)
+    private val pendingWhiteNoiseOpenFlow = MutableStateFlow(false)
 
     private fun extractDeepLink(intent: android.content.Intent?) {
         if (intent == null) return
+        if (intent.getBooleanExtra(WhiteNoiseService.EXTRA_OPEN_WHITE_NOISE, false)) {
+            pendingWhiteNoiseOpenFlow.value = true
+        }
         val target = intent.getStringExtra(VaccineNotifications.EXTRA_NAV_TARGET)
         val cid = intent.getLongExtra(VaccineNotifications.EXTRA_CHILD_ID, -1L)
         val parsed = NotificationDeepLinkParser.parse(target, cid) ?: return
@@ -120,6 +132,10 @@ class MainActivity : ComponentActivity() {
     private fun clearDeepLinkExtras() {
         intent?.removeExtra(VaccineNotifications.EXTRA_NAV_TARGET)
         intent?.removeExtra(VaccineNotifications.EXTRA_CHILD_ID)
+    }
+
+    private fun clearWhiteNoiseExtra() {
+        intent?.removeExtra(WhiteNoiseService.EXTRA_OPEN_WHITE_NOISE)
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
@@ -137,6 +153,7 @@ class MainActivity : ComponentActivity() {
             val themeMode by container.prefs.themeMode.collectAsState()
             val themePalette by container.prefs.themePalette.collectAsState()
             val pendingDeepLink by pendingDeepLinkFlow.collectAsState()
+            val pendingWhiteNoiseOpen by pendingWhiteNoiseOpenFlow.collectAsState()
             val isDarkTheme = themeMode.resolveDark(isSystemInDarkTheme())
             SideEffect {
                 WindowInsetsControllerCompat(window, window.decorView).apply {
@@ -156,6 +173,11 @@ class MainActivity : ComponentActivity() {
                         onDeepLinkConsumed = {
                             pendingDeepLinkFlow.value = null
                             clearDeepLinkExtras()
+                        },
+                        pendingWhiteNoiseOpen = pendingWhiteNoiseOpen,
+                        onWhiteNoiseOpenConsumed = {
+                            pendingWhiteNoiseOpenFlow.value = false
+                            clearWhiteNoiseExtra()
                         },
                         onToggleTheme = {
                             container.prefs.setThemeMode(ThemeMode.toggledFromEffective(isDarkTheme))
@@ -189,6 +211,8 @@ private fun BabyGrowthAppRoot(
     isDarkTheme: Boolean,
     pendingDeepLink: NotificationDeepLink?,
     onDeepLinkConsumed: () -> Unit,
+    pendingWhiteNoiseOpen: Boolean,
+    onWhiteNoiseOpenConsumed: () -> Unit,
     onToggleTheme: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -331,6 +355,32 @@ private fun BabyGrowthAppRoot(
     var showShareCardSheet by remember { mutableStateOf(false) }
     var showYearbookSheet by remember { mutableStateOf(false) }
     var showHomeCloudSheet by remember { mutableStateOf(false) }
+    var showWhiteNoiseSheet by remember { mutableStateOf(false) }
+
+    val whiteNoiseState by container.whiteNoiseController.state.collectAsState()
+    val activeSleepForRoot by remember(child.id) { container.repo.activeSleepLogs(child.id) }
+        .collectAsState(initial = emptyList())
+    val singleActiveSleepTarget = remember(child.id, child.name, activeSleepForRoot) {
+        val scoped = activeSleepForRoot.filter { it.childId == child.id && it.end == null }
+        if (scoped.size == 1) {
+            val t = scoped.first()
+            BoundSleepTarget(
+                childId = child.id,
+                careLogId = t.id,
+                careLogSyncId = t.syncId,
+                childName = child.name,
+            )
+        } else {
+            null
+        }
+    }
+
+    LaunchedEffect(pendingWhiteNoiseOpen) {
+        if (pendingWhiteNoiseOpen) {
+            showWhiteNoiseSheet = true
+            onWhiteNoiseOpenConsumed()
+        }
+    }
 
     fun navigateToTab(tab: TopTab) {
         navController.navigate(tab.route) {
@@ -351,8 +401,9 @@ private fun BabyGrowthAppRoot(
         onDeepLinkConsumed()
     }
 
-    var measuredDockHeight by remember { mutableStateOf(78.dp) }
-    val effectiveDockPadding = if (showBottomBar) measuredDockHeight + 8.dp else 0.dp
+    val rootDensity = LocalDensity.current
+    var measuredBottomChromeHeight by remember { mutableStateOf(78.dp) }
+    val effectiveDockPadding = if (measuredBottomChromeHeight > 0.dp) measuredBottomChromeHeight + 8.dp else 0.dp
     val selectedDockIndex = TopTab.entries.indexOfFirst { it.route == currentRoute }.coerceAtLeast(0)
     val hasAppUpdateBadge = latestAvailableUpdate != null || readyUpdate != null
     val dockItems = remember(hasAppUpdateBadge) {
@@ -433,6 +484,7 @@ private fun BabyGrowthAppRoot(
                             navigateToTab(TopTab.VACCINE)
                         },
                         onOpenShareCard = { showShareCardSheet = true },
+                        onOpenWhiteNoise = { showWhiteNoiseSheet = true },
                     )
                 }
                 composable(TopTab.VACCINE.route) {
@@ -495,6 +547,7 @@ private fun BabyGrowthAppRoot(
                         onOpenSolidLedger = {
                             navController.navigate("solid_ledger") { launchSingleTop = true }
                         },
+                        onOpenWhiteNoise = { showWhiteNoiseSheet = true },
                         onBack = {
                             pendingCareDialog = null
                             navController.popBackStack()
@@ -538,19 +591,51 @@ private fun BabyGrowthAppRoot(
             }
         }
 
-        if (showBottomBar) {
-            KeepsakeFloatingDock(
-                items = dockItems,
-                selectedIndex = selectedDockIndex,
-                onSelect = { idx ->
-                    TopTab.entries.getOrNull(idx)?.let(::navigateToTab)
+        // 统一底部承载容器：将悬浮迷你条与 KeepsakeFloatingDock 置于同一测量列中，退场动画结束前不提前撤回占位，避免与回到顶部/Snackbar 重叠
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .onSizeChanged { sz ->
+                    measuredBottomChromeHeight = with(rootDensity) { sz.height.toDp() }
                 },
-                onHeightMeasured = { h ->
-                    if (h > 0.dp) measuredDockHeight = h
-                },
-                modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            WhiteNoiseMiniBar(
+                state = whiteNoiseState,
+                onOpenSheet = { showWhiteNoiseSheet = true },
+                onTogglePlayPause = { container.whiteNoiseController.togglePlayPause(allowStartNew = false) },
+                onStop = { container.whiteNoiseController.stopGracefully() },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (showBottomBar) {
+                            Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
+                        } else {
+                            Modifier.navigationBarsPadding().padding(start = 16.dp, end = 16.dp, bottom = 10.dp)
+                        },
+                    ),
             )
+
+            if (showBottomBar) {
+                KeepsakeFloatingDock(
+                    items = dockItems,
+                    selectedIndex = selectedDockIndex,
+                    onSelect = { idx ->
+                        TopTab.entries.getOrNull(idx)?.let(::navigateToTab)
+                    },
+                    onHeightMeasured = {},
+                )
+            }
         }
+    }
+
+    if (showWhiteNoiseSheet) {
+        WhiteNoiseSheet(
+            controller = container.whiteNoiseController,
+            activeSleepTarget = singleActiveSleepTarget,
+            onDismiss = { showWhiteNoiseSheet = false },
+        )
     }
 
     if (showShareCardSheet) {

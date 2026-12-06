@@ -36,6 +36,8 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -93,12 +95,17 @@ import com.family.babygrowth.data.SolidFoodItem
 import com.family.babygrowth.data.SolidFoodLedger
 import com.family.babygrowth.data.SolidFoodPresets
 import com.family.babygrowth.data.SolidReaction
+import com.family.babygrowth.data.audio.BoundSleepTarget
+import com.family.babygrowth.data.audio.WhiteNoisePlaybackStatus
+import com.family.babygrowth.data.audio.WhiteNoiseTimerMode
 import com.family.babygrowth.data.db.CareLog
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.ui.components.AmbientTopWash
+import com.family.babygrowth.ui.components.AppIcons
 import com.family.babygrowth.ui.components.DateTimePickerField
 import com.family.babygrowth.ui.components.EmptyPlaceholder
 import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
+import com.family.babygrowth.ui.components.LocalFloatingDockPadding
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.components.rememberCurrentDate
 import com.family.babygrowth.ui.theme.AppTheme
@@ -152,6 +159,7 @@ fun CareScreen(
     initialDialog: String? = null,
     onInitialDialogConsumed: () -> Unit = {},
     onOpenSolidLedger: () -> Unit = {},
+    onOpenWhiteNoise: () -> Unit = {},
     onBack: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -329,6 +337,9 @@ fun CareScreen(
             Instant.ofEpochMilli(it.start).atZone(zone).toLocalDate()
         }.entries.toList()
     }
+    val whiteNoiseState by container.whiteNoiseController.state.collectAsState()
+    val autoPlayWhiteNoiseOnSleep by container.prefs.whiteNoiseAutoPlayOnSleep.collectAsState()
+    val bottomOverlayPadding = LocalFloatingDockPadding.current
 
     Box(
         modifier = Modifier
@@ -339,7 +350,12 @@ fun CareScreen(
 
         Scaffold(
             containerColor = Color.Transparent,
-            snackbarHost = { SnackbarHost(snackbarHostState) },
+            snackbarHost = {
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier.padding(bottom = bottomOverlayPadding),
+                )
+            },
             topBar = {
                 TopAppBar(
                     title = {
@@ -355,6 +371,16 @@ fun CareScreen(
                         }
                     },
                     actions = {
+                        val wnActive = whiteNoiseState.status == WhiteNoisePlaybackStatus.PLAYING ||
+                            whiteNoiseState.status == WhiteNoisePlaybackStatus.STARTING
+                        val sleepAccent = AppTheme.colors.accentSleep
+                        IconButton(onClick = onOpenWhiteNoise) {
+                            Icon(
+                                imageVector = AppIcons.SoundWave,
+                                contentDescription = if (wnActive) "白噪声播放中，点击调整" else "睡眠白噪声",
+                                tint = if (wnActive) sleepAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         TextButton(onClick = onOpenSolidLedger) {
                             Text("辅食台账", fontWeight = FontWeight.SemiBold)
                         }
@@ -365,7 +391,7 @@ fun CareScreen(
         ) { innerPadding ->
         LazyColumn(
             state = listState,
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 32.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 32.dp + bottomOverlayPadding),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.fillMaxSize().padding(innerPadding),
         ) {
@@ -846,6 +872,51 @@ fun CareScreen(
             solidHistoryLoaded = solidHistoryLoaded,
             isSaving = isSaving,
             saveErrorText = saveErrorText,
+            autoPlayWhiteNoiseOnSleep = autoPlayWhiteNoiseOnSleep,
+            onAutoPlayWhiteNoiseOnSleepChanged = { enabled ->
+                container.prefs.setWhiteNoiseAutoPlayOnSleep(enabled)
+            },
+            onStartSleepTimer = { log, playWhiteNoise ->
+                if (isSaving) return@CareAddSheet
+                scope.launch {
+                    isSaving = true
+                    saveErrorText = null
+                    val saved = try {
+                        container.repo.startActiveSleepIfNone(
+                            childId = log.childId,
+                            startMillis = log.start,
+                            note = log.note,
+                        )
+                    } catch (e: CancellationException) {
+                        isSaving = false
+                        throw e
+                    } catch (t: Throwable) {
+                        isSaving = false
+                        saveErrorText = "保存失败，请重试：${t.message ?: "未知错误"}"
+                        return@launch
+                    }
+                    isSaving = false
+                    sheetKind = null
+                    editingLogId = null
+                    editingLog = null
+                    if (saved == null) {
+                        snackbarHostState.showSnackbar("当前已有进行中的睡眠计时")
+                    } else if (playWhiteNoise && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        val ok = container.whiteNoiseController.play(
+                            timerMode = WhiteNoiseTimerMode.FOLLOW_SLEEP,
+                            boundSleep = BoundSleepTarget(
+                                childId = saved.childId,
+                                careLogId = saved.id,
+                                careLogSyncId = saved.syncId,
+                                childName = child.name,
+                            ),
+                        )
+                        if (!ok) {
+                            snackbarHostState.showSnackbar("睡眠已记录，白噪声未能播放")
+                        }
+                    }
+                }
+            },
             onDismiss = {
                 if (!isSaving) {
                     sheetKind = null
@@ -1114,6 +1185,9 @@ internal fun CareAddSheet(
     solidHistoryLoaded: Boolean = true,
     isSaving: Boolean = false,
     saveErrorText: String? = null,
+    autoPlayWhiteNoiseOnSleep: Boolean = false,
+    onAutoPlayWhiteNoiseOnSleepChanged: ((Boolean) -> Unit)? = null,
+    onStartSleepTimer: ((CareLog, Boolean) -> Unit)? = null,
     onDismiss: () -> Unit,
     onQuickSave: ((CareLog, String) -> Unit)? = null,
     onSave: (CareLog) -> Unit,
@@ -1513,12 +1587,61 @@ internal fun CareAddSheet(
                         } else {
                             Button(
                                 onClick = {
-                                    onSave(CareLog(childId = childId, kind = CareKind.SLEEP, start = System.currentTimeMillis(), end = null, note = note.trim()))
+                                    val newSleep = CareLog(
+                                        childId = childId,
+                                        kind = CareKind.SLEEP,
+                                        start = System.currentTimeMillis(),
+                                        end = null,
+                                        note = note.trim(),
+                                    )
+                                    if (onStartSleepTimer != null) {
+                                        onStartSleepTimer(newSleep, autoPlayWhiteNoiseOnSleep)
+                                    } else {
+                                        onSave(newSleep)
+                                    }
                                 },
                                 enabled = !isSaving,
                                 modifier = Modifier.fillMaxWidth().height(48.dp),
                                 shape = RoundedCornerShape(12.dp),
                             ) { Text("宝宝睡着了（开始计时）") }
+                            if (onAutoPlayWhiteNoiseOnSleepChanged != null) {
+                                val sleepAccent = AppTheme.colors.accentSleep
+                                Surface(
+                                    onClick = { onAutoPlayWhiteNoiseOnSleepChanged(!autoPlayWhiteNoiseOnSleep) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (autoPlayWhiteNoiseOnSleep) AppTheme.colors.accentSleepBg else MaterialTheme.colorScheme.surfaceContainerLow,
+                                    border = BorderStroke(
+                                        0.8.dp,
+                                        if (autoPlayWhiteNoiseOnSleep) sleepAccent.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                    ),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    ) {
+                                        Checkbox(
+                                            checked = autoPlayWhiteNoiseOnSleep,
+                                            onCheckedChange = onAutoPlayWhiteNoiseOnSleepChanged,
+                                            colors = CheckboxDefaults.colors(checkedColor = sleepAccent),
+                                        )
+                                        Icon(
+                                            imageVector = AppIcons.SoundWave,
+                                            contentDescription = null,
+                                            tint = sleepAccent,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(
+                                            text = "同时播放白噪声（随睡眠结束自动渐弱）",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 

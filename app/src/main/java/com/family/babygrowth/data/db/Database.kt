@@ -391,6 +391,9 @@ interface BabyDao {
     @Query("SELECT * FROM care_log WHERE childId = :childId AND kind = 'SLEEP' AND end IS NULL ORDER BY start DESC, id DESC")
     fun activeSleep(childId: Long): Flow<List<CareLog>>
 
+    @Query("SELECT * FROM care_log WHERE childId = :childId AND kind = 'SLEEP' AND end IS NULL ORDER BY start DESC, id DESC")
+    suspend fun activeSleepOnce(childId: Long): List<CareLog>
+
     @Query("SELECT * FROM care_log WHERE childId = :childId AND kind = 'SLEEP' AND end IS NOT NULL ORDER BY end DESC, id DESC LIMIT 1")
     fun latestCompletedSleep(childId: Long): Flow<CareLog?>
 

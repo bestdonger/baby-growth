@@ -869,6 +869,35 @@ class BabyRepository(
 
     fun allSolidLogs(childId: Long): Flow<List<CareLog>> = dao.allSolidLogs(childId)
     fun activeSleepLogs(childId: Long): Flow<List<CareLog>> = dao.activeSleep(childId)
+    suspend fun activeSleepLogsOnce(childId: Long): List<CareLog> = dao.activeSleepOnce(childId)
+    suspend fun careById(id: Long): CareLog? = dao.careById(id)
+
+    /**
+     * 原子化开启唯一睡眠计时：事务内先检视该宝宝是否已有未结束睡眠记录，避免连续快速点击创建重复计时或错绑白噪声。
+     * 返回实际落库的 CareLog（含最终 id 与 syncId）；若已存在进行中睡眠则返回 null。
+     */
+    suspend fun startActiveSleepIfNone(childId: Long, startMillis: Long, note: String): CareLog? {
+        val now = System.currentTimeMillis()
+        val inserted = db.withTransaction {
+            if (dao.activeSleepOnce(childId).isNotEmpty()) return@withTransaction null
+            val candidate = CareLog(
+                childId = childId,
+                kind = CareKind.SLEEP,
+                start = startMillis,
+                end = null,
+                note = note.trim(),
+                syncId = newSyncId(""),
+                updatedAt = now,
+            )
+            val rowId = dao.upsertCare(candidate)
+            dao.clearTombstone(SyncTombstone.CARE, candidate.syncId)
+            if (rowId <= 0L) null else dao.careById(rowId) ?: candidate.copy(id = rowId)
+        }
+        if (inserted != null) {
+            notifyMutated()
+        }
+        return inserted
+    }
     fun latestCompletedSleep(childId: Long): Flow<CareLog?> = dao.latestCompletedSleep(childId)
     fun latestDiaper(childId: Long): Flow<CareLog?> = dao.latestDiaper(childId)
     fun careSince(childId: Long, fromMillis: Long): Flow<List<CareLog>> = dao.careSince(childId, fromMillis)

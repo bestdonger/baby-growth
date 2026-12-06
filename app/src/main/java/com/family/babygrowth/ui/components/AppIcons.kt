@@ -451,4 +451,134 @@ object AppIcons {
             }
         }
     }
+
+    /** 睡眠白噪声：柔和五柱声波 */
+    val SoundWave: ImageVector by lazy {
+        outlineIcon("SoundWave") {
+            strokePath(2.0f) {
+                moveTo(4f, 10.5f)
+                verticalLineTo(13.5f)
+                moveTo(8f, 7.5f)
+                verticalLineTo(16.5f)
+                moveTo(12f, 4.8f)
+                verticalLineTo(19.2f)
+                moveTo(16f, 7.5f)
+                verticalLineTo(16.5f)
+                moveTo(20f, 10.5f)
+                verticalLineTo(13.5f)
+            }
+        }
+    }
+
+    /** 细雨：柔云 + 轻雨点 */
+    val RainDrop: ImageVector by lazy {
+        outlineIcon("RainDrop") {
+            strokePath {
+                moveTo(7.2f, 14f)
+                horizontalLineTo(17.2f)
+                arcToRelative(3.2f, 3.2f, 0f, false, false, 0.5f, -6.35f)
+                arcToRelative(4.8f, 4.8f, 0f, false, false, -9.2f, -1.2f)
+                arcToRelative(3.5f, 3.5f, 0f, false, false, -1.3f, 7.55f)
+                close()
+            }
+            strokePath(1.8f) {
+                moveTo(8.5f, 17f)
+                lineTo(7.8f, 19.5f)
+                moveTo(12.2f, 17f)
+                lineTo(11.5f, 19.5f)
+                moveTo(15.9f, 17f)
+                lineTo(15.2f, 19.5f)
+            }
+        }
+    }
+
+    /** 海浪：两层舒缓波纹 */
+    val OceanWave: ImageVector by lazy {
+        outlineIcon("OceanWave") {
+            strokePath(1.9f) {
+                moveTo(3.5f, 10f)
+                curveTo(5.5f, 7.5f, 8.2f, 7.5f, 10.2f, 10f)
+                curveTo(12.2f, 12.5f, 14.8f, 12.5f, 16.8f, 10f)
+                curveTo(18.1f, 8.4f, 19.4f, 8.1f, 20.5f, 8.8f)
+            }
+            strokePath(1.9f) {
+                moveTo(3.5f, 15.8f)
+                curveTo(5.5f, 13.3f, 8.2f, 13.3f, 10.2f, 15.8f)
+                curveTo(12.2f, 18.3f, 14.8f, 18.3f, 16.8f, 15.8f)
+                curveTo(18.1f, 14.2f, 19.4f, 13.9f, 20.5f, 14.6f)
+            }
+        }
+    }
+
+    /** 柔和胎音：心形 + 温和律动波 */
+    val WombHeart: ImageVector by lazy {
+        outlineIcon("WombHeart") {
+            strokePath {
+                moveTo(12f, 19.5f)
+                curveTo(7.2f, 16.2f, 4.2f, 13f, 4.2f, 9.4f)
+                arcToRelative(4.2f, 4.2f, 0f, false, true, 7.8f, -2.1f)
+                arcToRelative(4.2f, 4.2f, 0f, false, true, 7.8f, 2.1f)
+                curveTo(19.8f, 13f, 16.8f, 16.2f, 12f, 19.5f)
+                close()
+            }
+            strokePath(1.7f) {
+                moveTo(8.2f, 11.4f)
+                horizontalLineTo(10.1f)
+                lineTo(11.1f, 9.3f)
+                lineTo(12.8f, 13.4f)
+                lineTo(13.9f, 11.4f)
+                horizontalLineTo(15.8f)
+            }
+        }
+    }
+
+    /** 柔风：空气流动线 */
+    val SoftWind: ImageVector by lazy {
+        outlineIcon("SoftWind") {
+            strokePath {
+                moveTo(4f, 9.2f)
+                horizontalLineTo(14.5f)
+                arcToRelative(2.2f, 2.2f, 0f, true, false, -2.2f, -2.2f)
+            }
+            strokePath {
+                moveTo(4f, 13.2f)
+                horizontalLineTo(18f)
+                arcToRelative(2.2f, 2.2f, 0f, true, true, -2.2f, 2.2f)
+            }
+            strokePath {
+                moveTo(4f, 17.2f)
+                horizontalLineTo(11.5f)
+            }
+        }
+    }
+
+    /** 暂停双竖线 */
+    val PauseBars: ImageVector by lazy {
+        outlineIcon("PauseBars") {
+            strokePath(2.4f) {
+                moveTo(8.5f, 6.5f)
+                verticalLineTo(17.5f)
+                moveTo(15.5f, 6.5f)
+                verticalLineTo(17.5f)
+            }
+        }
+    }
+
+    /** 停止圆角方块 */
+    val StopSquare: ImageVector by lazy {
+        outlineIcon("StopSquare") {
+            strokePath(2.0f) {
+                moveTo(8f, 6.5f)
+                horizontalLineTo(16f)
+                arcToRelative(1.5f, 1.5f, 0f, false, true, 1.5f, 1.5f)
+                verticalLineTo(16f)
+                arcToRelative(1.5f, 1.5f, 0f, false, true, -1.5f, 1.5f)
+                horizontalLineTo(8f)
+                arcToRelative(1.5f, 1.5f, 0f, false, true, -1.5f, -1.5f)
+                verticalLineTo(8f)
+                arcToRelative(1.5f, 1.5f, 0f, false, true, 1.5f, -1.5f)
+                close()
+            }
+        }
+    }
 }

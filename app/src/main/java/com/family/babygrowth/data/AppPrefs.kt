@@ -84,6 +84,49 @@ class AppPrefs(context: Context) {
     private val _currentMemberSyncId = MutableStateFlow(sp.getString(KEY_CURRENT_MEMBER_SYNC_ID, null)?.ifBlank { null })
     val currentMemberSyncId: StateFlow<String?> = _currentMemberSyncId.asStateFlow()
 
+    private val _whiteNoiseSoundId = MutableStateFlow(
+        sp.getString(KEY_WHITE_NOISE_SOUND, null) ?: com.family.babygrowth.data.audio.WhiteNoiseSound.PINK.id,
+    )
+    val whiteNoiseSoundId: StateFlow<String> = _whiteNoiseSoundId.asStateFlow()
+
+    private val _whiteNoiseVolume = MutableStateFlow(
+        sp.getFloat(KEY_WHITE_NOISE_VOLUME, com.family.babygrowth.data.audio.WhiteNoiseSynthesizer.DEFAULT_VOLUME).coerceIn(0.05f, 1f),
+    )
+    val whiteNoiseVolume: StateFlow<Float> = _whiteNoiseVolume.asStateFlow()
+
+    private val _whiteNoiseTimerMinutes = MutableStateFlow(
+        com.family.babygrowth.data.audio.WhiteNoiseTimerPolicy.sanitizeFixedMinutes(
+            sp.getInt(KEY_WHITE_NOISE_TIMER_MINUTES, com.family.babygrowth.data.audio.WhiteNoiseTimerPolicy.DEFAULT_TIMER_MINUTES),
+        ),
+    )
+    val whiteNoiseTimerMinutes: StateFlow<Int> = _whiteNoiseTimerMinutes.asStateFlow()
+
+    private val _whiteNoiseAutoPlayOnSleep = MutableStateFlow(sp.getBoolean(KEY_WHITE_NOISE_AUTO_PLAY_ON_SLEEP, false))
+    val whiteNoiseAutoPlayOnSleep: StateFlow<Boolean> = _whiteNoiseAutoPlayOnSleep.asStateFlow()
+
+    fun setWhiteNoiseSoundId(soundId: String) {
+        val clean = com.family.babygrowth.data.audio.WhiteNoiseSound.fromId(soundId).id
+        _whiteNoiseSoundId.value = clean
+        sp.edit { putString(KEY_WHITE_NOISE_SOUND, clean) }
+    }
+
+    fun setWhiteNoiseVolume(volume: Float) {
+        val clamped = volume.coerceIn(0.05f, 1f)
+        _whiteNoiseVolume.value = clamped
+        sp.edit { putFloat(KEY_WHITE_NOISE_VOLUME, clamped) }
+    }
+
+    fun setWhiteNoiseTimerMinutes(minutes: Int) {
+        val safe = com.family.babygrowth.data.audio.WhiteNoiseTimerPolicy.sanitizeFixedMinutes(minutes)
+        _whiteNoiseTimerMinutes.value = safe
+        sp.edit { putInt(KEY_WHITE_NOISE_TIMER_MINUTES, safe) }
+    }
+
+    fun setWhiteNoiseAutoPlayOnSleep(enabled: Boolean) {
+        _whiteNoiseAutoPlayOnSleep.value = enabled
+        sp.edit { putBoolean(KEY_WHITE_NOISE_AUTO_PLAY_ON_SLEEP, enabled) }
+    }
+
     fun setCurrentMemberSyncId(syncId: String?) {
         val clean = syncId?.trim()?.ifEmpty { null }
         sp.edit {
@@ -270,6 +313,10 @@ class AppPrefs(context: Context) {
         private const val KEY_PENDING_MEDIA_GC = "pending_media_gc_v1"
         private const val KEY_CURRENT_MEMBER_SYNC_ID = "current_member_sync_id_v1"
         private const val KEY_SYNC_PROTOCOL_LEVEL = "sync_protocol_level_v1"
+        private const val KEY_WHITE_NOISE_SOUND = "white_noise_sound_v1"
+        private const val KEY_WHITE_NOISE_VOLUME = "white_noise_volume_v1"
+        private const val KEY_WHITE_NOISE_TIMER_MINUTES = "white_noise_timer_min_v1"
+        private const val KEY_WHITE_NOISE_AUTO_PLAY_ON_SLEEP = "white_noise_auto_play_on_sleep_v1"
     }
 
     fun syncProtocolLevel(): Int = sp.getInt(KEY_SYNC_PROTOCOL_LEVEL, 0)
