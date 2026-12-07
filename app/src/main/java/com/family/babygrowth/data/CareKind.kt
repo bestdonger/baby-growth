@@ -103,14 +103,27 @@ object Formatters {
         if (originalTimeMillis != null) {
             val origZdt = Instant.ofEpochMilli(originalTimeMillis).atZone(zoneId)
             if (origZdt.toLocalDate() == selectedDate) return originalTimeMillis
-            return selectedDate.atTime(origZdt.toLocalTime()).atZone(zoneId).toInstant().toEpochMilli()
+            return atDatePreservingCalendarDay(selectedDate, origZdt.toLocalTime(), zoneId)
         }
         val nowZdt = nowInstant.atZone(zoneId)
         return if (nowZdt.toLocalDate() == selectedDate) {
             nowInstant.toEpochMilli()
         } else {
-            selectedDate.atTime(nowZdt.toLocalTime()).atZone(zoneId).toInstant().toEpochMilli()
+            atDatePreservingCalendarDay(selectedDate, nowZdt.toLocalTime(), zoneId)
         }
+    }
+
+    private fun atDatePreservingCalendarDay(
+        selectedDate: LocalDate,
+        localTime: LocalTime,
+        zoneId: ZoneId,
+    ): Long {
+        val resolved = selectedDate.atTime(localTime).atZone(zoneId)
+        if (resolved.toLocalDate() == selectedDate) {
+            return resolved.toInstant().toEpochMilli()
+        }
+        // 极少数跨午夜夏令时跳时缺口（如 America/Nuuk 23:00 跳至次日 00:00）回退到所选日期最后一个有效时刻
+        return selectedDate.plusDays(1).atStartOfDay(zoneId).toInstant().minusSeconds(1).toEpochMilli()
     }
 
     fun durationMinutes(minutes: Long): String {

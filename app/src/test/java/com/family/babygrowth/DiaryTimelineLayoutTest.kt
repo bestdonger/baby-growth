@@ -129,6 +129,8 @@ class DiaryTimelineLayoutTest {
         assertEquals("4个月", decChapter.ageChapterLabel)
         assertEquals("2026年12月", decChapter.yearMonthLabel)
         assertEquals(3, decChapter.entryCount)
+        assertEquals(3, decChapter.photoCount)
+        assertEquals(1, decChapter.videoCount)
         assertEquals(4, decChapter.mediaCount)
         assertTrue(decChapter.isFirstChapter)
 
@@ -139,6 +141,7 @@ class DiaryTimelineLayoutTest {
         assertTrue(row1.isFirstInMonth)
         assertFalse(row1.isLastInMonth)
         assertTrue(row1.dayHasMilestone)
+        assertEquals(2, row1.dayEntryCount)
 
         val row2 = layout.rows[2] as DiaryTimelineRow.EntryItem
         assertEquals(11L, row2.entry.id)
@@ -147,6 +150,7 @@ class DiaryTimelineLayoutTest {
         assertFalse(row2.isFirstInMonth)
         assertFalse(row2.isLastInMonth)
         assertTrue(row2.dayHasMilestone)
+        assertEquals(2, row2.dayEntryCount)
 
         val row3 = layout.rows[3] as DiaryTimelineRow.EntryItem
         assertEquals(12L, row3.entry.id)
@@ -156,6 +160,7 @@ class DiaryTimelineLayoutTest {
         assertTrue(row3.isLastInMonth)
         assertFalse(row3.isLastOverall)
         assertFalse(row3.dayHasMilestone)
+        assertEquals(1, row3.dayEntryCount)
 
         val novChapter = layout.rows[4] as DiaryTimelineRow.MonthChapter
         assertEquals("2026-11", novChapter.yearMonthKey)

@@ -17,7 +17,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -74,7 +76,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -789,32 +795,51 @@ fun SlideSelectPhotoSheet(
                         val onPrimaryColor = MaterialTheme.colorScheme.onPrimary
                         val mediaTypeLabel = if (item.isVideo) "视频" else "照片"
 
-                        Box(
-                            modifier = Modifier
-                                .aspectRatio(1f)
-                                .clip(RoundedCornerShape(6.dp))
+                        val tileInteractionModifier = if (usage != null) {
+                            Modifier
                                 .semantics {
-                                    contentDescription = when {
-                                        usage != null -> "$mediaTypeLabel，${usage.badgeText}，不可重复选择"
-                                        isSelected -> "已选第 ${orderIdx + 1} 项$mediaTypeLabel"
-                                        else -> "未选$mediaTypeLabel"
-                                    }
+                                    role = Role.Checkbox
+                                    toggleableState = ToggleableState.Off
+                                    disabled()
+                                    contentDescription = "$mediaTypeLabel，${usage.badgeText}，不可重复选择"
                                 }
-                                .clickable(role = Role.Checkbox) {
-                                    if (usage != null) {
+                                .pointerInput(usage, mediaTypeLabel) {
+                                    detectTapGestures {
                                         disabledTapHint = when (usage) {
                                             MediaUsageStatus.IN_CURRENT_DRAFT -> "该${mediaTypeLabel}已在当前草稿中"
                                             MediaUsageStatus.IN_SAVED_DIARY -> "该${mediaTypeLabel}已发过日记，无需重复选择"
                                         }
+                                    }
+                                }
+                        } else {
+                            Modifier
+                                .semantics {
+                                    contentDescription = if (isSelected) {
+                                        "已选第 ${orderIdx + 1} 项$mediaTypeLabel"
                                     } else {
+                                        "未选$mediaTypeLabel"
+                                    }
+                                }
+                                .toggleable(
+                                    value = isSelected,
+                                    enabled = true,
+                                    role = Role.Checkbox,
+                                    onValueChange = {
                                         selectedIds = SlideSelectHelper.toggleSingle(
                                             current = selectedIds,
                                             id = item.id,
                                             maxSelection = maxSelection,
                                             disabledIds = disabledIds,
                                         )
-                                    }
-                                },
+                                    },
+                                )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .aspectRatio(1f)
+                                .clip(RoundedCornerShape(6.dp))
+                                .then(tileInteractionModifier),
                         ) {
                             if (item.isVideo) {
                                 VideoUriThumbnail(

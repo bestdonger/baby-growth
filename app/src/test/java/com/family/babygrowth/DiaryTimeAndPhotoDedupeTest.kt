@@ -81,6 +81,12 @@ class DiaryTimeAndPhotoDedupeTest {
         val beforeDst = LocalDateTime.of(2026, 3, 7, 2, 30, 15).atZone(ny).toInstant().toEpochMilli()
         val dstMoved = Formatters.resolveDiaryTimeMillis(beforeDst, LocalDate.of(2026, 3, 8), Instant.now(), ny)
         assertEquals(LocalDate.of(2026, 3, 8), Instant.ofEpochMilli(dstMoved).atZone(ny).toLocalDate())
+
+        // 6. 跨午夜夏令时缺口（America/Nuuk 2024-03-30 23:00 跳至 03-31 00:00）：严格保留所选日 2024-03-30
+        val nuuk = ZoneId.of("America/Nuuk")
+        val lateNight = LocalDateTime.of(2024, 3, 29, 23, 30, 0).atZone(nuuk).toInstant().toEpochMilli()
+        val nuukMoved = Formatters.resolveDiaryTimeMillis(lateNight, LocalDate.of(2024, 3, 30), Instant.now(), nuuk)
+        assertEquals(LocalDate.of(2024, 3, 30), Instant.ofEpochMilli(nuukMoved).atZone(nuuk).toLocalDate())
     }
 
     @Test
@@ -144,9 +150,11 @@ class DiaryTimeAndPhotoDedupeTest {
     }
 
     @Test
-    fun mediaSourceMetaAndMatcher_handlePerVolumeVersionsPhotoPickerSurrogateNameAndDistinctRowKeys() {
+    fun mediaSourceMetaAndMatcher_requireVerifiedRowOrContentHashAndNeverBlockDistinctMedia() {
         val versionsV1 = mapOf("external_primary" to "v1", "sdcard_1" to "sd_v1")
         val versionsSdChanged = mapOf("external_primary" to "v1", "sdcard_1" to "sd_v2")
+        val shaA = "a".repeat(64)
+        val shaB = "b".repeat(64)
         val imgA = MediaSourceMeta(
             volumeName = "external_primary",
             mediaKind = MediaSourceMeta.KIND_IMAGE,
@@ -155,6 +163,7 @@ class DiaryTimeAndPhotoDedupeTest {
             displayName = "IMG_001.JPG",
             sizeBytes = 204800L,
             dateTakenMs = 1_765_000_000_000L,
+            contentSha256 = shaA,
         )
         val sdCardImg = MediaSourceMeta(
             volumeName = "sdcard_1",
@@ -165,22 +174,16 @@ class DiaryTimeAndPhotoDedupeTest {
             sizeBytes = 300_000L,
             dateTakenMs = 1_765_000_001_000L,
         )
-        val imgUnknownTaken = MediaSourceMeta(
+        val docOnlyWithoutHash = MediaSourceMeta(
             volumeName = "",
             mediaKind = MediaSourceMeta.KIND_IMAGE,
             mediaRowId = null,
             displayName = "IMG_001.JPG",
             sizeBytes = 204800L,
-            dateTakenMs = 0L, // 未知拍摄时间，绝不参与模糊匹配
+            dateTakenMs = 0L,
+            contentSha256 = "",
         )
-        val vidNoDuration = MediaSourceMeta(
-            volumeName = "",
-            mediaKind = MediaSourceMeta.KIND_VIDEO,
-            mediaRowId = null,
-            displayName = "VID_001.MP4",
-            sizeBytes = 9_000_000L,
-            durationMs = 0L,
-        )
+        val docWithHash = docOnlyWithoutHash.copy(contentSha256 = shaA)
 
         // 1. 按卷校验 MediaStore 版本 + 字节数防复用保护：仅变更的 sdcard_1 行键失效，external_primary 仍有效
         assertEquals("external_primary|IMG|1001|204800", imgA.reliableRowKey(versionsV1))
@@ -188,14 +191,13 @@ class DiaryTimeAndPhotoDedupeTest {
         assertEquals("external_primary|IMG|1001|204800", imgA.reliableRowKey(versionsSdChanged))
         assertNull(sdCardImg.reliableRowKey(versionsSdChanged))
         // 即使旧版 Android 同卷同 rowId 被新照片复用，不同字节数也会生成不同行键，绝不误锁新照片
-        val reusedRowDifferentFile = imgA.copy(sizeBytes = 999_999L, dateTakenMs = 1_765_999_000_000L)
+        val reusedRowDifferentFile = imgA.copy(sizeBytes = 999_999L, dateTakenMs = 1_765_999_000_000L, contentSha256 = shaB)
         assertFalse(imgA.reliableRowKey(versionsV1) == reusedRowDifferentFile.reliableRowKey(versionsV1))
-        // 空版本映射时行键不可验证，自动失效防误锁
+        // 空版本映射时行键不可验证，自动失效防误锁；但已验证内容哈希依然可靠
         assertNull(imgA.reliableRowKey(emptyMap()))
-        assertEquals("IMG|204800|1765000000000", imgA.strictMetaKey())
-        assertNull(imgUnknownTaken.strictMetaKey())
-        assertFalse(imgUnknownTaken.hasReliableIdentity(versionsV1))
-        assertNull(vidNoDuration.strictMetaKey())
+        assertEquals("IMG|$shaA", imgA.verifiedContentKey())
+        assertFalse(docOnlyWithoutHash.hasReliableIdentity(versionsV1))
+        assertTrue(docWithHash.hasReliableIdentity(versionsV1))
 
         // 2. 草稿优先于历史已发过
         val matcher = UsedMediaMatcher.build(
@@ -205,41 +207,56 @@ class DiaryTimeAndPhotoDedupeTest {
         )
         assertEquals(MediaUsageStatus.IN_CURRENT_DRAFT, matcher.match(imgA))
 
-        // 3. Android 13+ 系统相册代理 URI（合成数字文件名 "1000012345.jpg"，无行键）仍能精准命中应用内已导入的 IMG_001.JPG
+        // 3. 系统相册 / ACTION_OPEN_DOCUMENT（无 MediaStore 行、甚至无拍摄时间）：凭内容 SHA-256 精确去重
         val savedOnlyMatcher = UsedMediaMatcher.build(
             draftMetas = emptyList(),
             savedMetas = listOf(imgA),
             volumeVersions = versionsV1,
         )
-        val pickerSurrogatePhoto = MediaSourceMeta(
+        val pickerSameContent = MediaSourceMeta(
             volumeName = "",
             mediaKind = MediaSourceMeta.KIND_IMAGE,
             mediaRowId = null,
             displayName = "1000012345.jpg",
             sizeBytes = 204800L,
-            dateTakenMs = 1_765_000_000_000L,
+            dateTakenMs = 0L,
+            contentSha256 = shaA,
         )
-        assertEquals(MediaUsageStatus.IN_SAVED_DIARY, savedOnlyMatcher.match(pickerSurrogatePhoto))
-        assertNull(savedOnlyMatcher.match(imgUnknownTaken))
+        assertEquals(MediaUsageStatus.IN_SAVED_DIARY, savedOnlyMatcher.match(pickerSameContent))
+        assertNull(savedOnlyMatcher.match(docOnlyWithoutHash))
 
-        // 4. 两条有效可靠行键不同但元数据（大小+时长/拍摄时间）完全一致的媒体，绝不互相误锁
-        val vidRow1 = MediaSourceMeta(
-            volumeName = "external_primary",
+        // 4. 关键回归：系统选择器导入的视频 A 与另一段大小+时长完全相同但内容不同的视频 B，绝不互相误拦！
+        val pickerVideoA = MediaSourceMeta(
+            volumeName = "",
             mediaKind = MediaSourceMeta.KIND_VIDEO,
-            mediaRowId = 201L,
-            mediaStoreVersion = "v1",
-            displayName = "CLIP.MP4",
+            mediaRowId = null,
+            displayName = "100001.mp4",
             sizeBytes = 5_000_000L,
             durationMs = 12_000L,
+            contentSha256 = shaA,
         )
-        val vidRow2SameMeta = vidRow1.copy(mediaRowId = 202L)
+        val galleryVideoBSameSizeAndDuration = MediaSourceMeta(
+            volumeName = "external_primary",
+            mediaKind = MediaSourceMeta.KIND_VIDEO,
+            mediaRowId = 202L,
+            mediaStoreVersion = "v1",
+            displayName = "CLIP_B.MP4",
+            sizeBytes = 5_000_000L,
+            durationMs = 12_000L,
+            contentSha256 = "", // 图库网格滚动态仅持有行键
+        )
+        val pickerVideoBSameSizeAndDuration = pickerVideoA.copy(
+            displayName = "100002.mp4",
+            contentSha256 = shaB,
+        )
         val vidMatcher = UsedMediaMatcher.build(
             draftMetas = emptyList(),
-            savedMetas = listOf(vidRow1),
+            savedMetas = listOf(pickerVideoA),
             volumeVersions = versionsV1,
         )
-        assertEquals(MediaUsageStatus.IN_SAVED_DIARY, vidMatcher.match(vidRow1))
-        assertNull(vidMatcher.match(vidRow2SameMeta))
+        assertEquals(MediaUsageStatus.IN_SAVED_DIARY, vidMatcher.match(pickerVideoA))
+        assertNull(vidMatcher.match(galleryVideoBSameSizeAndDuration))
+        assertNull(vidMatcher.match(pickerVideoBSameSizeAndDuration))
 
         // 5. 移除/删除后不再在集合中，立即解锁
         val unlockedMatcher = UsedMediaMatcher.build(emptyList(), emptyList(), versionsV1)

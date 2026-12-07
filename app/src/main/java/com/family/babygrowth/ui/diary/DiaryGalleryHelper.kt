@@ -84,10 +84,12 @@ sealed interface DiaryTimelineRow {
         val ageChapterLabel: String,
         val yearMonthLabel: String,
         val entryCount: Int,
-        val mediaCount: Int,
+        val photoCount: Int,
+        val videoCount: Int,
         val isFirstChapter: Boolean,
     ) : DiaryTimelineRow {
         override val key: String = "chapter_$yearMonthKey"
+        val mediaCount: Int get() = photoCount + videoCount
     }
 
     data class EntryItem(
@@ -100,6 +102,7 @@ sealed interface DiaryTimelineRow {
         val isLastInMonth: Boolean,
         val isLastOverall: Boolean,
         val dayHasMilestone: Boolean,
+        val dayEntryCount: Int = 1,
     ) : DiaryTimelineRow {
         override val key: String = "entry_${entry.id}"
     }
@@ -160,7 +163,8 @@ object DiaryGalleryHelper {
             val photos: List<Photo>,
             val date: LocalDate,
             val yearMonth: YearMonth,
-            val mediaCount: Int,
+            val photoCount: Int,
+            val videoCount: Int,
         )
 
         val byMonth = LinkedHashMap<YearMonth, MutableList<DatedEntry>>()
@@ -174,7 +178,8 @@ object DiaryGalleryHelper {
                     photos = photos,
                     date = date,
                     yearMonth = ym,
-                    mediaCount = photos.size + videoCount,
+                    photoCount = photos.size,
+                    videoCount = videoCount,
                 ),
             )
         }
@@ -193,7 +198,8 @@ object DiaryGalleryHelper {
                     ageChapterLabel = formatAgeChapterLabel(childBirthDay, latestDateInMonth),
                     yearMonthLabel = "${ym.year}年${ym.monthValue}月",
                     entryCount = monthEntries.size,
-                    mediaCount = monthEntries.sumOf { it.mediaCount },
+                    photoCount = monthEntries.sumOf { it.photoCount },
+                    videoCount = monthEntries.sumOf { it.videoCount },
                     isFirstChapter = monthIdx == 0,
                 ),
             )
@@ -212,6 +218,7 @@ object DiaryGalleryHelper {
             dayGroups.forEachIndexed { dayIdx, (dayDate, dayEntries) ->
                 val dayHasMilestone = dayEntries.any { !it.entry.milestone.isNullOrBlank() }
                 val isLastDayInMonth = dayIdx == dayGroups.lastIndex
+                val dayEntryCount = dayEntries.size
                 dayEntries.forEachIndexed { inDayIdx, dated ->
                     val isFirstInMonth = monthEntryCursor == 0
                     val isLastInMonth = monthEntryCursor == monthEntryTotal - 1
@@ -227,6 +234,7 @@ object DiaryGalleryHelper {
                             isLastInMonth = isLastInMonth,
                             isLastOverall = isLastMonth && isLastDayInMonth && inDayIdx == dayEntries.lastIndex,
                             dayHasMilestone = dayHasMilestone,
+                            dayEntryCount = dayEntryCount,
                         ),
                     )
                     entryIdToRowIndex[dated.entry.id] = rowIdx

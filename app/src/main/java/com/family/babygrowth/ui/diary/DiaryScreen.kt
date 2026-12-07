@@ -1698,11 +1698,11 @@ private fun DiaryMonthChapterHeader(
     modifier: Modifier = Modifier,
 ) {
     val cs = MaterialTheme.colorScheme
-    val countSummary = if (chapter.mediaCount > 0) {
-        "${chapter.entryCount}篇 · ${chapter.mediaCount}张"
-    } else {
-        "${chapter.entryCount}篇"
-    }
+    val countSummary = buildList {
+        add("${chapter.entryCount}篇")
+        if (chapter.photoCount > 0) add("${chapter.photoCount}张")
+        if (chapter.videoCount > 0) add("${chapter.videoCount}视频")
+    }.joinToString(" · ")
     Row(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.Bottom,
@@ -1756,7 +1756,7 @@ private fun DiaryMonthChapterHeader(
                 fontFeatureSettings = "tnum",
                 platformStyle = PlatformTextStyle(includeFontPadding = false),
             ),
-            color = cs.onSurfaceVariant.copy(alpha = 0.84f),
+            color = cs.onSurfaceVariant,
             maxLines = 1,
             softWrap = false,
         )
@@ -1946,40 +1946,60 @@ private fun DiaryTimelineEntryRow(
                 .fillMaxWidth()
                 .padding(start = 24.dp, bottom = bottomGap),
         ) {
-            // 同日仅在第一条展示横排日期头（去掉卡片内左侧灰框日期块，把宽幅留给卡片和照片）
+            // 同日仅在第一条展示横排日期头（多篇时右侧显示「共N篇」，与月龄章节计数右对齐呼应）
             if (item.isFirstInDay) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.Bottom,
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(bottom = 8.dp),
                 ) {
-                    Text(
-                        text = "${entryDate.monthValue}月${entryDate.dayOfMonth}日",
-                        style = MaterialTheme.typography.titleSmall.copy(
-                            fontSize = 15.sp,
-                            lineHeight = 20.sp,
-                            fontFeatureSettings = "tnum",
-                            platformStyle = PlatformTextStyle(includeFontPadding = false),
-                        ),
-                        fontWeight = FontWeight.Bold,
-                        color = cs.onBackground,
-                        maxLines = 1,
-                        modifier = Modifier.alignByBaseline(),
-                    )
-                    Text(
-                        text = "$weekdayLabel · $entryAgeLabel",
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontSize = 12.sp,
-                            lineHeight = 16.sp,
-                            platformStyle = PlatformTextStyle(includeFontPadding = false),
-                        ),
-                        color = cs.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.alignByBaseline(),
-                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.weight(1f, fill = false),
+                    ) {
+                        Text(
+                            text = "${entryDate.monthValue}月${entryDate.dayOfMonth}日",
+                            style = MaterialTheme.typography.titleSmall.copy(
+                                fontSize = 15.sp,
+                                lineHeight = 20.sp,
+                                fontFeatureSettings = "tnum",
+                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            ),
+                            fontWeight = FontWeight.Bold,
+                            color = cs.onBackground,
+                            maxLines = 1,
+                            modifier = Modifier.alignByBaseline(),
+                        )
+                        Text(
+                            text = "$weekdayLabel · $entryAgeLabel",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            ),
+                            color = cs.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.alignByBaseline(),
+                        )
+                    }
+                    if (item.dayEntryCount > 1) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "共${item.dayEntryCount}篇",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 11.5.sp,
+                                fontFeatureSettings = "tnum",
+                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            ),
+                            color = cs.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                 }
             }
 

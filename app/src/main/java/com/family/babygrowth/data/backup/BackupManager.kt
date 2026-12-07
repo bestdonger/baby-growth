@@ -892,8 +892,11 @@ class BackupManager(
 
         if (result.localNeedsUpdate) {
             prefs.setActiveChildId(nextActiveId)
-            // 仅删除本次合并中确实被移除的旧引用照片，不扫描删除未保存的编辑器草稿照片
+            // 仅删除本次合并中确实被移除的旧引用照片，不扫描删除未保存的编辑器草稿照片，并同步清理本机来源索引
             removedPhotos.forEach { photoStore.delete(it) }
+            if (removedPhotos.isNotEmpty()) {
+                mediaSourceStore?.removePaths(removedPhotos)
+            }
             committedBefore?.let { before ->
                 runCatching { onCommitted?.invoke(before, result.merged) }
             }
@@ -1498,8 +1501,20 @@ class BackupManager(
                         )
                     }
 
-                    // 立刻在 NonCancellable 中执行同步游标失效与本机图库映射清空，避免恢复后旧映射错位
-                    mediaSourceStore?.clearAll()
+                    // 立刻在 NonCancellable 中执行同步游标失效与本机图库映射同步：
+                    // 文字恢复按事务后实际落库的全部附件（含旧备份保留的本机视频）保留已验证来源映射，全量媒体恢复因替换照片目录而整表清空
+                    if (isTextOnly) {
+                        val committedVideoRefs = db.dao().allDiaryVideos()
+                            .flatMap { listOf(it.videoPath, it.posterPath) }
+                            .filter { it.isNotBlank() }
+                        val survivingLocalRefs = (BackupCodec.referencedMediaPaths(p) + committedVideoRefs)
+                            .asSequence()
+                            .filter { rel -> photoStore.fileOfOrNull(rel)?.exists() == true }
+                            .toSet()
+                        mediaSourceStore?.retainOnlyPaths(survivingLocalRefs)
+                    } else {
+                        mediaSourceStore?.clearAll()
+                    }
                     onDbCommitted?.invoke(p.mediaMode)
                     runCatching { cursorMarker.delete() }
 

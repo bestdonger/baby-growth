@@ -10,6 +10,8 @@ import androidx.core.util.AtomicFile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,6 +23,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.security.MessageDigest
 
 enum class MediaUsageStatus(val badgeText: String) {
     IN_CURRENT_DRAFT("本篇已选"),
@@ -29,12 +32,10 @@ enum class MediaUsageStatus(val badgeText: String) {
 
 /**
  * 本机相册媒体来源指纹（纯本机，不参与云同步与备份）：
- * - 可靠行键：`volumeName|mediaKind|mediaRowId`，按实际卷校验 MediaStore 版本；
- *   当版本无法校验或已变更时自动失效并退回跨入口元数据匹配，防止重建图库索引后误锁；
- * - 跨入口元数据键（兼容 Android 13+ Photo Picker 合成数字文件名）：
- *   图片使用 `IMG|sizeBytes|dateTakenMs`（严格要求 sizeBytes > 0 且 dateTakenMs > 0），
- *   视频使用 `VID|sizeBytes|durationMs`（严格要求 sizeBytes > 0 且 durationMs > 0）；
- *   且绝不覆盖两条已确认不同的可靠行键。
+ * - 可靠行键：`volumeName|mediaKind|mediaRowId|sizeBytes`，按实际卷校验 MediaStore 版本；
+ * - 可靠内容指纹：`mediaKind|contentSha256`，在 IO 导入阶段对源文件流计算 SHA-256，
+ *   兼顾 Android 13+ Photo Picker、ACTION_OPEN_DOCUMENT 兜底文件与跨入口去重，
+ *   绝不凭弱元数据（文件大小 + 时长/拍摄时间）误锁不同照片或视频。
  */
 @Serializable
 data class MediaSourceMeta(
@@ -46,6 +47,7 @@ data class MediaSourceMeta(
     val sizeBytes: Long = -1L,
     val dateTakenMs: Long = 0L,
     val durationMs: Long = 0L,
+    val contentSha256: String = "",
 ) {
     fun reliableRowKey(volumeVersions: Map<String, String> = emptyMap()): String? {
         val rowId = mediaRowId ?: return null
@@ -58,16 +60,14 @@ data class MediaSourceMeta(
         return "$volumeName|$mediaKind|$rowId$sizeGuard"
     }
 
-    fun strictMetaKey(): String? {
-        if (sizeBytes <= 0L) return null
-        return when (mediaKind) {
-            KIND_VIDEO -> if (durationMs > 0L) "VID|$sizeBytes|$durationMs" else null
-            else -> if (dateTakenMs > 0L) "IMG|$sizeBytes|$dateTakenMs" else null
-        }
+    fun verifiedContentKey(): String? {
+        val digest = contentSha256.trim().lowercase()
+        if (digest.length < 32) return null
+        return "$mediaKind|$digest"
     }
 
     fun hasReliableIdentity(volumeVersions: Map<String, String> = emptyMap()): Boolean =
-        reliableRowKey(volumeVersions) != null || strictMetaKey() != null
+        reliableRowKey(volumeVersions) != null || verifiedContentKey() != null
 
     companion object {
         const val KIND_IMAGE = "IMG"
@@ -77,43 +77,31 @@ data class MediaSourceMeta(
 
 /**
  * O(1) 哈希匹配器（纯 JVM 可单测）：
- * - 当候选与历史记录双方都拥有有效可靠行键时，严格按行键匹配，绝不因元数据相同而误锁不同媒体行；
- * - 当任一方缺少可靠行键（例如来自 Android System Photo Picker 代理 URI 或卷版本已失效）时，
- *   使用不依赖合成文件名的 `strictMetaKey` 跨入口去重。
+ * - 仅接受经过验证的可靠行键（volume|kind|rowId|sizeBytes + 卷版本匹配）或源文件内容 SHA-256 指纹；
+ * - 绝不因弱元数据（大小+时长/时间戳巧合）误拦不同的有效照片或视频。
  */
 data class UsedMediaMatcher(
     val draftRowKeys: Set<String> = emptySet(),
     val savedRowKeys: Set<String> = emptySet(),
-    val draftNoRowMetaKeys: Set<String> = emptySet(),
-    val savedNoRowMetaKeys: Set<String> = emptySet(),
-    val draftAllMetaKeys: Set<String> = emptySet(),
-    val savedAllMetaKeys: Set<String> = emptySet(),
+    val draftContentKeys: Set<String> = emptySet(),
+    val savedContentKeys: Set<String> = emptySet(),
     val volumeVersions: Map<String, String> = emptyMap(),
 ) {
     fun isEmpty(): Boolean =
         draftRowKeys.isEmpty() &&
             savedRowKeys.isEmpty() &&
-            draftNoRowMetaKeys.isEmpty() &&
-            savedNoRowMetaKeys.isEmpty() &&
-            draftAllMetaKeys.isEmpty() &&
-            savedAllMetaKeys.isEmpty()
+            draftContentKeys.isEmpty() &&
+            savedContentKeys.isEmpty()
 
     fun match(meta: MediaSourceMeta): MediaUsageStatus? {
         if (isEmpty()) return null
         val rowKey = meta.reliableRowKey(volumeVersions)
-        val metaKey = meta.strictMetaKey()
-        if (rowKey != null) {
-            if (rowKey in draftRowKeys || (metaKey != null && metaKey in draftNoRowMetaKeys)) {
-                return MediaUsageStatus.IN_CURRENT_DRAFT
-            }
-            if (rowKey in savedRowKeys || (metaKey != null && metaKey in savedNoRowMetaKeys)) {
-                return MediaUsageStatus.IN_SAVED_DIARY
-            }
-            return null
+        val contentKey = meta.verifiedContentKey()
+        if ((rowKey != null && rowKey in draftRowKeys) || (contentKey != null && contentKey in draftContentKeys)) {
+            return MediaUsageStatus.IN_CURRENT_DRAFT
         }
-        if (metaKey != null) {
-            if (metaKey in draftAllMetaKeys) return MediaUsageStatus.IN_CURRENT_DRAFT
-            if (metaKey in savedAllMetaKeys) return MediaUsageStatus.IN_SAVED_DIARY
+        if ((rowKey != null && rowKey in savedRowKeys) || (contentKey != null && contentKey in savedContentKeys)) {
+            return MediaUsageStatus.IN_SAVED_DIARY
         }
         return null
     }
@@ -127,38 +115,22 @@ data class UsedMediaMatcher(
             volumeVersions: Map<String, String> = emptyMap(),
         ): UsedMediaMatcher {
             val dRows = HashSet<String>()
-            val dNoRowMetas = HashSet<String>()
-            val dAllMetas = HashSet<String>()
+            val dContents = HashSet<String>()
             for (m in draftMetas) {
-                val rk = m.reliableRowKey(volumeVersions)
-                val mk = m.strictMetaKey()
-                if (rk != null) {
-                    dRows.add(rk)
-                } else if (mk != null) {
-                    dNoRowMetas.add(mk)
-                }
-                if (mk != null) dAllMetas.add(mk)
+                m.reliableRowKey(volumeVersions)?.let(dRows::add)
+                m.verifiedContentKey()?.let(dContents::add)
             }
             val sRows = HashSet<String>()
-            val sNoRowMetas = HashSet<String>()
-            val sAllMetas = HashSet<String>()
+            val sContents = HashSet<String>()
             for (m in savedMetas) {
-                val rk = m.reliableRowKey(volumeVersions)
-                val mk = m.strictMetaKey()
-                if (rk != null) {
-                    sRows.add(rk)
-                } else if (mk != null) {
-                    sNoRowMetas.add(mk)
-                }
-                if (mk != null) sAllMetas.add(mk)
+                m.reliableRowKey(volumeVersions)?.let(sRows::add)
+                m.verifiedContentKey()?.let(sContents::add)
             }
             return UsedMediaMatcher(
                 draftRowKeys = dRows,
                 savedRowKeys = sRows,
-                draftNoRowMetaKeys = dNoRowMetas,
-                savedNoRowMetaKeys = sNoRowMetas,
-                draftAllMetaKeys = dAllMetas,
-                savedAllMetaKeys = sAllMetas,
+                draftContentKeys = dContents,
+                savedContentKeys = sContents,
                 volumeVersions = volumeVersions,
             )
         }
@@ -228,7 +200,7 @@ class ImportedMediaSourceStore(
                 var changed = false
                 for ((path, meta) in newEntries) {
                     if (path.isBlank()) continue
-                    val hasAnyKey = meta.strictMetaKey() != null ||
+                    val hasAnyKey = meta.verifiedContentKey() != null ||
                         (volumeVersions.isEmpty() && meta.mediaRowId != null && meta.volumeName.isNotBlank() && meta.mediaStoreVersion.isNotBlank()) ||
                         meta.reliableRowKey(volumeVersions) != null
                     if (!hasAnyKey) continue
@@ -265,6 +237,31 @@ class ImportedMediaSourceStore(
         val snapshot = paths.toList()
         ioScope.launch {
             runCatching { removePaths(snapshot) }
+        }
+    }
+
+    suspend fun retainOnlyPaths(keepPaths: Set<String>) {
+        if (keepPaths.isEmpty()) {
+            clearAll()
+            return
+        }
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val cur = ensureLoadedLocked()
+                if (cur.entries.isEmpty()) return@withLock
+                val updated = HashMap<String, MediaSourceMeta>(cur.entries.size)
+                var removedAny = false
+                for ((k, v) in cur.entries) {
+                    if (k in keepPaths) {
+                        updated[k] = v
+                    } else {
+                        removedAny = true
+                    }
+                }
+                if (removedAny) {
+                    publishAndPersistLocked(updated, cur.revision + 1L)
+                }
+            }
         }
     }
 
@@ -371,15 +368,48 @@ class ImportedMediaSourceStore(
             return volume to rowId
         }
 
+        private const val MAX_HASH_BYTES = 80L * 1024L * 1024L
+
+        suspend fun computeUriSha256(
+            context: Context,
+            uri: Uri,
+            maxBytes: Long = MAX_HASH_BYTES,
+        ): String {
+            val ctx = currentCoroutineContext()
+            return try {
+                val digest = MessageDigest.getInstance("SHA-256")
+                val buf = ByteArray(16 * 1024)
+                var total = 0L
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    while (true) {
+                        ctx.ensureActive()
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        if (total > maxBytes) return ""
+                        digest.update(buf, 0, read)
+                    }
+                } ?: return ""
+                if (total <= 0L) return ""
+                digest.digest().joinToString("") { "%02x".format(it) }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                ""
+            }
+        }
+
         /**
          * 在 IO 线程安全读取任意内容 URI（MediaStore / System PhotoPicker / DocumentsProvider）的来源元信息。
          * 对 OEM 不支持的列逐级降级，绝不抛异常阻断导入。
+         * [computeContentHash] 为 true 时同时计算源文件流 SHA-256（受 80MB 上限与协程取消保护），用于跨选择器与无行键文件的无碰撞精确去重。
          */
-        fun readMediaSourceMeta(
+        suspend fun readMediaSourceMeta(
             context: Context,
             uri: Uri,
             isVideo: Boolean,
             volumeVersions: Map<String, String> = currentVolumeVersions(context),
+            computeContentHash: Boolean = false,
         ): MediaSourceMeta {
             val mediaKind = if (isVideo) MediaSourceMeta.KIND_VIDEO else MediaSourceMeta.KIND_IMAGE
             val parsedRow = parseStandardMediaStoreRow(uri, isVideo)
@@ -501,6 +531,7 @@ class ImportedMediaSourceStore(
                 if (rowId != null) "external" else ""
             }
             val rowVersion = if (rowId != null) volumeVersions[resolvedVolume].orEmpty() else ""
+            val contentSha256 = if (computeContentHash) computeUriSha256(context, uri) else ""
 
             return MediaSourceMeta(
                 volumeName = resolvedVolume,
@@ -511,6 +542,7 @@ class ImportedMediaSourceStore(
                 sizeBytes = sizeBytes,
                 dateTakenMs = dateTakenMs,
                 durationMs = durationMs,
+                contentSha256 = contentSha256,
             )
         }
     }

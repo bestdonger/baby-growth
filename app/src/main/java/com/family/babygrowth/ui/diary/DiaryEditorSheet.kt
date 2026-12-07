@@ -107,13 +107,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -284,13 +284,20 @@ internal fun DiaryEditorSheet(
     val draftAdded = remember(initial) { mutableSetOf<String>() }
     val draftSourceMetaByPath = remember(initial) { mutableStateMapOf<String, MediaSourceMeta>() }
     val editorContext = LocalContext.current
-    val volumeVersions = remember(editorContext) { ImportedMediaSourceStore.currentVolumeVersions(editorContext) }
+    val volumeVersionsPair by produceState(initialValue = false to emptyMap<String, String>(), key1 = editorContext) {
+        val loaded = withContext(Dispatchers.IO) {
+            ImportedMediaSourceStore.currentVolumeVersions(editorContext)
+        }
+        value = true to loaded
+    }
+    val volumeVersionsLoaded = volumeVersionsPair.first
+    val volumeVersions = volumeVersionsPair.second
     val fallbackIndexFlow = remember { MutableStateFlow(MediaSourceIndexState(loaded = true)) }
     val mediaIndexState by (mediaSourceStore?.state ?: fallbackIndexFlow).collectAsState()
     LaunchedEffect(mediaSourceStore) {
         mediaSourceStore?.prewarmAsync()
     }
-    val isMatcherReady = savedMediaLoaded && (mediaSourceStore == null || mediaIndexState.loaded)
+    val isMatcherReady = savedMediaLoaded && volumeVersionsLoaded && (mediaSourceStore == null || mediaIndexState.loaded)
     val usedMediaMatcher = remember(
         photoPaths,
         videoDrafts,
@@ -396,11 +403,18 @@ internal fun DiaryEditorSheet(
             var skippedExtraCount = 0
             var committedBatch = false
             try {
-                // 系统相册可能在索引预热前返回：先确保本机索引加载就绪，再基于最新快照构造 matcher
+                // 系统相册可能在索引或卷版本预热前返回：先在 IO 侧就绪，再基于最新快照构造 matcher
+                val effectiveVolumeVersions = if (volumeVersionsLoaded) {
+                    volumeVersions
+                } else {
+                    withContext(Dispatchers.IO) {
+                        ImportedMediaSourceStore.currentVolumeVersions(editorContext)
+                    }
+                }
                 val latestIndexEntries = runCatching { mediaSourceStore?.ensureLoaded()?.entries }
                     .getOrNull()
                     ?: mediaIndexState.entries
-                val matcherSnapshot = if (latestIndexEntries === mediaIndexState.entries) {
+                val matcherSnapshot = if (volumeVersionsLoaded && latestIndexEntries === mediaIndexState.entries) {
                     latestUsedMediaMatcher
                 } else {
                     val draftMetas = buildList {
@@ -410,15 +424,20 @@ internal fun DiaryEditorSheet(
                     val savedMetas = buildList {
                         for (p in otherSavedMediaPaths) latestIndexEntries[p]?.let(::add)
                     }
-                    UsedMediaMatcher.build(draftMetas, savedMetas, volumeVersions)
+                    UsedMediaMatcher.build(draftMetas, savedMetas, effectiveVolumeVersions)
                 }
                 val seenUris = HashSet<String>()
                 val seenRowKeys = HashSet<String>()
-                val seenNoRowMetaKeys = HashSet<String>()
-                val seenAllMetaKeys = HashSet<String>()
+                val seenContentKeys = HashSet<String>()
                 var acceptedCount = 0
 
-                for (item in rawItems) {
+                for (idx in rawItems.indices) {
+                    // 单次最多导入 9 项：填满 9 个名额后立刻中止，避免 ACTION_OPEN_DOCUMENT 多选上百项时继续探测阻塞编辑器
+                    if (acceptedCount >= maxPerBatch) {
+                        skippedExtraCount += rawItems.size - idx
+                        break
+                    }
+                    val item = rawItems[idx]
                     val uriKey = item.uri.toString()
                     if (!seenUris.add(uriKey)) {
                         skippedDuplicateCount++
@@ -426,28 +445,31 @@ internal fun DiaryEditorSheet(
                     }
                     val (isVideo, sourceMeta) = withContext(Dispatchers.IO) {
                         val v = item.knownIsVideo ?: photoStore.isVideoUri(item.uri)
-                        val meta = item.knownMeta ?: ImportedMediaSourceStore.readMediaSourceMeta(
-                            context = editorContext,
-                            uri = item.uri,
-                            isVideo = v,
-                            volumeVersions = volumeVersions,
-                        )
+                        val meta = if (item.knownMeta != null) {
+                            if (item.knownMeta.contentSha256.isBlank()) {
+                                val sha = ImportedMediaSourceStore.computeUriSha256(editorContext, item.uri)
+                                item.knownMeta.copy(contentSha256 = sha)
+                            } else {
+                                item.knownMeta
+                            }
+                        } else {
+                            ImportedMediaSourceStore.readMediaSourceMeta(
+                                context = editorContext,
+                                uri = item.uri,
+                                isVideo = v,
+                                volumeVersions = effectiveVolumeVersions,
+                                computeContentHash = true,
+                            )
+                        }
                         v to meta
                     }
-                    val rowKey = sourceMeta.reliableRowKey(volumeVersions)
-                    val metaKey = sourceMeta.strictMetaKey()
-                    val duplicatedInBatch = if (rowKey != null) {
-                        rowKey in seenRowKeys || (metaKey != null && metaKey in seenNoRowMetaKeys)
-                    } else {
-                        metaKey != null && metaKey in seenAllMetaKeys
-                    }
+                    val rowKey = sourceMeta.reliableRowKey(effectiveVolumeVersions)
+                    val contentKey = sourceMeta.verifiedContentKey()
+                    val duplicatedInBatch = (rowKey != null && rowKey in seenRowKeys) ||
+                        (contentKey != null && contentKey in seenContentKeys)
                     val alreadyUsed = matcherSnapshot.match(sourceMeta) != null || duplicatedInBatch
                     if (alreadyUsed) {
                         skippedDuplicateCount++
-                        continue
-                    }
-                    if (acceptedCount >= maxPerBatch) {
-                        skippedExtraCount++
                         continue
                     }
                     if (isVideo) {
@@ -464,14 +486,9 @@ internal fun DiaryEditorSheet(
                             } else {
                                 sourceMeta
                             }
-                            val finalMetaKey = finalMeta.strictMetaKey()
-                            if (rowKey != null) {
-                                seenRowKeys.add(rowKey)
-                            } else if (finalMetaKey != null) {
-                                seenNoRowMetaKeys.add(finalMetaKey)
-                            }
-                            if (finalMetaKey != null) seenAllMetaKeys.add(finalMetaKey)
-                            if (finalMeta.hasReliableIdentity(volumeVersions)) {
+                            if (rowKey != null) seenRowKeys.add(rowKey)
+                            if (contentKey != null) seenContentKeys.add(contentKey)
+                            if (finalMeta.hasReliableIdentity(effectiveVolumeVersions)) {
                                 importedSources[draft.videoPath] = finalMeta
                             }
                             importedVideos.add(
@@ -496,13 +513,9 @@ internal fun DiaryEditorSheet(
                             failedPhotoCount++
                         } else {
                             acceptedCount++
-                            if (rowKey != null) {
-                                seenRowKeys.add(rowKey)
-                            } else if (metaKey != null) {
-                                seenNoRowMetaKeys.add(metaKey)
-                            }
-                            if (metaKey != null) seenAllMetaKeys.add(metaKey)
-                            if (sourceMeta.hasReliableIdentity(volumeVersions)) {
+                            if (rowKey != null) seenRowKeys.add(rowKey)
+                            if (contentKey != null) seenContentKeys.add(contentKey)
+                            if (sourceMeta.hasReliableIdentity(effectiveVolumeVersions)) {
                                 importedSources[path] = sourceMeta
                             }
                             importedPhotos.add(path)
