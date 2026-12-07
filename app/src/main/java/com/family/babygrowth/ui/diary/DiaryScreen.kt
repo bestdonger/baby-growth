@@ -17,6 +17,9 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -43,6 +46,7 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.exclude
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -56,6 +60,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
@@ -192,7 +207,6 @@ import java.io.File
 import com.family.babygrowth.ui.components.AmbientTopWash
 import com.family.babygrowth.ui.components.AppDatePickerDialog
 import com.family.babygrowth.ui.components.AppRadius
-import com.family.babygrowth.ui.components.KeepsakeSegmentedTabs
 import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
 import com.family.babygrowth.ui.components.LocalFloatingDockPadding
 import com.family.babygrowth.ui.components.specularTopRim
@@ -404,6 +418,22 @@ fun DiaryScreen(
     val displayedMilestoneEntries = remember(milestoneEntries, searchQuery, zone, commentsByDiarySyncId, membersBySyncId) {
         DiarySearchHelper.filter(milestoneEntries, searchQuery, zone, commentsByDiarySyncId, membersBySyncId)
     }
+    val diaryTimelineLayout = remember(displayedDiaryEntries, child.birthDay, videosByDiarySyncId, zone) {
+        DiaryGalleryHelper.buildTimelineLayout(
+            entries = displayedDiaryEntries,
+            childBirthDay = child.birthDay,
+            videosByDiarySyncId = videosByDiarySyncId,
+            zone = zone,
+        )
+    }
+    val milestoneTimelineLayout = remember(displayedMilestoneEntries, child.birthDay, videosByDiarySyncId, zone) {
+        DiaryGalleryHelper.buildTimelineLayout(
+            entries = displayedMilestoneEntries,
+            childBirthDay = child.birthDay,
+            videosByDiarySyncId = videosByDiarySyncId,
+            zone = zone,
+        )
+    }
     val totalMediaCount = remember(entries, videosByDiarySyncId) {
         entries.sumOf { (entry, photos) ->
             photos.size + if (entry.syncId.isNotBlank()) videosByDiarySyncId[entry.syncId].orEmpty().size else 0
@@ -418,17 +448,21 @@ fun DiaryScreen(
         }
     }
 
-    // 照片墙底部「看原日记」切换回日记 Tab 后等待搜索清空且数据就绪并校验 syncId 定位
-    LaunchedEffect(selectedTab, pendingDiaryJump, isLoaded, entries, showMemoriesCard, searchQuery) {
+    // 照片墙底部「看原日记」切换回日记 Tab 后等待搜索清空且数据就绪并校验 syncId 精准定位到时间轴行
+    LaunchedEffect(selectedTab, pendingDiaryJump, isLoaded, displayedDiaryEntries, diaryTimelineLayout, showMemoriesCard, searchQuery) {
         val target = pendingDiaryJump ?: return@LaunchedEffect
         if (selectedTab != 0 || !isLoaded || searchQuery.isNotBlank()) return@LaunchedEffect
-        val idx = DiaryGalleryHelper.resolveEntryIndex(entries, target.entryId, target.entrySyncId)
+        val resolved = DiaryGalleryHelper.resolveTimelineTarget(
+            layout = diaryTimelineLayout,
+            entries = displayedDiaryEntries,
+            entryId = target.entryId,
+            entrySyncId = target.entrySyncId,
+        )
         pendingDiaryJump = null
-        if (idx != null) {
-            val matchedEntryId = entries[idx].first.id
+        if (resolved != null) {
             val headerOffset = if (showMemoriesCard) 1 else 0
-            scrollListToTargetIfNeeded(diaryListState, idx + headerOffset)
-            highlightedEntryId = matchedEntryId
+            scrollListToTargetIfNeeded(diaryListState, resolved.rowIndex + headerOffset)
+            highlightedEntryId = resolved.entryId
         }
     }
 
@@ -482,7 +516,7 @@ fun DiaryScreen(
             MediaTransitionGeometry.shouldShowScrollToTop(
                 firstVisibleIndex = activeState.firstVisibleItemIndex,
                 firstVisibleScrollOffsetPx = activeState.firstVisibleItemScrollOffset,
-                minIndexThreshold = if (selectedTab == 2) 3 else 1,
+                minIndexThreshold = if (selectedTab == 2) 3 else 2,
                 minOffsetPxThreshold = if (selectedTab == 2) Int.MAX_VALUE else scrollTopOffsetThresholdPx,
             )
         }
@@ -625,11 +659,11 @@ fun DiaryScreen(
             },
         ) { innerPadding ->
             Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                KeepsakeSegmentedTabs(
-                    labels = listOf(
-                        "手记 (${entries.size})",
-                        "里程碑 (${milestoneEntries.size})",
-                        "照片墙 ($totalMediaCount)",
+                EditorialDiaryTabs(
+                    tabs = listOf(
+                        "手记" to entries.size,
+                        "里程碑" to milestoneEntries.size,
+                        "照片墙" to totalMediaCount,
                     ),
                     selectedIndex = selectedTab,
                     onSelect = { idx ->
@@ -647,7 +681,7 @@ fun DiaryScreen(
                         }
                     },
                     pagerProgress = { pagerState.currentPage + pagerState.currentPageOffsetFraction },
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp),
                 )
 
             if (searchOpen && selectedTab != 2) {
@@ -883,12 +917,12 @@ fun DiaryScreen(
                     } else {
                         val isMilestoneTab = page == 1
                         val showMilestoneGuideCard = isMilestoneTab && searchQuery.isBlank()
-                        val filtered = if (isMilestoneTab) displayedMilestoneEntries else displayedDiaryEntries
+                        val activeTimeline = if (isMilestoneTab) milestoneTimelineLayout else diaryTimelineLayout
                         val activeListState = if (isMilestoneTab) milestoneListState else diaryListState
                 LazyColumn(
                     state = activeListState,
-                    contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 24.dp + dockPadding),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 24.dp + dockPadding),
+                    verticalArrangement = Arrangement.spacedBy(0.dp),
                     modifier = Modifier
                         .fillMaxSize()
                         .nestedScroll(cancelScrollToTopOnUserDrag)
@@ -896,91 +930,107 @@ fun DiaryScreen(
                 ) {
                     if (!isMilestoneTab && showMemoriesCard) {
                         item(key = "on_this_day_memories") {
-                            DiaryMemoriesCard(
-                                memories = memories,
-                                photoStore = container.photoStore,
-                                onOpenMemory = { mem -> openDetailSheet(mem.entry.id, focusComment = false) },
-                                onDismiss = { dismissedMemoryEpochDay = today.toEpochDay() },
-                            )
+                            Box(modifier = Modifier.padding(top = 6.dp, bottom = 14.dp)) {
+                                DiaryMemoriesCard(
+                                    memories = memories,
+                                    photoStore = container.photoStore,
+                                    onOpenMemory = { mem -> openDetailSheet(mem.entry.id, focusComment = false) },
+                                    onDismiss = { dismissedMemoryEpochDay = today.toEpochDay() },
+                                )
+                            }
                         }
                     }
 
                     if (showMilestoneGuideCard) {
                         item(key = "milestone_reference_guide") {
-                            MilestoneReferenceEntryCard(
-                                childBirthDay = child.birthDay,
-                                entries = entries.map { it.first },
-                                todayEpochDay = today.toEpochDay(),
-                                onOpenGuide = { showMilestoneGuide = true },
-                            )
+                            Box(modifier = Modifier.padding(top = 6.dp, bottom = 14.dp)) {
+                                MilestoneReferenceEntryCard(
+                                    childBirthDay = child.birthDay,
+                                    entries = entries.map { it.first },
+                                    todayEpochDay = today.toEpochDay(),
+                                    onOpenGuide = { showMilestoneGuide = true },
+                                )
+                            }
                         }
                     }
 
-                    if (filtered.isEmpty()) {
+                    if (activeTimeline.rows.isEmpty()) {
                         item(key = "empty") {
-                            EmptyPlaceholder(
-                                title = when {
-                                    searchQuery.isNotBlank() -> "未找到包含「${searchQuery.trim()}」的记录"
-                                    isMilestoneTab -> "还没有里程碑记录"
-                                    else -> "还没有成长日记"
-                                },
-                                subtitle = when {
-                                    searchQuery.isNotBlank() -> "换个关键词试试，或点右上角清空搜索。"
-                                    else -> "点右上角 + 号，记录宝宝的照片、第一次翻身或自定义里程碑吧。"
-                                },
-                            )
+                            Box(modifier = Modifier.padding(top = 12.dp)) {
+                                EmptyPlaceholder(
+                                    title = when {
+                                        searchQuery.isNotBlank() -> "未找到包含「${searchQuery.trim()}」的记录"
+                                        isMilestoneTab -> "还没有里程碑记录"
+                                        else -> "还没有成长日记"
+                                    },
+                                    subtitle = when {
+                                        searchQuery.isNotBlank() -> "换个关键词试试，或点右上角清空搜索。"
+                                        else -> "点右上角 + 号，记录宝宝的照片、第一次翻身或自定义里程碑吧。"
+                                    },
+                                )
+                            }
                         }
                     } else {
-                        items(filtered, key = { it.first.id }) { (entry, photos) ->
-                            val entryVideos = if (entry.syncId.isNotBlank()) videosByDiarySyncId[entry.syncId].orEmpty() else emptyList()
-                            val entryGallery = remember(entry, photos, entryVideos, child.birthDay) {
-                                DiaryGalleryHelper.buildEntryGallery(entry, photos, child.birthDay, videos = entryVideos)
-                            }
-                            val isCardHighlighted = highlightedEntryId == entry.id
-                            val cardBorder by animateColorAsState(
-                                targetValue = if (isCardHighlighted) MaterialTheme.colorScheme.primary else Color.Transparent,
-                                label = "card_highlight",
-                            )
-                            val entryComments = if (entry.syncId.isNotBlank()) commentsByDiarySyncId[entry.syncId].orEmpty() else emptyList()
-                            val cardSource = if (isMilestoneTab) ViewerSource.MILESTONE_CARD else ViewerSource.DIARY_CARD
-                            DiaryCard(
-                                child = child,
-                                entry = entry,
-                                galleryItems = entryGallery,
-                                comments = entryComments,
-                                membersBySyncId = membersBySyncId,
-                                searchQuery = searchQuery,
-                                photoStore = container.photoStore,
-                                highlightBorderColor = cardBorder,
-                                anchorRegistry = anchorRegistry,
-                                anchorSource = cardSource,
-                                onClick = { openDetailSheet(entry.id, focusComment = false) },
-                                onCommentClick = { openDetailSheet(entry.id, focusComment = true) },
-                                onEdit = {
-                                    editing = entry to photos
-                                    showEditor = true
-                                },
-                                onPhotoClick = { photoIndex ->
-                                    if (entryGallery.isNotEmpty()) {
-                                        val safeIdx = photoIndex.coerceIn(0, entryGallery.lastIndex)
-                                        val clicked = entryGallery[safeIdx]
-                                        val openingAnchor = anchorRegistry.resolveAnchor(
-                                            source = cardSource,
-                                            sourceInstanceId = 0L,
-                                            identity = clicked.identity,
-                                            entryId = clicked.entryId,
-                                        )
-                                        viewerSession = PhotoViewerSession(
-                                            photos = entryGallery,
-                                            initialIndex = safeIdx,
-                                            source = cardSource,
-                                            sourceInstanceId = 0L,
-                                            openingAnchor = openingAnchor,
-                                        )
+                        items(activeTimeline.rows, key = { it.key }) { row ->
+                            when (row) {
+                                is DiaryTimelineRow.MonthChapter -> {
+                                    DiaryMonthChapterHeader(chapter = row)
+                                }
+
+                                is DiaryTimelineRow.EntryItem -> {
+                                    val entry = row.entry
+                                    val photos = row.photos
+                                    val entryVideos = if (entry.syncId.isNotBlank()) videosByDiarySyncId[entry.syncId].orEmpty() else emptyList()
+                                    val entryGallery = remember(entry, photos, entryVideos, child.birthDay) {
+                                        DiaryGalleryHelper.buildEntryGallery(entry, photos, child.birthDay, videos = entryVideos)
                                     }
-                                },
-                                onDelete = { deletingEntry = entry to photos },
-                            )
+                                    val isCardHighlighted = highlightedEntryId == entry.id
+                                    val cardBorder by animateColorAsState(
+                                        targetValue = if (isCardHighlighted) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                        label = "card_highlight",
+                                    )
+                                    val entryComments = if (entry.syncId.isNotBlank()) commentsByDiarySyncId[entry.syncId].orEmpty() else emptyList()
+                                    val cardSource = if (isMilestoneTab) ViewerSource.MILESTONE_CARD else ViewerSource.DIARY_CARD
+                                    DiaryTimelineEntryRow(
+                                        child = child,
+                                        item = row,
+                                        galleryItems = entryGallery,
+                                        comments = entryComments,
+                                        membersBySyncId = membersBySyncId,
+                                        searchQuery = searchQuery,
+                                        photoStore = container.photoStore,
+                                        highlightBorderColor = cardBorder,
+                                        anchorRegistry = anchorRegistry,
+                                        anchorSource = cardSource,
+                                        onClick = { openDetailSheet(entry.id, focusComment = false) },
+                                        onCommentClick = { openDetailSheet(entry.id, focusComment = true) },
+                                        onEdit = {
+                                            editing = entry to photos
+                                            showEditor = true
+                                        },
+                                        onPhotoClick = { photoIndex ->
+                                            if (entryGallery.isNotEmpty()) {
+                                                val safeIdx = photoIndex.coerceIn(0, entryGallery.lastIndex)
+                                                val clicked = entryGallery[safeIdx]
+                                                val openingAnchor = anchorRegistry.resolveAnchor(
+                                                    source = cardSource,
+                                                    sourceInstanceId = 0L,
+                                                    identity = clicked.identity,
+                                                    entryId = clicked.entryId,
+                                                )
+                                                viewerSession = PhotoViewerSession(
+                                                    photos = entryGallery,
+                                                    initialIndex = safeIdx,
+                                                    source = cardSource,
+                                                    sourceInstanceId = 0L,
+                                                    openingAnchor = openingAnchor,
+                                                )
+                                            }
+                                        },
+                                        onDelete = { deletingEntry = entry to photos },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1184,16 +1234,26 @@ fun DiaryScreen(
                         targetLazyIndex = target?.rowIndex
                     }
                     ViewerSource.DIARY_CARD -> {
-                        val idx = DiaryGalleryHelper.resolveEntryIndex(displayedDiaryEntries, photo.entryId, photo.entrySyncId)
+                        val target = DiaryGalleryHelper.resolveTimelineTarget(
+                            layout = diaryTimelineLayout,
+                            entries = displayedDiaryEntries,
+                            entryId = photo.entryId,
+                            entrySyncId = photo.entrySyncId,
+                        )
                         val headerOffset = if (showMemoriesCard) 1 else 0
                         targetListState = diaryListState
-                        targetLazyIndex = idx?.let { it + headerOffset }
+                        targetLazyIndex = target?.let { it.rowIndex + headerOffset }
                     }
                     ViewerSource.MILESTONE_CARD -> {
-                        val idx = DiaryGalleryHelper.resolveEntryIndex(displayedMilestoneEntries, photo.entryId, photo.entrySyncId)
+                        val target = DiaryGalleryHelper.resolveTimelineTarget(
+                            layout = milestoneTimelineLayout,
+                            entries = displayedMilestoneEntries,
+                            entryId = photo.entryId,
+                            entrySyncId = photo.entrySyncId,
+                        )
                         val headerOffset = if (searchQuery.isBlank()) 1 else 0
                         targetListState = milestoneListState
-                        targetLazyIndex = idx?.let { it + headerOffset }
+                        targetLazyIndex = target?.let { it.rowIndex + headerOffset }
                     }
                     ViewerSource.DETAIL_SHEET -> {
                         targetListState = detailListState
@@ -1295,16 +1355,20 @@ fun DiaryScreen(
                     ViewerSource.DIARY_CARD -> {
                         val photo = session.photos.getOrNull(dismissedIndex)
                         if (photo != null) {
-                            val idx = DiaryGalleryHelper.resolveEntryIndex(displayedDiaryEntries, photo.entryId, photo.entrySyncId)
-                            if (idx != null) {
-                                val matchedEntryId = displayedDiaryEntries[idx].first.id
+                            val target = DiaryGalleryHelper.resolveTimelineTarget(
+                                layout = diaryTimelineLayout,
+                                entries = displayedDiaryEntries,
+                                entryId = photo.entryId,
+                                entrySyncId = photo.entrySyncId,
+                            )
+                            if (target != null) {
                                 if (didMorphToAnchor) {
-                                    highlightedEntryId = matchedEntryId
+                                    highlightedEntryId = target.entryId
                                 } else {
                                     val headerOffset = if (showMemoriesCard) 1 else 0
                                     scope.launch {
-                                        scrollListToTargetIfNeeded(diaryListState, idx + headerOffset)
-                                        highlightedEntryId = matchedEntryId
+                                        scrollListToTargetIfNeeded(diaryListState, target.rowIndex + headerOffset)
+                                        highlightedEntryId = target.entryId
                                     }
                                 }
                             }
@@ -1314,16 +1378,20 @@ fun DiaryScreen(
                     ViewerSource.MILESTONE_CARD -> {
                         val photo = session.photos.getOrNull(dismissedIndex)
                         if (photo != null) {
-                            val idx = DiaryGalleryHelper.resolveEntryIndex(displayedMilestoneEntries, photo.entryId, photo.entrySyncId)
-                            if (idx != null) {
-                                val matchedEntryId = displayedMilestoneEntries[idx].first.id
+                            val target = DiaryGalleryHelper.resolveTimelineTarget(
+                                layout = milestoneTimelineLayout,
+                                entries = displayedMilestoneEntries,
+                                entryId = photo.entryId,
+                                entrySyncId = photo.entrySyncId,
+                            )
+                            if (target != null) {
                                 if (didMorphToAnchor) {
-                                    highlightedEntryId = matchedEntryId
+                                    highlightedEntryId = target.entryId
                                 } else {
                                     val headerOffset = if (searchQuery.isBlank()) 1 else 0
                                     scope.launch {
-                                        scrollListToTargetIfNeeded(milestoneListState, idx + headerOffset)
-                                        highlightedEntryId = matchedEntryId
+                                        scrollListToTargetIfNeeded(milestoneListState, target.rowIndex + headerOffset)
+                                        highlightedEntryId = target.entryId
                                     }
                                 }
                             }
@@ -1483,438 +1551,1018 @@ private suspend fun scrollListToTargetIfNeeded(
 
 
 @Composable
-private fun DiaryCard(
+private fun EditorialDiaryTabs(
+    tabs: List<Pair<String, Int>>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    pagerProgress: (() -> Float)? = null,
+) {
+    if (tabs.isEmpty()) return
+    val count = tabs.size
+    val cs = MaterialTheme.colorScheme
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val density = LocalDensity.current
+    val fontScale = LocalConfiguration.current.fontScale
+    val animatedIndex by animateFloatAsState(
+        targetValue = selectedIndex.toFloat(),
+        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+        label = "editorial_tab_indicator",
+    )
+    var trackWidthPx by remember { mutableIntStateOf(0) }
+    val scrollState = rememberScrollState()
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val scaleFactor = fontScale.coerceIn(1f, 1.6f)
+            val minTabWidthDp = (92f * scaleFactor).dp
+            val narrowScrollable = maxWidth < minTabWidthDp * count
+            val fixedSlotDp = (108f * scaleFactor).dp
+            val viewportWidthPx = with(density) { maxWidth.toPx() }
+            val fixedSlotPx = with(density) { fixedSlotDp.toPx() }
+
+            LaunchedEffect(selectedIndex, narrowScrollable, fixedSlotPx, viewportWidthPx) {
+                if (narrowScrollable && fixedSlotPx > 0f && viewportWidthPx > 0f) {
+                    val targetCenterPx = (selectedIndex + 0.5f) * fixedSlotPx
+                    val desiredScroll = (targetCenterPx - viewportWidthPx / 2f)
+                        .toInt()
+                        .coerceIn(0, scrollState.maxValue)
+                    scrollState.animateScrollTo(desiredScroll)
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (narrowScrollable) Modifier.horizontalScroll(scrollState) else Modifier)
+                    .onSizeChanged { trackWidthPx = it.width }
+                    .selectableGroup(),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = if (narrowScrollable) Modifier else Modifier.fillMaxWidth(),
+                ) {
+                    tabs.forEachIndexed { idx, (label, badgeCount) ->
+                        val selected = idx == selectedIndex
+                        val titleColor by animateColorAsState(
+                            targetValue = if (selected) cs.onBackground else cs.onSurfaceVariant,
+                            label = "editorial_tab_color_$idx",
+                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = (if (narrowScrollable) Modifier.width(fixedSlotDp) else Modifier.weight(1f))
+                                .heightIn(min = 42.dp)
+                                .selectable(
+                                    selected = selected,
+                                    role = Role.Tab,
+                                    onClick = { onSelect(idx) },
+                                )
+                                .padding(horizontal = 6.dp, vertical = 8.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontSize = 14.sp,
+                                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                    ),
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = titleColor,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (badgeCount > 0) {
+                                    Text(
+                                        text = badgeCount.toString(),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 11.sp,
+                                            fontFeatureSettings = "tnum",
+                                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                        ),
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (selected) cs.primary else cs.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val slotWidthPx = when {
+                    narrowScrollable -> fixedSlotPx
+                    count > 0 && trackWidthPx > 0 -> trackWidthPx.toFloat() / count
+                    else -> 0f
+                }
+                if (slotWidthPx > 0f) {
+                    val slotWidthDp = with(density) { slotWidthPx.toDp() }
+                    val indicatorWidthDp = (slotWidthDp * 0.38f).coerceIn(24.dp, 46.dp)
+                    Box(
+                        contentAlignment = Alignment.BottomCenter,
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .width(slotWidthDp)
+                            .height(3.dp)
+                            .graphicsLayer {
+                                val rawPos = pagerProgress?.invoke() ?: animatedIndex
+                                val clamped = rawPos.coerceIn(0f, (count - 1).toFloat())
+                                val direction = if (isRtl) -1f else 1f
+                                translationX = direction * clamped * slotWidthPx
+                            },
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(indicatorWidthDp)
+                                .height(2.5.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(cs.primary),
+                        )
+                    }
+                }
+            }
+        }
+        HorizontalDivider(
+            thickness = 0.6.dp,
+            color = cs.outlineVariant.copy(alpha = 0.48f),
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DiaryMonthChapterHeader(
+    chapter: DiaryTimelineRow.MonthChapter,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    val countSummary = if (chapter.mediaCount > 0) {
+        "${chapter.entryCount}篇 · ${chapter.mediaCount}张"
+    } else {
+        "${chapter.entryCount}篇"
+    }
+    Row(
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Bottom,
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(
+                top = if (chapter.isFirstChapter) 8.dp else 24.dp,
+                bottom = 12.dp,
+            )
+            .semantics(mergeDescendants = true) { heading() },
+    ) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier.weight(1f, fill = false),
+        ) {
+            Text(
+                text = chapter.ageChapterLabel,
+                style = MaterialTheme.typography.headlineSmall.copy(
+                    fontSize = 22.sp,
+                    lineHeight = 26.sp,
+                    letterSpacing = (-0.3).sp,
+                    fontFeatureSettings = "tnum",
+                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                ),
+                fontWeight = FontWeight.ExtraBold,
+                color = cs.onBackground,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.alignByBaseline(),
+            )
+            Text(
+                text = chapter.yearMonthLabel,
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontSize = 13.sp,
+                    fontFeatureSettings = "tnum",
+                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                ),
+                fontWeight = FontWeight.Medium,
+                color = cs.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.alignByBaseline(),
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = countSummary,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 11.5.sp,
+                fontFeatureSettings = "tnum",
+                platformStyle = PlatformTextStyle(includeFontPadding = false),
+            ),
+            color = cs.onSurfaceVariant.copy(alpha = 0.84f),
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DiaryTimelineEntryRow(
     child: Child,
-    entry: DiaryEntry,
+    item: DiaryTimelineRow.EntryItem,
     galleryItems: List<DiaryGalleryPhoto>,
     comments: List<DiaryComment>,
     membersBySyncId: Map<String, FamilyMember>,
     searchQuery: String,
     photoStore: PhotoStore,
     highlightBorderColor: Color,
-    anchorRegistry: MediaAnchorRegistry? = null,
-    anchorSource: ViewerSource = ViewerSource.DIARY_CARD,
     onClick: () -> Unit,
     onCommentClick: () -> Unit,
     onEdit: () -> Unit,
     onPhotoClick: (Int) -> Unit,
     onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
+    anchorRegistry: MediaAnchorRegistry? = null,
+    anchorSource: ViewerSource = ViewerSource.DIARY_CARD,
 ) {
-    val entryDate = Instant.ofEpochMilli(entry.time).atZone(ZoneId.systemDefault()).toLocalDate()
-    val (weekdayLabel, _) = remember(entryDate, child.birthDay) {
+    val entry = item.entry
+    val entryDate = item.dayDate
+    val (weekdayLabel, entryAgeLabel) = remember(entryDate, child.birthDay) {
         DiaryGalleryHelper.formatEditorDateHeader(entryDate, child.birthDay)
     }
     val authorMember = entry.authorMemberSyncId?.let(membersBySyncId::get)
     val authorName = FamilyRole.resolveDisplayName(authorMember, entry.authorLabelSnapshot)
     var menuExpanded by remember { mutableStateOf(false) }
-    val cardFontScale = LocalConfiguration.current.fontScale
+    val isMilestone = !entry.milestone.isNullOrBlank()
     val isHighlighted = highlightBorderColor.alpha > 0.001f
     val entryTimeSeconds = remember(entry.time) { Formatters.timeWithSeconds(entry.time) }
-    val entryDateTimeSeconds = remember(entry.time) { Formatters.dateTimeWithSeconds(entry.time) }
-    val entryAgeLabel = remember(child.birthDay, entryDate) { Formatters.ageText(child.birthDay, entryDate) }
+    val cs = MaterialTheme.colorScheme
+    val sem = AppTheme.colors
+    val railColor = cs.outlineVariant.copy(alpha = if (sem.isDark) 0.52f else 0.72f)
+    val primaryColor = cs.primary
+    val bgColor = cs.background
+    val subDotColor = cs.outlineVariant.copy(alpha = if (sem.isDark) 0.90f else 1.0f)
 
-    // 精致纸感卡片式日记条目（微渐变 + 柔边 + 轻投影；回跳高亮仅切换边框色与微晕，零重排）
-    KeepsakeSurfaceCard(
-        onClick = onClick,
-        borderColor = if (isHighlighted) highlightBorderColor else null,
-        borderWidth = if (isHighlighted) 1.5.dp else 0.8.dp,
-        accentWash = if (isHighlighted) MaterialTheme.colorScheme.primaryContainer else null,
+    val bottomGap = when {
+        item.isLastInMonth -> 10.dp
+        item.isLastInDay -> 20.dp
+        else -> 14.dp
+    }
+
+    // 极细 1.5dp 连续时间轴由 drawBehind 直接绘制，支持 RTL 镜像、零双重测量开销、同日/同月间无断点
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .drawBehind {
+                val railInset = 7.dp.toPx()
+                val railX = if (layoutDirection == LayoutDirection.Rtl) size.width - railInset else railInset
+                val railStroke = 1.5.dp.toPx()
+                val tailFadePad = 4.dp.toPx()
+                if (item.isFirstInDay) {
+                    val nodeY = 10.dp.toPx()
+                    val nodeRadius = if (item.dayHasMilestone) 4.4.dp.toPx() else 3.8.dp.toPx()
+                    val gapPx = 2.dp.toPx()
+
+                    if (!item.isFirstInMonth) {
+                        val upperEndY = (nodeY - nodeRadius - gapPx).coerceAtLeast(0f)
+                        if (upperEndY > 0f) {
+                            drawLine(
+                                color = railColor,
+                                start = Offset(railX, 0f),
+                                end = Offset(railX, upperEndY),
+                                strokeWidth = railStroke,
+                            )
+                        }
+                    }
+
+                    val lowerStartY = nodeY + nodeRadius + gapPx
+                    if (size.height > lowerStartY) {
+                        if (item.isLastInMonth) {
+                            val fadeEndY = (size.height - tailFadePad).coerceAtLeast(lowerStartY + 1f)
+                            drawLine(
+                                brush = Brush.verticalGradient(
+                                    colors = listOf(railColor, Color.Transparent),
+                                    startY = lowerStartY,
+                                    endY = fadeEndY,
+                                ),
+                                start = Offset(railX, lowerStartY),
+                                end = Offset(railX, fadeEndY),
+                                strokeWidth = railStroke,
+                                cap = StrokeCap.Round,
+                            )
+                        } else {
+                            drawLine(
+                                color = railColor,
+                                start = Offset(railX, lowerStartY),
+                                end = Offset(railX, size.height),
+                                strokeWidth = railStroke,
+                            )
+                        }
+                    }
+
+                    if (item.dayHasMilestone) {
+                        drawCircle(
+                            color = primaryColor.copy(alpha = if (sem.isDark) 0.24f else 0.16f),
+                            radius = 8.dp.toPx(),
+                            center = Offset(railX, nodeY),
+                        )
+                        drawCircle(
+                            color = primaryColor,
+                            radius = nodeRadius,
+                            center = Offset(railX, nodeY),
+                        )
+                    } else {
+                        drawCircle(
+                            color = bgColor,
+                            radius = nodeRadius,
+                            center = Offset(railX, nodeY),
+                        )
+                        drawCircle(
+                            color = primaryColor.copy(alpha = 0.78f),
+                            radius = nodeRadius,
+                            center = Offset(railX, nodeY),
+                            style = Stroke(width = 2.dp.toPx()),
+                        )
+                    }
+                } else {
+                    val subNodeY = 21.dp.toPx()
+                    if (item.isLastInMonth) {
+                        drawLine(
+                            color = railColor,
+                            start = Offset(railX, 0f),
+                            end = Offset(railX, subNodeY),
+                            strokeWidth = railStroke,
+                        )
+                        val fadeEndY = (size.height - tailFadePad).coerceAtLeast(subNodeY + 1f)
+                        if (fadeEndY > subNodeY) {
+                            drawLine(
+                                brush = Brush.verticalGradient(
+                                    colors = listOf(railColor, Color.Transparent),
+                                    startY = subNodeY,
+                                    endY = fadeEndY,
+                                ),
+                                start = Offset(railX, subNodeY),
+                                end = Offset(railX, fadeEndY),
+                                strokeWidth = railStroke,
+                                cap = StrokeCap.Round,
+                            )
+                        }
+                    } else {
+                        drawLine(
+                            color = railColor,
+                            start = Offset(railX, 0f),
+                            end = Offset(railX, size.height),
+                            strokeWidth = railStroke,
+                        )
+                    }
+                    // 同日次条轻量微节点
+                    drawCircle(
+                        color = bgColor,
+                        radius = 4.5.dp.toPx(),
+                        center = Offset(railX, subNodeY),
+                    )
+                    drawCircle(
+                        color = if (isMilestone) primaryColor else subDotColor,
+                        radius = 2.6.dp.toPx(),
+                        center = Offset(railX, subNodeY),
+                    )
+                }
+            },
     ) {
-        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val useCompactTopDate = cardFontScale >= 1.35f || maxWidth < 320.dp
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp),
-            ) {
-                if (!useCompactTopDate) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 24.dp, bottom = bottomGap),
+        ) {
+            // 同日仅在第一条展示横排日期头（释放左侧 60dp 宽幅给照片和排版）
+            if (item.isFirstInDay) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp),
+                ) {
+                    Text(
+                        text = "${entryDate.monthValue}月${entryDate.dayOfMonth}日",
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontSize = 15.sp,
+                            lineHeight = 20.sp,
+                            fontFeatureSettings = "tnum",
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                        ),
+                        fontWeight = FontWeight.Bold,
+                        color = cs.onBackground,
+                        maxLines = 1,
+                        modifier = Modifier.alignByBaseline(),
+                    )
+                    Text(
+                        text = "$weekdayLabel · $entryAgeLabel",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                        ),
+                        color = cs.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.alignByBaseline(),
+                    )
+                }
+            } else if (!isMilestone) {
+                HorizontalDivider(
+                    thickness = 0.6.dp,
+                    color = cs.outlineVariant.copy(alpha = 0.36f),
+                    modifier = Modifier.padding(bottom = 10.dp),
+                )
+            }
+
+            if (isMilestone) {
+                val milestoneShape = RoundedCornerShape(18.dp)
+                val milestoneBg = Brush.verticalGradient(
+                    colors = if (sem.isDark) {
+                        listOf(
+                            sem.brandContainer.copy(alpha = 0.30f),
+                            cs.surfaceContainerLow,
+                        )
+                    } else {
+                        listOf(
+                            sem.brandContainer.copy(alpha = 0.44f),
+                            cs.surface,
+                        )
+                    },
+                )
+                val milestoneBorderColor = if (isHighlighted) {
+                    highlightBorderColor
+                } else {
+                    cs.primary.copy(alpha = if (sem.isDark) 0.28f else 0.18f)
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(milestoneShape)
+                        .background(milestoneBg)
+                        .border(
+                            width = if (isHighlighted) 1.6.dp else 0.85.dp,
+                            color = milestoneBorderColor,
+                            shape = milestoneShape,
+                        )
+                        .clickable(onClick = onClick)
+                        .padding(13.dp),
+                ) {
                     Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier
-                            .width(48.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                            .padding(vertical = 6.dp, horizontal = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text(
-                            text = "%02d".format(entryDate.dayOfMonth),
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = MaterialTheme.colorScheme.onBackground,
-                            maxLines = 1,
+                        // 里程碑顶部：印章徽章 + 精确时分秒 + 更多菜单
+                        Row(
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            DiaryMilestoneBadge(
+                                text = entry.milestone.orEmpty(),
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = entryTimeSeconds,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFeatureSettings = "tnum",
+                                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                    ),
+                                    color = cs.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                                DiaryEntryMoreMenu(
+                                    expanded = menuExpanded,
+                                    onExpandedChange = { menuExpanded = it },
+                                    onEdit = onEdit,
+                                    onDelete = onDelete,
+                                )
+                            }
+                        }
+
+                        if (galleryItems.isNotEmpty()) {
+                            DiaryMediaGrid(
+                                items = galleryItems,
+                                photoStore = photoStore,
+                                onMediaClick = onPhotoClick,
+                                outerCornerRadius = 14.dp,
+                                anchorRegistry = anchorRegistry,
+                                anchorSource = anchorSource,
+                                sourceInstanceId = 0L,
+                            )
+                        }
+
+                        DiaryEditorialCopy(
+                            title = entry.title,
+                            content = entry.content,
                         )
-                        Text(
-                            text = "${entryDate.monthValue}月",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                        )
-                        Text(
-                            text = "${entryDate.year}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
-                            maxLines = 1,
+
+                        // 底部克制署名 + 评论区
+                        DiaryEntryFooter(
+                            authorMember = authorMember,
+                            authorName = authorName,
+                            showAuthor = authorName.isNotBlank(),
+                            comments = comments,
+                            membersBySyncId = membersBySyncId,
+                            searchQuery = searchQuery,
+                            photoStore = photoStore,
+                            onCommentClick = onCommentClick,
                         )
                     }
                 }
-
+            } else {
+                // 普通手记：去卡片汤的杂志画册流（全屏看图飞回高亮采用 drawBehind 外扩柔光框，零重排零抖动）
+                val editorialShape = RoundedCornerShape(16.dp)
+                val highlightWash = cs.primaryContainer.copy(alpha = 0.26f)
                 Column(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(9.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .drawBehind {
+                            if (isHighlighted) {
+                                val padPx = 6.dp.toPx()
+                                val radiusPx = 16.dp.toPx()
+                                val rectTopLeft = Offset(-padPx, -padPx)
+                                val rectSize = Size(size.width + padPx * 2f, size.height + padPx * 2f)
+                                drawRoundRect(
+                                    color = highlightWash,
+                                    topLeft = rectTopLeft,
+                                    size = rectSize,
+                                    cornerRadius = CornerRadius(radiusPx, radiusPx),
+                                )
+                                drawRoundRect(
+                                    color = highlightBorderColor,
+                                    topLeft = rectTopLeft,
+                                    size = rectSize,
+                                    cornerRadius = CornerRadius(radiusPx, radiusPx),
+                                    style = Stroke(width = 1.5.dp.toPx()),
+                                )
+                            }
+                        }
+                        .clip(editorialShape)
+                        .clickable(onClick = onClick),
                 ) {
-                    if (useCompactTopDate) {
-                        Text(
-                            text = "$entryDateTimeSeconds · $weekdayLabel",
-                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            softWrap = true,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
+                    // 轻量元信息行：发布人小头像 + 姓名 | 精确 HH:mm:ss + 更多菜单
                     Row(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f, fill = false),
                         ) {
                             if (authorName.isNotBlank()) {
                                 FamilyMemberAvatar(
                                     member = authorMember,
                                     fallbackLabel = authorName,
                                     photoStore = photoStore,
-                                    size = 24.dp,
+                                    size = 20.dp,
                                     decorative = true,
                                 )
-                            }
-                            Column(
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    if (authorName.isNotBlank()) {
-                                        Text(
-                                            text = authorName,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.onBackground,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier
-                                                .weight(1f, fill = false)
-                                                .alignByBaseline(),
-                                        )
-                                    }
-                                    Text(
-                                        text = entryAgeLabel,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.alignByBaseline(),
-                                    )
-                                }
-                                if (!useCompactTopDate) {
-                                    Text(
-                                        text = "$weekdayLabel · $entryTimeSeconds",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                                Text(
+                                    text = authorName,
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontSize = 12.5.sp,
+                                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                    ),
+                                    fontWeight = FontWeight.Medium,
+                                    color = cs.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
-                    Box {
-                        IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(32.dp)) {
-                            Icon(
-                                imageVector = Icons.Default.MoreVert,
-                                contentDescription = "更多操作",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                        DropdownMenu(
-                            expanded = menuExpanded,
-                            onDismissRequest = { menuExpanded = false },
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("编辑日记") },
-                                onClick = {
-                                    menuExpanded = false
-                                    onEdit()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("删除日记", color = MaterialTheme.colorScheme.error) },
-                                onClick = {
-                                    menuExpanded = false
-                                    onDelete()
-                                },
-                            )
-                        }
-                    }
-                }
-
-                if (!entry.milestone.isNullOrBlank()) {
-                    DiaryMilestoneBadge(text = entry.milestone)
-                }
-
-                if (entry.title.isNotBlank()) {
-                    Text(
-                        text = entry.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onBackground,
-                    )
-                }
-                if (entry.content.isNotBlank()) {
-                    Text(
-                        text = entry.content,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                if (galleryItems.isNotEmpty()) {
-                    DiaryMediaGrid(
-                        items = galleryItems,
-                        photoStore = photoStore,
-                        onMediaClick = onPhotoClick,
-                        anchorRegistry = anchorRegistry,
-                        anchorSource = anchorSource,
-                        sourceInstanceId = 0L,
-                    )
-                }
-
-            val commentPillTextStyle = MaterialTheme.typography.labelMedium.copy(
-                platformStyle = PlatformTextStyle(includeFontPadding = false),
-                lineHeightStyle = LineHeightStyle(
-                    alignment = LineHeightStyle.Alignment.Center,
-                    trim = LineHeightStyle.Trim.Both,
-                ),
-            )
-            if (comments.isEmpty()) {
-                Row(
-                    horizontalArrangement = Arrangement.End,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Surface(
-                        onClick = onCommentClick,
-                        shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier
-                            .heightIn(min = 32.dp)
-                            .semantics { contentDescription = "查看或发表评论" },
-                    ) {
+                        Spacer(Modifier.width(8.dp))
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            Icon(
-                                imageVector = JournalIcons.CommentBubble,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(14.dp),
-                            )
                             Text(
-                                text = "评论",
-                                style = commentPillTextStyle,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                text = entryTimeSeconds,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFeatureSettings = "tnum",
+                                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                ),
+                                color = cs.onSurfaceVariant.copy(alpha = 0.85f),
                                 maxLines = 1,
                                 softWrap = false,
                             )
-                        }
-                    }
-                }
-            } else {
-                val commentsById = remember(comments) { comments.associateBy { it.syncId } }
-                val previewComments = remember(comments, searchQuery, membersBySyncId) {
-                    val trimmed = searchQuery.trim().lowercase()
-                    if (trimmed.isEmpty()) {
-                        comments.takeLast(2)
-                    } else {
-                        val tokens = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
-                        val matched = comments.firstOrNull { c ->
-                            val cName = FamilyRole.resolveDisplayName(c.authorMemberSyncId?.let(membersBySyncId::get), c.authorLabelSnapshot).lowercase()
-                            val hay = "$cName ${c.body.lowercase()}"
-                            tokens.any { it in hay }
-                        }
-                        if (matched != null && matched !in comments.takeLast(2)) {
-                            listOf(matched, comments.last())
-                        } else {
-                            comments.takeLast(2)
-                        }
-                    }
-                }
-                val density = LocalDensity.current
-                val avatarSize = 20.dp
-                val avatarPx = with(density) { avatarSize.toPx() }
-                Surface(
-                    onClick = onCommentClick,
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        previewComments.forEach { c ->
-                            val cMember = c.authorMemberSyncId?.let(membersBySyncId::get)
-                            val cAuthor = FamilyRole.resolveDisplayName(cMember, c.authorLabelSnapshot).ifBlank { "家人" }
-                            val parentComment = c.replyToSyncId?.let(commentsById::get)
-                            val replyMember = parentComment?.authorMemberSyncId?.let(membersBySyncId::get)
-                            val replyAuthor = parentComment?.let {
-                                FamilyRole.resolveDisplayName(replyMember, it.authorLabelSnapshot).ifBlank { "家人" }
-                            }
-                            val isReply = c.replyToSyncId != null
-                            var avatarTopDp by remember(c.syncId) { mutableStateOf(0.dp) }
-                            val replyColor = MaterialTheme.colorScheme.primary
-                            val mutedReplyColor = MaterialTheme.colorScheme.onSurfaceVariant
-                            val bodyColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.90f)
-                            val formattedComment = remember(isReply, parentComment?.syncId, replyAuthor, c.body, replyColor, mutedReplyColor, bodyColor) {
-                                buildAnnotatedString {
-                                    if (isReply) {
-                                        if (parentComment != null) {
-                                            withStyle(SpanStyle(color = replyColor, fontWeight = FontWeight.Medium)) {
-                                                append("回复 ")
-                                            }
-                                            appendInlineContent("reply_avatar", "[${replyAuthor ?: "家人"}]")
-                                            append(" ")
-                                        } else {
-                                            withStyle(SpanStyle(color = mutedReplyColor, fontWeight = FontWeight.Medium)) {
-                                                append("回复 原评论已删除：")
-                                            }
-                                        }
-                                    }
-                                    withStyle(SpanStyle(color = bodyColor)) {
-                                        append(c.body)
-                                    }
-                                }
-                            }
-                            val replyInlineContent = remember(replyMember, replyAuthor, photoStore) {
-                                if (parentComment != null) {
-                                    mapOf(
-                                        "reply_avatar" to InlineTextContent(
-                                            placeholder = Placeholder(
-                                                width = 18.sp,
-                                                height = 18.sp,
-                                                placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
-                                            ),
-                                        ) {
-                                            Box(
-                                                contentAlignment = Alignment.Center,
-                                                modifier = Modifier.fillMaxSize(),
-                                            ) {
-                                                FamilyMemberAvatar(
-                                                    member = replyMember,
-                                                    fallbackLabel = replyAuthor.orEmpty(),
-                                                    photoStore = photoStore,
-                                                    size = 18.dp,
-                                                    decorative = true,
-                                                )
-                                            }
-                                        },
-                                    )
-                                } else {
-                                    emptyMap()
-                                }
-                            }
-                            val accessibleCommentText = if (isReply) {
-                                "$cAuthor 回复 ${replyAuthor ?: "原评论已删除"}：${c.body}"
-                            } else {
-                                "$cAuthor：${c.body}"
-                            }
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.Top,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .semantics(mergeDescendants = true) {
-                                        contentDescription = accessibleCommentText
-                                    },
-                            ) {
-                                FamilyMemberAvatar(
-                                    member = cMember,
-                                    fallbackLabel = cAuthor,
-                                    photoStore = photoStore,
-                                    size = avatarSize,
-                                    decorative = true,
-                                    modifier = Modifier.padding(top = avatarTopDp),
-                                )
-                                Text(
-                                    text = formattedComment,
-                                    inlineContent = replyInlineContent,
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        fontSize = 13.sp,
-                                        lineHeight = 20.sp,
-                                        platformStyle = PlatformTextStyle(includeFontPadding = false),
-                                        lineHeightStyle = LineHeightStyle(
-                                            alignment = LineHeightStyle.Alignment.Center,
-                                            trim = LineHeightStyle.Trim.None,
-                                        ),
-                                    ),
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    onTextLayout = { layout ->
-                                        if (layout.lineCount > 0) {
-                                            val lineCenterPx = (layout.getLineTop(0) + layout.getLineBottom(0)) / 2f
-                                            val topPx = (lineCenterPx - avatarPx / 2f).coerceAtLeast(0f)
-                                            avatarTopDp = with(density) { topPx.toDp() }
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 28.dp, top = 2.dp),
-                        ) {
-                            Text(
-                                text = "共 ${comments.size} 条评论",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
+                            DiaryEntryMoreMenu(
+                                expanded = menuExpanded,
+                                onExpandedChange = { menuExpanded = it },
+                                onEdit = onEdit,
+                                onDelete = onDelete,
                             )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
-                                Text(
-                                    text = "写评论",
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        platformStyle = PlatformTextStyle(includeFontPadding = false),
-                                    ),
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                )
-                                Icon(
-                                    imageVector = JournalIcons.ChevronRight,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                            }
                         }
                     }
+
+                    // 大画幅自适应杂志拼图（视觉重心直接给宝宝照片）
+                    if (galleryItems.isNotEmpty()) {
+                        DiaryMediaGrid(
+                            items = galleryItems,
+                            photoStore = photoStore,
+                            onMediaClick = onPhotoClick,
+                            outerCornerRadius = 16.dp,
+                            anchorRegistry = anchorRegistry,
+                            anchorSource = anchorSource,
+                            sourceInstanceId = 0L,
+                        )
+                    }
+
+                    DiaryEditorialCopy(
+                        title = entry.title,
+                        content = entry.content,
+                    )
+
+                    DiaryEntryFooter(
+                        authorMember = authorMember,
+                        authorName = authorName,
+                        showAuthor = false,
+                        comments = comments,
+                        membersBySyncId = membersBySyncId,
+                        searchQuery = searchQuery,
+                        photoStore = photoStore,
+                        onCommentClick = onCommentClick,
+                    )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DiaryEntryMoreMenu(
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Box {
+        IconButton(
+            onClick = { onExpandedChange(true) },
+            modifier = Modifier.size(30.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.MoreVert,
+                contentDescription = "更多操作",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { onExpandedChange(false) },
+        ) {
+            DropdownMenuItem(
+                text = { Text("编辑日记") },
+                onClick = {
+                    onExpandedChange(false)
+                    onEdit()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("删除日记", color = MaterialTheme.colorScheme.error) },
+                onClick = {
+                    onExpandedChange(false)
+                    onDelete()
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun DiaryEditorialCopy(
+    title: String,
+    content: String,
+    modifier: Modifier = Modifier,
+) {
+    if (title.isBlank() && content.isBlank()) return
+    val cs = MaterialTheme.colorScheme
+    Column(
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        if (title.isNotBlank()) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 15.5.sp,
+                    lineHeight = 22.sp,
+                ),
+                fontWeight = FontWeight.Bold,
+                color = cs.onBackground,
+            )
+        }
+        if (content.isNotBlank()) {
+            Text(
+                text = content,
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontSize = 14.sp,
+                    lineHeight = 21.5.sp,
+                ),
+                color = cs.onSurface.copy(alpha = 0.82f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun DiaryEntryFooter(
+    authorMember: FamilyMember?,
+    authorName: String,
+    showAuthor: Boolean,
+    comments: List<DiaryComment>,
+    membersBySyncId: Map<String, FamilyMember>,
+    searchQuery: String,
+    photoStore: PhotoStore,
+    onCommentClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    val commentPillTextStyle = MaterialTheme.typography.labelMedium.copy(
+        fontSize = 11.5.sp,
+        platformStyle = PlatformTextStyle(includeFontPadding = false),
+        lineHeightStyle = LineHeightStyle(
+            alignment = LineHeightStyle.Alignment.Center,
+            trim = LineHeightStyle.Trim.Both,
+        ),
+    )
+
+    if (comments.isEmpty()) {
+        Row(
+            horizontalArrangement = if (showAuthor) Arrangement.SpaceBetween else Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = modifier.fillMaxWidth(),
+        ) {
+            if (showAuthor) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f, fill = false),
+                ) {
+                    FamilyMemberAvatar(
+                        member = authorMember,
+                        fallbackLabel = authorName,
+                        photoStore = photoStore,
+                        size = 18.dp,
+                        decorative = true,
+                    )
+                    Text(
+                        text = authorName,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                        ),
+                        color = cs.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+            }
+            Surface(
+                onClick = onCommentClick,
+                shape = RoundedCornerShape(999.dp),
+                color = cs.surfaceContainerLow.copy(alpha = 0.82f),
+                modifier = Modifier
+                    .heightIn(min = 30.dp)
+                    .semantics { contentDescription = "查看或发表评论" },
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Icon(
+                        imageVector = JournalIcons.CommentBubble,
+                        contentDescription = null,
+                        tint = cs.onSurfaceVariant,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = "评论",
+                        style = commentPillTextStyle,
+                        color = cs.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        }
+    } else {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = modifier.fillMaxWidth(),
+        ) {
+            if (showAuthor) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FamilyMemberAvatar(
+                        member = authorMember,
+                        fallbackLabel = authorName,
+                        photoStore = photoStore,
+                        size = 18.dp,
+                        decorative = true,
+                    )
+                    Text(
+                        text = authorName,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                        ),
+                        color = cs.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            val commentsById = remember(comments) { comments.associateBy { it.syncId } }
+            val previewComments = remember(comments, searchQuery, membersBySyncId) {
+                val trimmed = searchQuery.trim().lowercase()
+                if (trimmed.isEmpty()) {
+                    comments.takeLast(2)
+                } else {
+                    val tokens = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                    val matched = comments.firstOrNull { c ->
+                        val cName = FamilyRole.resolveDisplayName(c.authorMemberSyncId?.let(membersBySyncId::get), c.authorLabelSnapshot).lowercase()
+                        val hay = "$cName ${c.body.lowercase()}"
+                        tokens.any { it in hay }
+                    }
+                    if (matched != null && matched !in comments.takeLast(2)) {
+                        listOf(matched, comments.last())
+                    } else {
+                        comments.takeLast(2)
+                    }
+                }
+            }
+            val density = LocalDensity.current
+            val avatarSize = 18.dp
+            val avatarPx = with(density) { avatarSize.toPx() }
+            Surface(
+                onClick = onCommentClick,
+                shape = RoundedCornerShape(12.dp),
+                color = cs.surfaceContainerLow.copy(alpha = 0.80f),
+                border = BorderStroke(0.5.dp, cs.outlineVariant.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    previewComments.forEach { c ->
+                        val cMember = c.authorMemberSyncId?.let(membersBySyncId::get)
+                        val cAuthor = FamilyRole.resolveDisplayName(cMember, c.authorLabelSnapshot).ifBlank { "家人" }
+                        val parentComment = c.replyToSyncId?.let(commentsById::get)
+                        val replyMember = parentComment?.authorMemberSyncId?.let(membersBySyncId::get)
+                        val replyAuthor = parentComment?.let {
+                            FamilyRole.resolveDisplayName(replyMember, it.authorLabelSnapshot).ifBlank { "家人" }
+                        }
+                        val isReply = c.replyToSyncId != null
+                        var avatarTopDp by remember(c.syncId) { mutableStateOf(0.dp) }
+                        val replyColor = cs.primary
+                        val mutedReplyColor = cs.onSurfaceVariant
+                        val bodyColor = cs.onSurface.copy(alpha = 0.88f)
+                        val formattedComment = remember(isReply, parentComment?.syncId, replyAuthor, c.body, replyColor, mutedReplyColor, bodyColor) {
+                            buildAnnotatedString {
+                                if (isReply) {
+                                    if (parentComment != null) {
+                                        withStyle(SpanStyle(color = replyColor, fontWeight = FontWeight.Medium)) {
+                                            append("回复 ")
+                                        }
+                                        appendInlineContent("reply_avatar", "[${replyAuthor ?: "家人"}]")
+                                        append(" ")
+                                    } else {
+                                        withStyle(SpanStyle(color = mutedReplyColor, fontWeight = FontWeight.Medium)) {
+                                            append("回复 原评论已删除：")
+                                        }
+                                    }
+                                }
+                                withStyle(SpanStyle(color = bodyColor)) {
+                                    append(c.body)
+                                }
+                            }
+                        }
+                        val replyInlineContent = remember(replyMember, replyAuthor, photoStore) {
+                            if (parentComment != null) {
+                                mapOf(
+                                    "reply_avatar" to InlineTextContent(
+                                        placeholder = Placeholder(
+                                            width = 16.sp,
+                                            height = 16.sp,
+                                            placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+                                        ),
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier.fillMaxSize(),
+                                        ) {
+                                            FamilyMemberAvatar(
+                                                member = replyMember,
+                                                fallbackLabel = replyAuthor.orEmpty(),
+                                                photoStore = photoStore,
+                                                size = 16.dp,
+                                                decorative = true,
+                                            )
+                                        }
+                                    },
+                                )
+                            } else {
+                                emptyMap()
+                            }
+                        }
+                        val accessibleCommentText = if (isReply) {
+                            "$cAuthor 回复 ${replyAuthor ?: "原评论已删除"}：${c.body}"
+                        } else {
+                            "$cAuthor：${c.body}"
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            verticalAlignment = Alignment.Top,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .semantics(mergeDescendants = true) {
+                                    contentDescription = accessibleCommentText
+                                },
+                        ) {
+                            FamilyMemberAvatar(
+                                member = cMember,
+                                fallbackLabel = cAuthor,
+                                photoStore = photoStore,
+                                size = avatarSize,
+                                decorative = true,
+                                modifier = Modifier.padding(top = avatarTopDp),
+                            )
+                            Text(
+                                text = formattedComment,
+                                inlineContent = replyInlineContent,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontSize = 12.5.sp,
+                                    lineHeight = 19.sp,
+                                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                    lineHeightStyle = LineHeightStyle(
+                                        alignment = LineHeightStyle.Alignment.Center,
+                                        trim = LineHeightStyle.Trim.None,
+                                    ),
+                                ),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                onTextLayout = { layout ->
+                                    if (layout.lineCount > 0) {
+                                        val lineCenterPx = (layout.getLineTop(0) + layout.getLineBottom(0)) / 2f
+                                        val topPx = (lineCenterPx - avatarPx / 2f).coerceAtLeast(0f)
+                                        avatarTopDp = with(density) { topPx.toDp() }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 25.dp, top = 1.dp),
+                    ) {
+                        Text(
+                            text = "共 ${comments.size} 条评论",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                            color = cs.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "写评论",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                ),
+                                color = cs.primary,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                            Icon(
+                                imageVector = JournalIcons.ChevronRight,
+                                contentDescription = null,
+                                tint = cs.primary,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -1929,6 +2577,7 @@ internal fun DiaryMediaTile(
     modifier: Modifier,
     onClick: () -> Unit,
     overflowCount: Int = 0,
+    compactOverlay: Boolean = false,
 ) {
     val ctx = LocalContext.current
     val mediaFile = remember(item.path) { photoStore.fileOfOrNull(item.path) }
@@ -1958,30 +2607,34 @@ internal fun DiaryMediaTile(
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .size(40.dp)
+                    .size(if (compactOverlay) 30.dp else 40.dp)
                     .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.52f)),
+                    .background(Color.Black.copy(alpha = 0.50f)),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     imageVector = Icons.Default.PlayArrow,
                     contentDescription = "播放视频",
                     tint = Color.White,
-                    modifier = Modifier.size(24.dp),
+                    modifier = Modifier.size(if (compactOverlay) 18.dp else 24.dp),
                 )
             }
             val sec = (item.durationMs / 1000L).coerceAtLeast(1L)
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(6.dp)
+                    .padding(if (compactOverlay) 4.dp else 6.dp)
                     .clip(RoundedCornerShape(6.dp))
-                    .background(Color.Black.copy(alpha = 0.65f))
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                    .background(Color.Black.copy(alpha = 0.62f))
+                    .padding(horizontal = if (compactOverlay) 5.dp else 6.dp, vertical = 2.dp),
             ) {
                 Text(
-                    text = "▶ %d:%02d".format(sec / 60L, sec % 60L),
-                    style = MaterialTheme.typography.labelSmall,
+                    text = "%d:%02d".format(sec / 60L, sec % 60L),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = if (compactOverlay) 10.sp else 11.sp,
+                        fontFeatureSettings = "tnum",
+                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                    ),
                     color = Color.White,
                     maxLines = 1,
                 )
@@ -1992,11 +2645,11 @@ internal fun DiaryMediaTile(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.55f)),
+                    .background(Color.Black.copy(alpha = 0.52f)),
             ) {
                 Text(
                     text = "+$overflowCount",
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
                     fontWeight = FontWeight.Bold,
                     color = Color.White,
                 )
@@ -2005,73 +2658,126 @@ internal fun DiaryMediaTile(
     }
 }
 
+/**
+ * 杂志画册自适应媒体拼图：
+ * 1~9+ 张全部拼成无空洞的完整画册构图（3 张为「左大图 + 右双叠图」，5/7/8/9+ 均无孤格），
+ * 每格裁剪圆角与 MediaAnchorRegistry 上报圆角严格一致，确保全屏飞入/飞回零折角跳变。
+ */
 @Composable
 internal fun DiaryMediaGrid(
     items: List<DiaryGalleryPhoto>,
     photoStore: PhotoStore,
     onMediaClick: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    outerCornerRadius: Dp = 16.dp,
     anchorRegistry: MediaAnchorRegistry? = null,
     anchorSource: ViewerSource = ViewerSource.DIARY_CARD,
     sourceInstanceId: Long = 0L,
 ) {
     if (items.isEmpty()) return
+    val seam = 4.dp
+
     when (items.size) {
         1 -> {
             val single = items.first()
             DiaryMediaTile(
                 item = single,
                 photoStore = photoStore,
-                decodeWidth = 960,
-                decodeHeight = 600,
-                modifier = Modifier
+                decodeWidth = 1080,
+                decodeHeight = 675,
+                modifier = modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 10f)
-                    .registerMediaAnchor(anchorRegistry, anchorSource, sourceInstanceId, single.identity, 16.dp)
-                    .clip(RoundedCornerShape(16.dp)),
+                    .registerMediaAnchor(anchorRegistry, anchorSource, sourceInstanceId, single.identity, outerCornerRadius)
+                    .clip(RoundedCornerShape(outerCornerRadius)),
                 onClick = { onMediaClick(0) },
             )
         }
 
         2 -> {
+            val tileCorner = 12.dp
+            val tileShape = RoundedCornerShape(tileCorner)
             Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.fillMaxWidth().height(152.dp),
+                horizontalArrangement = Arrangement.spacedBy(seam),
+                modifier = modifier
+                    .fillMaxWidth()
+                    .height(172.dp),
+            ) {
+                items.forEachIndexed { idx, item ->
+                    DiaryMediaTile(
+                        item = item,
+                        photoStore = photoStore,
+                        decodeWidth = 540,
+                        decodeHeight = 540,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .registerMediaAnchor(anchorRegistry, anchorSource, sourceInstanceId, item.identity, tileCorner)
+                            .clip(tileShape),
+                        onClick = { onMediaClick(idx) },
+                    )
+                }
+            }
+        }
+
+        3 -> {
+            val tileCorner = 12.dp
+            val tileShape = RoundedCornerShape(tileCorner)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(seam),
+                modifier = modifier
+                    .fillMaxWidth()
+                    .height(194.dp),
             ) {
                 DiaryMediaTile(
                     item = items[0],
                     photoStore = photoStore,
-                    decodeWidth = 580,
-                    decodeHeight = 435,
+                    decodeWidth = 720,
+                    decodeHeight = 580,
                     modifier = Modifier
-                        .weight(1.45f)
-                        .fillMaxSize()
-                        .registerMediaAnchor(anchorRegistry, anchorSource, sourceInstanceId, items[0].identity, 14.dp)
-                        .clip(RoundedCornerShape(14.dp)),
+                        .weight(1.85f)
+                        .fillMaxHeight()
+                        .registerMediaAnchor(anchorRegistry, anchorSource, sourceInstanceId, items[0].identity, tileCorner)
+                        .clip(tileShape),
                     onClick = { onMediaClick(0) },
                 )
-                DiaryMediaTile(
-                    item = items[1],
-                    photoStore = photoStore,
-                    decodeWidth = 420,
-                    decodeHeight = 435,
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(seam),
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxSize()
-                        .registerMediaAnchor(anchorRegistry, anchorSource, sourceInstanceId, items[1].identity, 14.dp)
-                        .clip(RoundedCornerShape(14.dp)),
-                    onClick = { onMediaClick(1) },
-                )
+                        .fillMaxHeight(),
+                ) {
+                    for (idx in 1..2) {
+                        DiaryMediaTile(
+                            item = items[idx],
+                            photoStore = photoStore,
+                            decodeWidth = 400,
+                            decodeHeight = 360,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .registerMediaAnchor(anchorRegistry, anchorSource, sourceInstanceId, items[idx].identity, tileCorner)
+                                .clip(tileShape),
+                            onClick = { onMediaClick(idx) },
+                            compactOverlay = true,
+                        )
+                    }
+                }
             }
         }
 
         4 -> {
+            val tileCorner = 10.dp
+            val tileShape = RoundedCornerShape(tileCorner)
             Column(
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.widthIn(max = 300.dp).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(seam),
+                modifier = modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth(),
             ) {
                 items.chunked(2).forEachIndexed { rowIdx, row ->
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(seam),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         row.forEachIndexed { colIdx, item ->
@@ -2079,13 +2785,13 @@ internal fun DiaryMediaGrid(
                             DiaryMediaTile(
                                 item = item,
                                 photoStore = photoStore,
-                                decodeWidth = 420,
+                                decodeWidth = 480,
                                 decodeHeight = 420,
                                 modifier = Modifier
                                     .weight(1f)
-                                    .aspectRatio(1f)
-                                    .registerMediaAnchor(anchorRegistry, anchorSource, sourceInstanceId, item.identity, 12.dp)
-                                    .clip(RoundedCornerShape(12.dp)),
+                                    .aspectRatio(1.15f)
+                                    .registerMediaAnchor(anchorRegistry, anchorSource, sourceInstanceId, item.identity, tileCorner)
+                                    .clip(tileShape),
                                 onClick = { onMediaClick(idx) },
                             )
                         }
@@ -2097,41 +2803,73 @@ internal fun DiaryMediaGrid(
         else -> {
             val shown = items.take(9)
             val extraCount = items.size - shown.size
+            val tileCorner = 9.dp
+            val tileShape = RoundedCornerShape(tileCorner)
+            // 按总数拼出无空洞的完整画册行：5=[2,3], 6=[3,3], 7=[1,3,3], 8=[2,3,3], 9+=[3,3,3]
+            val rowGroups: List<List<Pair<Int, DiaryGalleryPhoto>>> = buildList {
+                val indexed = shown.mapIndexed { i, p -> i to p }
+                when (shown.size) {
+                    5 -> {
+                        add(indexed.subList(0, 2))
+                        add(indexed.subList(2, 5))
+                    }
+                    7 -> {
+                        add(indexed.subList(0, 1))
+                        add(indexed.subList(1, 4))
+                        add(indexed.subList(4, 7))
+                    }
+                    8 -> {
+                        add(indexed.subList(0, 2))
+                        add(indexed.subList(2, 5))
+                        add(indexed.subList(5, 8))
+                    }
+                    else -> {
+                        indexed.chunked(3).forEach { add(it) }
+                    }
+                }
+            }
             Column(
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(seam),
+                modifier = modifier.fillMaxWidth(),
             ) {
-                shown.chunked(3).forEachIndexed { rowIdx, row ->
+                rowGroups.forEach { row ->
+                    val ratio = when (row.size) {
+                        1 -> 2.05f
+                        2 -> 1.24f
+                        else -> 1f
+                    }
+                    val decodeDim = when (row.size) {
+                        1 -> 900 to 440
+                        2 -> 500 to 400
+                        else -> 360 to 360
+                    }
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(seam),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        row.forEachIndexed { colIdx, item ->
-                            val idx = rowIdx * 3 + colIdx
-                            val isLastOverflow = extraCount > 0 && rowIdx == 2 && colIdx == 2
+                        row.forEach { (idx, item) ->
+                            val isLastOverflow = extraCount > 0 && idx == shown.lastIndex
                             DiaryMediaTile(
                                 item = item,
                                 photoStore = photoStore,
-                                decodeWidth = 360,
-                                decodeHeight = 360,
+                                decodeWidth = decodeDim.first,
+                                decodeHeight = decodeDim.second,
                                 modifier = Modifier
                                     .weight(1f)
-                                    .aspectRatio(1f)
+                                    .aspectRatio(ratio)
                                     .registerMediaAnchor(
                                         registry = anchorRegistry,
                                         source = anchorSource,
                                         sourceInstanceId = sourceInstanceId,
                                         identity = item.identity,
-                                        cornerRadius = 10.dp,
+                                        cornerRadius = tileCorner,
                                         isOverflowSlot = isLastOverflow,
                                     )
-                                    .clip(RoundedCornerShape(10.dp)),
+                                    .clip(tileShape),
                                 onClick = { onMediaClick(idx) },
                                 overflowCount = if (isLastOverflow) extraCount else 0,
+                                compactOverlay = row.size >= 3,
                             )
-                        }
-                        repeat(3 - row.size) {
-                            Spacer(Modifier.weight(1f))
                         }
                     }
                 }

@@ -9,6 +9,8 @@ import com.family.babygrowth.data.db.FamilyMember
 import com.family.babygrowth.data.db.Photo
 import java.time.Instant
 import java.time.LocalDate
+import java.time.Period
+import java.time.YearMonth
 import java.time.ZoneId
 
 /**
@@ -69,7 +71,195 @@ data class WallReturnTarget(
     val highlightIdentity: PhotoIdentity,
 )
 
+/**
+ * 杂志画册风时间轴行模型（Tab 0 全部手记 / Tab 1 里程碑 共用）：
+ * - 按月聚合为月龄章节头（MonthChapter），再按同日归组渲染极细时间轴与条目（EntryItem）
+ * - 每个条目仍是独立 LazyColumn 项，保持大列表 100% 虚拟化与 O(1) 精准定位
+ */
+sealed interface DiaryTimelineRow {
+    val key: String
+
+    data class MonthChapter(
+        val yearMonthKey: String,
+        val ageChapterLabel: String,
+        val yearMonthLabel: String,
+        val entryCount: Int,
+        val mediaCount: Int,
+        val isFirstChapter: Boolean,
+    ) : DiaryTimelineRow {
+        override val key: String = "chapter_$yearMonthKey"
+    }
+
+    data class EntryItem(
+        val entry: DiaryEntry,
+        val photos: List<Photo>,
+        val dayDate: LocalDate,
+        val isFirstInDay: Boolean,
+        val isLastInDay: Boolean,
+        val isFirstInMonth: Boolean,
+        val isLastInMonth: Boolean,
+        val isLastOverall: Boolean,
+        val dayHasMilestone: Boolean,
+    ) : DiaryTimelineRow {
+        override val key: String = "entry_${entry.id}"
+    }
+}
+
+data class DiaryTimelineLayout(
+    val rows: List<DiaryTimelineRow>,
+    val entryIdToRowIndex: Map<Long, Int>,
+    val entrySyncIdToRowIndex: Map<String, Int>,
+)
+
+data class TimelineEntryTarget(
+    val entryId: Long,
+    val rowIndex: Int,
+)
+
 object DiaryGalleryHelper {
+
+    /** 格式化月龄章节主标题（例如「出生月」「第1个月」「4个月」「1岁」「1岁3个月」） */
+    fun formatAgeChapterLabel(
+        childBirthDay: Long,
+        referenceDate: LocalDate,
+    ): String {
+        val birth = LocalDate.ofEpochDay(childBirthDay)
+        if (referenceDate.isBefore(birth)) return "即将到来"
+        val period = Period.between(birth, referenceDate)
+        val totalMonths = period.years * 12 + period.months
+        if (totalMonths <= 0) {
+            return if (YearMonth.from(birth) == YearMonth.from(referenceDate)) "出生月" else "第1个月"
+        }
+        return when {
+            period.years == 0 -> "${period.months}个月"
+            period.months == 0 -> "${period.years}岁"
+            else -> "${period.years}岁${period.months}个月"
+        }
+    }
+
+    /**
+     * 将已排序的手记列表构造成「月龄章节 + 同日归组时间轴」扁平行列表，
+     * 同时生成 entryId / entrySyncId -> rowIndex 映射，供全屏看图飞回与照片墙「看原日记」精准定位。
+     */
+    fun buildTimelineLayout(
+        entries: List<Pair<DiaryEntry, List<Photo>>>,
+        childBirthDay: Long,
+        videosByDiarySyncId: Map<String, List<DiaryVideo>> = emptyMap(),
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): DiaryTimelineLayout {
+        if (entries.isEmpty()) {
+            return DiaryTimelineLayout(
+                rows = emptyList(),
+                entryIdToRowIndex = emptyMap(),
+                entrySyncIdToRowIndex = emptyMap(),
+            )
+        }
+
+        data class DatedEntry(
+            val entry: DiaryEntry,
+            val photos: List<Photo>,
+            val date: LocalDate,
+            val yearMonth: YearMonth,
+            val mediaCount: Int,
+        )
+
+        val byMonth = LinkedHashMap<YearMonth, MutableList<DatedEntry>>()
+        for ((entry, photos) in entries) {
+            val date = Instant.ofEpochMilli(entry.time).atZone(zone).toLocalDate()
+            val ym = YearMonth.from(date)
+            val videoCount = if (entry.syncId.isNotBlank()) videosByDiarySyncId[entry.syncId].orEmpty().size else 0
+            byMonth.getOrPut(ym) { mutableListOf() }.add(
+                DatedEntry(
+                    entry = entry,
+                    photos = photos,
+                    date = date,
+                    yearMonth = ym,
+                    mediaCount = photos.size + videoCount,
+                ),
+            )
+        }
+
+        val rows = ArrayList<DiaryTimelineRow>(entries.size + byMonth.size)
+        val entryIdToRowIndex = HashMap<Long, Int>(entries.size)
+        val entrySyncIdToRowIndex = HashMap<String, Int>(entries.size)
+
+        val monthList = byMonth.entries.toList()
+        monthList.forEachIndexed { monthIdx, (ym, monthEntries) ->
+            val latestDateInMonth = monthEntries.maxOf { it.date }
+            val yearMonthKey = "%04d-%02d".format(ym.year, ym.monthValue)
+            rows.add(
+                DiaryTimelineRow.MonthChapter(
+                    yearMonthKey = yearMonthKey,
+                    ageChapterLabel = formatAgeChapterLabel(childBirthDay, latestDateInMonth),
+                    yearMonthLabel = "${ym.year}年${ym.monthValue}月",
+                    entryCount = monthEntries.size,
+                    mediaCount = monthEntries.sumOf { it.mediaCount },
+                    isFirstChapter = monthIdx == 0,
+                ),
+            )
+
+            // 同月内按自然日归组（保持同日内原始时间顺序，避免非严格单调数据把同日拆成两段）
+            val byDay = LinkedHashMap<LocalDate, MutableList<DatedEntry>>()
+            for (item in monthEntries) {
+                byDay.getOrPut(item.date) { mutableListOf() }.add(item)
+            }
+
+            val dayGroups = byDay.entries.toList()
+            val isLastMonth = monthIdx == monthList.lastIndex
+            var monthEntryCursor = 0
+            val monthEntryTotal = monthEntries.size
+
+            dayGroups.forEachIndexed { dayIdx, (dayDate, dayEntries) ->
+                val dayHasMilestone = dayEntries.any { !it.entry.milestone.isNullOrBlank() }
+                val isLastDayInMonth = dayIdx == dayGroups.lastIndex
+                dayEntries.forEachIndexed { inDayIdx, dated ->
+                    val isFirstInMonth = monthEntryCursor == 0
+                    val isLastInMonth = monthEntryCursor == monthEntryTotal - 1
+                    val rowIdx = rows.size
+                    rows.add(
+                        DiaryTimelineRow.EntryItem(
+                            entry = dated.entry,
+                            photos = dated.photos,
+                            dayDate = dayDate,
+                            isFirstInDay = inDayIdx == 0,
+                            isLastInDay = inDayIdx == dayEntries.lastIndex,
+                            isFirstInMonth = isFirstInMonth,
+                            isLastInMonth = isLastInMonth,
+                            isLastOverall = isLastMonth && isLastDayInMonth && inDayIdx == dayEntries.lastIndex,
+                            dayHasMilestone = dayHasMilestone,
+                        ),
+                    )
+                    entryIdToRowIndex[dated.entry.id] = rowIdx
+                    if (dated.entry.syncId.isNotBlank()) {
+                        entrySyncIdToRowIndex.putIfAbsent(dated.entry.syncId, rowIdx)
+                    }
+                    monthEntryCursor++
+                }
+            }
+        }
+
+        return DiaryTimelineLayout(
+            rows = rows,
+            entryIdToRowIndex = entryIdToRowIndex,
+            entrySyncIdToRowIndex = entrySyncIdToRowIndex,
+        )
+    }
+
+    /**
+     * 在时间轴布局中按「syncId 优先、防 local id 复用误跳、再退回 entryId」精准定位条目行索引；
+     * 即使恢复数据中存在重复 syncId，也始终返回 resolveEntryIndex 选定条目的真实行索引，确保滚动行与高亮条目严格一致。
+     */
+    fun resolveTimelineTarget(
+        layout: DiaryTimelineLayout,
+        entries: List<Pair<DiaryEntry, List<Photo>>>,
+        entryId: Long,
+        entrySyncId: String = "",
+    ): TimelineEntryTarget? {
+        val matchedIdx = resolveEntryIndex(entries, entryId, entrySyncId) ?: return null
+        val matchedEntry = entries[matchedIdx].first
+        val rowIndex = layout.entryIdToRowIndex[matchedEntry.id] ?: return null
+        return TimelineEntryTarget(entryId = matchedEntry.id, rowIndex = rowIndex)
+    }
 
     /** 格式化成长手记页头日期附注（星期 + 当天月龄，补录出生当天显示「出生当天」而非「今天出生」） */
     fun formatEditorDateHeader(
@@ -272,6 +462,9 @@ object DiaryGalleryHelper {
         entrySyncId: String = "",
     ): Int? {
         if (entrySyncId.isNotBlank()) {
+            // 若存在重复 syncId，优先命中 (id + syncId) 双匹配的精确条目
+            val exactPair = entries.indexOfFirst { it.first.id == entryId && it.first.syncId == entrySyncId }
+            if (exactPair >= 0) return exactPair
             val bySync = entries.indexOfFirst { it.first.syncId == entrySyncId }
             if (bySync >= 0) return bySync
             // 已有 syncId 但未命中且该 local id 已被不同 syncId 复用，不误跳到无关日记
