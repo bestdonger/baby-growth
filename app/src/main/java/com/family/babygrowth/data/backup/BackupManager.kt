@@ -627,6 +627,7 @@ class BackupManager(
     private val db: AppDatabase,
     private val photoStore: PhotoStore,
     private val prefs: AppPrefs,
+    private val mediaSourceStore: com.family.babygrowth.data.ImportedMediaSourceStore? = null,
 ) {
     private val pendingPreviews = java.util.concurrent.ConcurrentHashMap<String, StagedRestore>()
 
@@ -945,11 +946,13 @@ class BackupManager(
                 },
             )
             if (rolledForwardNow) {
+                mediaSourceStore?.clearAll()
                 pruneUnreferencedLocalVideos()
             }
             res
         }
         if (cursorMarker.exists() && onRolledForward != null) {
+            mediaSourceStore?.clearAll()
             onRolledForward.invoke()
             runCatching { cursorMarker.delete() }
         }
@@ -1495,7 +1498,8 @@ class BackupManager(
                         )
                     }
 
-                    // 立刻在 NonCancellable 中执行同步游标失效，避免外层协程取消或进程中断造成旧游标残留
+                    // 立刻在 NonCancellable 中执行同步游标失效与本机图库映射清空，避免恢复后旧映射错位
+                    mediaSourceStore?.clearAll()
                     onDbCommitted?.invoke(p.mediaMode)
                     runCatching { cursorMarker.delete() }
 

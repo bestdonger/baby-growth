@@ -107,7 +107,10 @@ class PhotoStore(private val context: Context) {
      * - 相机原图（含 12MP 4096×3072）通过 API 28+ ImageDecoder 单次解码缩放转正并转 sRGB，
      *   API 30+ 输出 WEBP_LOSSY 4096px / Q88（约 530 KB，SSIM 0.9902），保留拍摄日期并剥离 GPS。
      */
-    suspend fun importFromUri(uri: Uri): String? = withContext(Dispatchers.IO) {
+    suspend fun importFromUri(
+        uri: Uri,
+        onInstalled: ((String) -> Unit)? = null,
+    ): String? = withContext(Dispatchers.IO) {
         val baseUuid = UUID.randomUUID().toString()
         val tmp = File(photosDir, "$baseUuid.part")
         val origTmp = File(photosDir, "$baseUuid.orig.part")
@@ -162,6 +165,7 @@ class PhotoStore(private val context: Context) {
                             return@runCatching null
                         }
                         val rel = "photos/$finalName"
+                        onInstalled?.invoke(rel)
                         runCatching { sha256OfCached(rel, target) }
                         return@runCatching rel
                     } else {
@@ -280,6 +284,7 @@ class PhotoStore(private val context: Context) {
                     return@runCatching null
                 }
                 val rel = "photos/$finalName"
+                onInstalled?.invoke(rel)
                 runCatching { sha256OfCached(rel, target) }
                 rel
             }.onFailure {

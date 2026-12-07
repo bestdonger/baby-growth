@@ -351,23 +351,27 @@ internal fun DiaryDetailAndCommentSheet(
                             decorative = true,
                         )
                     }
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = if (authorName.isNotBlank()) authorName else Formatters.date(entryDate),
-                            style = MaterialTheme.typography.titleMedium,
+                            text = if (authorName.isNotBlank()) authorName else Formatters.dateTimeWithSeconds(entry.time),
+                            style = if (authorName.isNotBlank()) {
+                                MaterialTheme.typography.titleMedium
+                            } else {
+                                MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum")
+                            },
                             fontWeight = FontWeight.Bold,
-                            maxLines = 1,
+                            maxLines = if (authorName.isNotBlank()) 1 else 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = if (authorName.isNotBlank()) {
-                                "${Formatters.date(entryDate)} · ${Formatters.ageText(child.birthDay, entryDate)}"
+                                "${Formatters.dateTimeWithSeconds(entry.time)} · ${Formatters.ageText(child.birthDay, entryDate)}"
                             } else {
                                 Formatters.ageText(child.birthDay, entryDate)
                             },
-                            style = MaterialTheme.typography.labelMedium,
+                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
@@ -510,7 +514,7 @@ internal fun DiaryDetailAndCommentSheet(
                                 emptyMap()
                             }
                         }
-                        val timeLabel = Formatters.dateTime(comment.createdAt)
+                        val timeLabel = Formatters.dateTimeWithSeconds(comment.createdAt)
                         val isCustomAuthor = cMember == null ||
                             FamilyRole.byCode(cMember.roleCode) == FamilyRole.CUSTOM ||
                             !cMember.avatarPath.isNullOrBlank()

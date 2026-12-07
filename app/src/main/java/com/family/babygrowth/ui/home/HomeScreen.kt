@@ -1111,14 +1111,16 @@ fun HomeScreen(
                                         }
                                     }
                                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
+                                        FlowRow(
                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                            itemVerticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Text(
-                                                text = Formatters.dateTime(entry.time),
-                                                style = MaterialTheme.typography.labelSmall,
+                                                text = Formatters.dateTimeWithSeconds(entry.time),
+                                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
                                             )
                                             if (!entry.milestone.isNullOrBlank()) {
                                                 Surface(

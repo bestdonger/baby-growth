@@ -2,6 +2,7 @@ package com.family.babygrowth.data
 
 import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalTime
 import java.time.Period
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -71,15 +72,46 @@ object Formatters {
     private val dateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
     private val dateShortFmt = DateTimeFormatter.ofPattern("MM月dd日")
     private val dateTimeFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+    private val dateTimeSecondsFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
     private val timeFmt = DateTimeFormatter.ofPattern("HH:mm")
+    private val timeSecondsFmt = DateTimeFormatter.ofPattern("HH:mm:ss")
 
     fun date(epochDay: Long): String = LocalDate.ofEpochDay(epochDay).format(dateFmt)
     fun date(d: LocalDate): String = d.format(dateFmt)
     fun dateShort(d: LocalDate): String = d.format(dateShortFmt)
     fun dateTime(epochMillis: Long): String =
         Instant.ofEpochMilli(epochMillis).atZone(ZoneId.systemDefault()).format(dateTimeFmt)
+    fun dateTimeWithSeconds(epochMillis: Long, zoneId: ZoneId = ZoneId.systemDefault()): String =
+        Instant.ofEpochMilli(epochMillis).atZone(zoneId).format(dateTimeSecondsFmt)
     fun time(epochMillis: Long): String =
         Instant.ofEpochMilli(epochMillis).atZone(ZoneId.systemDefault()).format(timeFmt)
+    fun timeWithSeconds(epochMillis: Long, zoneId: ZoneId = ZoneId.systemDefault()): String =
+        Instant.ofEpochMilli(epochMillis).atZone(zoneId).format(timeSecondsFmt)
+
+    /**
+     * 统一计算日记编辑预览与落库的精确毫秒时间（含 HH:mm:ss）：
+     * - 编辑已有日记且日期未改：原样保留 originalTimeMillis；
+     * - 编辑已有日记且日期改动：将原本地钟点（时分秒毫秒）合并到 selectedDate，保持展示与落库一致；
+     * - 新建日记：单次取 nowInstant，选今天直接用 nowInstant，补记历史日期则用 selectedDate + 当前本地钟点。
+     */
+    fun resolveDiaryTimeMillis(
+        originalTimeMillis: Long?,
+        selectedDate: LocalDate,
+        nowInstant: Instant = Instant.now(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): Long {
+        if (originalTimeMillis != null) {
+            val origZdt = Instant.ofEpochMilli(originalTimeMillis).atZone(zoneId)
+            if (origZdt.toLocalDate() == selectedDate) return originalTimeMillis
+            return selectedDate.atTime(origZdt.toLocalTime()).atZone(zoneId).toInstant().toEpochMilli()
+        }
+        val nowZdt = nowInstant.atZone(zoneId)
+        return if (nowZdt.toLocalDate() == selectedDate) {
+            nowInstant.toEpochMilli()
+        } else {
+            selectedDate.atTime(nowZdt.toLocalTime()).atZone(zoneId).toInstant().toEpochMilli()
+        }
+    }
 
     fun durationMinutes(minutes: Long): String {
         val m = minutes.coerceAtLeast(0)

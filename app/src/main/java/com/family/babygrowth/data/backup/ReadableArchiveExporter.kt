@@ -348,7 +348,7 @@ object ReadableArchiveExporter {
         val videosByDiarySyncId = payload.diaryVideos.groupBy { it.diarySyncId }
         payload.diary.sortedBy { it.time }.forEach { entry ->
             cancellationCheck()
-            val timeText = Instant.ofEpochMilli(entry.time).atZone(zoneId).format(DATETIME_FMT)
+            val timeText = com.family.babygrowth.data.Formatters.dateTimeWithSeconds(entry.time, zoneId)
             val authorName = com.family.babygrowth.data.FamilyRole.resolveDisplayName(
                 member = entry.authorMemberSyncId?.let { membersBySyncId[it] },
                 snapshotLabel = entry.authorLabelSnapshot,
@@ -386,7 +386,7 @@ object ReadableArchiveExporter {
         val commentsBySyncId = payload.diaryComments.associateBy { it.syncId }
         payload.diaryComments.sortedWith(compareBy({ it.diarySyncId }, { it.createdAt }, { it.id })).forEach { c ->
             cancellationCheck()
-            val timeText = Instant.ofEpochMilli(c.createdAt).atZone(zoneId).format(DATETIME_FMT)
+            val timeText = com.family.babygrowth.data.Formatters.dateTimeWithSeconds(c.createdAt, zoneId)
             val authorName = com.family.babygrowth.data.FamilyRole.resolveDisplayName(
                 member = c.authorMemberSyncId?.let { membersBySyncId[it] },
                 snapshotLabel = c.authorLabelSnapshot,

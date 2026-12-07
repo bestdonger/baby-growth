@@ -5,6 +5,7 @@ import android.content.Context
 import androidx.room.Room
 import com.family.babygrowth.data.AppPrefs
 import com.family.babygrowth.data.BabyRepository
+import com.family.babygrowth.data.ImportedMediaSourceStore
 import com.family.babygrowth.data.PhotoStore
 import com.family.babygrowth.data.audio.WhiteNoiseController
 import com.family.babygrowth.data.backup.BackupManager
@@ -35,12 +36,13 @@ class AppContainer(context: Context) {
         .build()
     val prefs = AppPrefs(context)
     val photoStore = PhotoStore(context)
+    val mediaSourceStore = ImportedMediaSourceStore(context)
     val vaccineCatalog: VaccineCatalog by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         VaccineCatalogLoader.fromAssets(context)
     }
     val whoLms = WhoLmsRepository(context)
-    val repo = BabyRepository(db, prefs, photoStore)
-    val backupManager = BackupManager(context, db, photoStore, prefs)
+    val repo = BabyRepository(db, prefs, photoStore, mediaSourceStore)
+    val backupManager = BackupManager(context, db, photoStore, prefs, mediaSourceStore)
     val webDavConfigStore = WebDavConfigStore(context)
     val webDavSync = WebDavSyncManager(context, webDavConfigStore, backupManager, prefs)
     val appUpdateManager = AppUpdateManager(context, prefs)
@@ -68,6 +70,7 @@ class BabyApp : Application() {
         }
         appScope.launch {
             runCatching { container.backupManager.cleanupStalePreviewDirs() }
+            runCatching { container.mediaSourceStore.ensureLoaded() }
             runCatching { container.repo.migrateLegacyCheckupQuestionsIfNeeded() }
             // 后台预热疫苗目录与 WHO 生长表，避免首帧主线程解析资产
             runCatching { container.vaccineCatalog }

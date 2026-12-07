@@ -107,10 +107,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -173,8 +175,12 @@ import coil3.request.ImageRequest
 import com.family.babygrowth.AppContainer
 import com.family.babygrowth.data.FamilyRole
 import com.family.babygrowth.data.Formatters
+import com.family.babygrowth.data.ImportedMediaSourceStore
+import com.family.babygrowth.data.MediaSourceIndexState
+import com.family.babygrowth.data.MediaSourceMeta
 import com.family.babygrowth.data.Milestones
 import com.family.babygrowth.data.PhotoStore
+import com.family.babygrowth.data.UsedMediaMatcher
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.db.DiaryComment
 import com.family.babygrowth.data.db.DiaryEntry
@@ -198,6 +204,8 @@ import com.family.babygrowth.ui.components.JournalIcons
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.components.rememberCurrentDate
 import com.family.babygrowth.ui.theme.AppTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -224,6 +232,9 @@ internal fun DiaryEditorSheet(
     activeMember: FamilyMember? = null,
     onEnsureMember: suspend (FamilyRole, String?) -> FamilyMember,
     photoStore: PhotoStore,
+    mediaSourceStore: ImportedMediaSourceStore? = null,
+    otherSavedMediaPaths: Set<String> = emptySet(),
+    savedMediaLoaded: Boolean = true,
     onCleanupDraftPhotos: (List<String>) -> Unit,
     onDismiss: () -> Unit,
     onSave: suspend (DiaryEntry, List<String>, List<String>, Set<String>, List<DiaryVideo>, Set<String>, String?, Boolean) -> Boolean,
@@ -271,6 +282,45 @@ internal fun DiaryEditorSheet(
     }
 
     val draftAdded = remember(initial) { mutableSetOf<String>() }
+    val draftSourceMetaByPath = remember(initial) { mutableStateMapOf<String, MediaSourceMeta>() }
+    val editorContext = LocalContext.current
+    val volumeVersions = remember(editorContext) { ImportedMediaSourceStore.currentVolumeVersions(editorContext) }
+    val fallbackIndexFlow = remember { MutableStateFlow(MediaSourceIndexState(loaded = true)) }
+    val mediaIndexState by (mediaSourceStore?.state ?: fallbackIndexFlow).collectAsState()
+    LaunchedEffect(mediaSourceStore) {
+        mediaSourceStore?.prewarmAsync()
+    }
+    val isMatcherReady = savedMediaLoaded && (mediaSourceStore == null || mediaIndexState.loaded)
+    val usedMediaMatcher = remember(
+        photoPaths,
+        videoDrafts,
+        otherSavedMediaPaths,
+        mediaIndexState.revision,
+        draftSourceMetaByPath.size,
+        volumeVersions,
+    ) {
+        val indexEntries = mediaIndexState.entries
+        val draftMetas = buildList {
+            for (p in photoPaths) {
+                (draftSourceMetaByPath[p] ?: indexEntries[p])?.let(::add)
+            }
+            for (v in videoDrafts) {
+                (draftSourceMetaByPath[v.videoPath] ?: indexEntries[v.videoPath])?.let(::add)
+            }
+        }
+        val savedMetas = buildList {
+            for (p in otherSavedMediaPaths) {
+                indexEntries[p]?.let(::add)
+            }
+        }
+        UsedMediaMatcher.build(
+            draftMetas = draftMetas,
+            savedMetas = savedMetas,
+            volumeVersions = volumeVersions,
+        )
+    }
+    val latestUsedMediaMatcher by rememberUpdatedState(usedMediaMatcher)
+
     var savedSuccessfully by remember(initial) { mutableStateOf(false) }
     var importingPhotos by remember(initial) { mutableStateOf(false) }
     var isSaving by remember(initial) { mutableStateOf(false) }
@@ -320,34 +370,110 @@ internal fun DiaryEditorSheet(
         }
     }
 
-    val editorContext = LocalContext.current
     var showSlidePhotoSheet by remember(initial) { mutableStateOf(false) }
 
-    fun importSelectedUris(uris: List<android.net.Uri>) {
-        if (uris.isEmpty()) return
+    data class PendingMediaImport(
+        val uri: android.net.Uri,
+        val knownIsVideo: Boolean? = null,
+        val knownMeta: MediaSourceMeta? = null,
+    )
+
+    fun importPendingMedia(rawItems: List<PendingMediaImport>) {
+        if (rawItems.isEmpty() || importingPhotos || isSaving) return
+        // 同步占位，防止连续回调或快速重复触发并发导入任务
+        importingPhotos = true
+        importNotice = null
+        saveError = null
         val maxPerBatch = 9
-        val skippedExtra = (uris.size - maxPerBatch).coerceAtLeast(0)
-        val cappedUris = if (skippedExtra > 0) uris.take(maxPerBatch) else uris
         editorScope.launch {
-            importingPhotos = true
-            importNotice = null
-            saveError = null
             val importedPhotos = mutableListOf<String>()
             val importedVideos = mutableListOf<DiaryVideo>()
+            val importedSources = LinkedHashMap<String, MediaSourceMeta>()
             val importedDraftPaths = java.util.Collections.synchronizedList(mutableListOf<String>())
             var failedPhotoCount = 0
             var failedVideoCount = 0
+            var skippedDuplicateCount = 0
+            var skippedExtraCount = 0
             var committedBatch = false
             try {
-                for (uri in cappedUris) {
-                    if (photoStore.isVideoUri(uri)) {
-                        val draft = photoStore.importVideoFromUri(uri) { vPath, pPath ->
+                // 系统相册可能在索引预热前返回：先确保本机索引加载就绪，再基于最新快照构造 matcher
+                val latestIndexEntries = runCatching { mediaSourceStore?.ensureLoaded()?.entries }
+                    .getOrNull()
+                    ?: mediaIndexState.entries
+                val matcherSnapshot = if (latestIndexEntries === mediaIndexState.entries) {
+                    latestUsedMediaMatcher
+                } else {
+                    val draftMetas = buildList {
+                        for (p in photoPaths) (draftSourceMetaByPath[p] ?: latestIndexEntries[p])?.let(::add)
+                        for (v in videoDrafts) (draftSourceMetaByPath[v.videoPath] ?: latestIndexEntries[v.videoPath])?.let(::add)
+                    }
+                    val savedMetas = buildList {
+                        for (p in otherSavedMediaPaths) latestIndexEntries[p]?.let(::add)
+                    }
+                    UsedMediaMatcher.build(draftMetas, savedMetas, volumeVersions)
+                }
+                val seenUris = HashSet<String>()
+                val seenRowKeys = HashSet<String>()
+                val seenNoRowMetaKeys = HashSet<String>()
+                val seenAllMetaKeys = HashSet<String>()
+                var acceptedCount = 0
+
+                for (item in rawItems) {
+                    val uriKey = item.uri.toString()
+                    if (!seenUris.add(uriKey)) {
+                        skippedDuplicateCount++
+                        continue
+                    }
+                    val (isVideo, sourceMeta) = withContext(Dispatchers.IO) {
+                        val v = item.knownIsVideo ?: photoStore.isVideoUri(item.uri)
+                        val meta = item.knownMeta ?: ImportedMediaSourceStore.readMediaSourceMeta(
+                            context = editorContext,
+                            uri = item.uri,
+                            isVideo = v,
+                            volumeVersions = volumeVersions,
+                        )
+                        v to meta
+                    }
+                    val rowKey = sourceMeta.reliableRowKey(volumeVersions)
+                    val metaKey = sourceMeta.strictMetaKey()
+                    val duplicatedInBatch = if (rowKey != null) {
+                        rowKey in seenRowKeys || (metaKey != null && metaKey in seenNoRowMetaKeys)
+                    } else {
+                        metaKey != null && metaKey in seenAllMetaKeys
+                    }
+                    val alreadyUsed = matcherSnapshot.match(sourceMeta) != null || duplicatedInBatch
+                    if (alreadyUsed) {
+                        skippedDuplicateCount++
+                        continue
+                    }
+                    if (acceptedCount >= maxPerBatch) {
+                        skippedExtraCount++
+                        continue
+                    }
+                    if (isVideo) {
+                        val draft = photoStore.importVideoFromUri(item.uri) { vPath, pPath ->
                             importedDraftPaths.add(vPath)
                             if (pPath.isNotBlank()) importedDraftPaths.add(pPath)
                         }
                         if (draft == null) {
                             failedVideoCount++
                         } else {
+                            acceptedCount++
+                            val finalMeta = if (sourceMeta.durationMs <= 0L && draft.durationMs > 0L) {
+                                sourceMeta.copy(durationMs = draft.durationMs)
+                            } else {
+                                sourceMeta
+                            }
+                            val finalMetaKey = finalMeta.strictMetaKey()
+                            if (rowKey != null) {
+                                seenRowKeys.add(rowKey)
+                            } else if (finalMetaKey != null) {
+                                seenNoRowMetaKeys.add(finalMetaKey)
+                            }
+                            if (finalMetaKey != null) seenAllMetaKeys.add(finalMetaKey)
+                            if (finalMeta.hasReliableIdentity(volumeVersions)) {
+                                importedSources[draft.videoPath] = finalMeta
+                            }
                             importedVideos.add(
                                 DiaryVideo(
                                     childId = childId,
@@ -363,32 +489,53 @@ internal fun DiaryEditorSheet(
                             )
                         }
                     } else {
-                        val path = photoStore.importFromUri(uri)
+                        val path = photoStore.importFromUri(item.uri) { installedPath ->
+                            importedDraftPaths.add(installedPath)
+                        }
                         if (path == null) {
                             failedPhotoCount++
                         } else {
+                            acceptedCount++
+                            if (rowKey != null) {
+                                seenRowKeys.add(rowKey)
+                            } else if (metaKey != null) {
+                                seenNoRowMetaKeys.add(metaKey)
+                            }
+                            if (metaKey != null) seenAllMetaKeys.add(metaKey)
+                            if (sourceMeta.hasReliableIdentity(volumeVersions)) {
+                                importedSources[path] = sourceMeta
+                            }
                             importedPhotos.add(path)
-                            importedDraftPaths.add(path)
                         }
                     }
                 }
                 if (isActive) {
                     draftAdded.addAll(importedDraftPaths)
+                    draftSourceMetaByPath.putAll(importedSources)
                     if (importedPhotos.isNotEmpty()) photoPaths = photoPaths + importedPhotos
                     if (importedVideos.isNotEmpty()) videoDrafts = videoDrafts + importedVideos
                     committedBatch = true
                     val addedCount = importedPhotos.size + importedVideos.size
-                    val extraNote = if (skippedExtra > 0) "（单次最多导入 $maxPerBatch 项，已忽略多余 $skippedExtra 项）" else ""
+                    val extraNote = if (skippedExtraCount > 0) "（单次最多导入 $maxPerBatch 项，已忽略多余 $skippedExtraCount 项）" else ""
+                    val dupNote = if (skippedDuplicateCount > 0) "已跳过 $skippedDuplicateCount 项已选过的照片或视频" else ""
                     importNotice = when {
                         failedVideoCount > 0 && addedCount > 0 ->
-                            "已添加 $addedCount 项；$failedVideoCount 段视频超过 80MB 或无法读取$extraNote"
+                            listOf("已添加 $addedCount 项；$failedVideoCount 段视频超过 80MB 或无法读取$extraNote", dupNote)
+                                .filter { it.isNotBlank() }.joinToString("；")
                         failedVideoCount > 0 ->
-                            "视频超过 80MB 或无法读取，请裁剪后重试$extraNote"
+                            listOf("视频超过 80MB 或无法读取，请裁剪后重试$extraNote", dupNote)
+                                .filter { it.isNotBlank() }.joinToString("；")
                         failedPhotoCount > 0 && addedCount > 0 ->
-                            "已添加 $addedCount 项，$failedPhotoCount 张照片导入失败$extraNote"
+                            listOf("已添加 $addedCount 项，$failedPhotoCount 张照片导入失败$extraNote", dupNote)
+                                .filter { it.isNotBlank() }.joinToString("；")
                         failedPhotoCount > 0 ->
-                            "所选 $failedPhotoCount 张照片导入失败，请重试$extraNote"
-                        skippedExtra > 0 ->
+                            listOf("所选 $failedPhotoCount 张照片导入失败，请重试$extraNote", dupNote)
+                                .filter { it.isNotBlank() }.joinToString("；")
+                        skippedDuplicateCount > 0 && addedCount > 0 ->
+                            "已添加 $addedCount 项，$dupNote$extraNote"
+                        skippedDuplicateCount > 0 ->
+                            "$dupNote$extraNote"
+                        skippedExtraCount > 0 ->
                             "已添加 $addedCount 项$extraNote"
                         else -> null
                     }
@@ -404,6 +551,22 @@ internal fun DiaryEditorSheet(
                 importingPhotos = false
             }
         }
+    }
+
+    fun importSelectedUris(uris: List<android.net.Uri>) {
+        importPendingMedia(uris.map { PendingMediaImport(uri = it) })
+    }
+
+    fun importSelectedItems(items: List<DevicePhotoItem>) {
+        importPendingMedia(
+            items.map {
+                PendingMediaImport(
+                    uri = it.uri,
+                    knownIsVideo = it.isVideo,
+                    knownMeta = it.sourceMeta,
+                )
+            }
+        )
     }
 
     val picker = rememberLauncherForActivityResult(
@@ -452,9 +615,10 @@ internal fun DiaryEditorSheet(
         val entry = DiaryEntry(
             id = initial?.first?.id ?: 0,
             childId = childId,
-            time = initial?.first?.takeIf {
-                Instant.ofEpochMilli(it.time).atZone(ZoneId.systemDefault()).toLocalDate() == date
-            }?.time ?: date.atTime(LocalTime.now()).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli(),
+            time = Formatters.resolveDiaryTimeMillis(
+                originalTimeMillis = initial?.first?.time,
+                selectedDate = date,
+            ),
             title = title.trim(),
             content = content.trim(),
             milestone = milestone.trim().ifEmpty { null },
@@ -465,6 +629,14 @@ internal fun DiaryEditorSheet(
         val removedPhotoPathsSnapshot = explicitlyRemovedPhotoPaths
         val addedVideosSnapshot = videoDrafts.filter { it.syncId.isBlank() || it.syncId !in initialVideoSyncIds }
         val removedVideoSyncIdsSnapshot = explicitlyRemovedVideoSyncIds
+        val committedSourcesSnapshot = buildMap<String, MediaSourceMeta> {
+            for (p in pathsSnapshot) {
+                draftSourceMetaByPath[p]?.let { put(p, it) }
+            }
+            for (v in videoDrafts) {
+                draftSourceMetaByPath[v.videoPath]?.let { put(v.videoPath, it) }
+            }
+        }
         editorScope.launch {
             val saveJob = coroutineContext[Job]
             val ok = withContext(NonCancellable) {
@@ -480,6 +652,12 @@ internal fun DiaryEditorSheet(
                         authorExplicitlyChanged,
                     )
                 }.getOrDefault(false)
+                if (saved && committedSourcesSnapshot.isNotEmpty()) {
+                    // 同步等待本机去重索引发布与落盘后再关闭编辑器，避免立刻再点写日记时首帧漏标
+                    runCatching {
+                        mediaSourceStore?.recordCommitted(committedSourcesSnapshot, volumeVersions)
+                    }
+                }
                 if (!saved && saveJob?.isActive != true) {
                     onCleanupDraftPhotos(draftSnapshot)
                 }
@@ -622,16 +800,27 @@ internal fun DiaryEditorSheet(
                                             modifier = Modifier.alignByBaseline(),
                                         )
                                     }
+                                    val editorPreviewTimeStr = remember(initial?.first?.time, date) {
+                                        initial?.first?.time?.let { origMs ->
+                                            val previewMs = Formatters.resolveDiaryTimeMillis(origMs, date)
+                                            Formatters.timeWithSeconds(previewMs)
+                                        }
+                                    }
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                                     ) {
                                         Text(
-                                            text = "${date.year}年 · $editorAgeLabel",
-                                            style = MaterialTheme.typography.labelMedium,
+                                            text = if (editorPreviewTimeStr != null) {
+                                                "${date.year}年 · $editorPreviewTimeStr · $editorAgeLabel"
+                                            } else {
+                                                "${date.year}年 · $editorAgeLabel"
+                                            },
+                                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
+                                            maxLines = 2,
                                             overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
                                         )
                                         Icon(
                                             imageVector = Icons.Default.KeyboardArrowDown,
@@ -901,6 +1090,7 @@ internal fun DiaryEditorSheet(
                                                         .size(40.dp)
                                                         .clickable {
                                                             photoPaths = photoPaths - path
+                                                            draftSourceMetaByPath.remove(path)
                                                             if (draftAdded.remove(path)) {
                                                                 onCleanupDraftPhotos(listOf(path))
                                                             } else {
@@ -989,6 +1179,7 @@ internal fun DiaryEditorSheet(
                                                         .size(40.dp)
                                                         .clickable {
                                                             videoDrafts = videoDrafts.filterNot { it == vid }
+                                                            draftSourceMetaByPath.remove(vid.videoPath)
                                                             if (vid.syncId.isNotBlank() && vid.syncId in initialVideoSyncIds) {
                                                                 explicitlyRemovedVideoSyncIds = explicitlyRemovedVideoSyncIds + vid.syncId
                                                             }
@@ -1319,9 +1510,15 @@ internal fun DiaryEditorSheet(
         SlideSelectPhotoSheet(
             maxSelection = 9,
             allowVideos = true,
+            usedMediaMatcher = usedMediaMatcher,
+            isMatcherReady = isMatcherReady,
             onConfirm = { uris ->
                 showSlidePhotoSheet = false
                 importSelectedUris(uris)
+            },
+            onConfirmItems = { items ->
+                showSlidePhotoSheet = false
+                importSelectedItems(items)
             },
             onOpenSystemPicker = {
                 showSlidePhotoSheet = false

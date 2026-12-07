@@ -45,6 +45,7 @@ class BabyRepository(
     private val db: AppDatabase,
     private val prefs: AppPrefs,
     private val photoStore: PhotoStore,
+    private val mediaSourceStore: ImportedMediaSourceStore? = null,
 ) {
     private val dao = db.dao()
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -318,7 +319,10 @@ class BabyRepository(
             }.distinct()
         }
         mediaPaths.forEach { photoStore.delete(it) }
-        if (mediaPaths.isNotEmpty()) prefs.markMediaDeletedForGc()
+        if (mediaPaths.isNotEmpty()) {
+            mediaSourceStore?.removePathsAsync(mediaPaths)
+            prefs.markMediaDeletedForGc()
+        }
         if (prefs.activeChildId.value == childId) {
             val next = dao.childrenNow().firstOrNull()?.id
             prefs.setActiveChildId(next)
@@ -665,7 +669,13 @@ class BabyRepository(
             val existing = if (isEdit) dao.diaryById(entry.id) else null
             val targetSyncId = entry.syncId.ifBlank { existing?.syncId ?: "" }
             val diaryTomb = if (targetSyncId.isNotBlank()) dao.tombstone(SyncTombstone.DIARY, targetSyncId) else null
-            if (isEdit && (existing == null || existing.childId != entry.childId || (diaryTomb != null && diaryTomb.deletedAt >= existing.updatedAt))) {
+            if (isEdit && (
+                    existing == null ||
+                        existing.childId != entry.childId ||
+                        (entry.syncId.isNotBlank() && existing.syncId.isNotBlank() && existing.syncId != entry.syncId) ||
+                        (diaryTomb != null && diaryTomb.deletedAt >= existing.updatedAt)
+                    )
+            ) {
                 return@withTransaction false
             }
             val (authorSid, authorLabel, authorUpdatedAt) = when {
@@ -760,6 +770,7 @@ class BabyRepository(
         if (!saved) return false
         if (unreferencedMedia.isNotEmpty()) {
             unreferencedMedia.forEach { photoStore.delete(it) }
+            mediaSourceStore?.removePathsAsync(unreferencedMedia)
             prefs.markMediaDeletedForGc()
         }
         notifyMutated()
@@ -779,6 +790,7 @@ class BabyRepository(
         }
         if (unreferenced.isNotEmpty()) {
             unreferenced.forEach { photoStore.delete(it) }
+            mediaSourceStore?.removePathsAsync(unreferenced)
             prefs.markMediaDeletedForGc()
         }
     }
@@ -833,6 +845,7 @@ class BabyRepository(
         }
         if (unreferencedMedia.isNotEmpty()) {
             unreferencedMedia.forEach { photoStore.delete(it) }
+            mediaSourceStore?.removePathsAsync(unreferencedMedia)
             prefs.markMediaDeletedForGc()
         }
         notifyMutated()

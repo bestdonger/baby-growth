@@ -63,6 +63,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -74,6 +76,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -81,10 +84,20 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
+import com.family.babygrowth.data.ImportedMediaSourceStore
+import com.family.babygrowth.data.MediaSourceMeta
+import com.family.babygrowth.data.MediaUsageStatus
+import com.family.babygrowth.data.UsedMediaMatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+
+private val DisabledThumbColorFilter: ColorFilter = ColorFilter.colorMatrix(
+    ColorMatrix().apply { setToSaturation(0.12f) },
+)
+private val DisabledThumbScrim: Color = Color.Black.copy(alpha = 0.42f)
+private val DisabledBadgeBg: Color = Color.Black.copy(alpha = 0.72f)
 
 data class DevicePhotoItem(
     val id: Long,
@@ -92,6 +105,7 @@ data class DevicePhotoItem(
     val dateAddedSec: Long,
     val isVideo: Boolean = false,
     val durationMs: Long = 0L,
+    val sourceMeta: MediaSourceMeta = MediaSourceMeta(),
 )
 
 private data class ActiveDragState(
@@ -102,14 +116,16 @@ private data class ActiveDragState(
 )
 
 /**
- * 滑动多选纯索引区间计算逻辑（便于单元测试验证正向/反向回滑/上限截断与取消选择）。
+ * 滑动多选纯索引区间计算逻辑（便于单元测试验证正向/反向回滑/上限截断/禁用项跳过与取消选择）。
  */
 object SlideSelectHelper {
     fun toggleSingle(
         current: List<Long>,
         id: Long,
         maxSelection: Int,
+        disabledIds: Set<Long> = emptySet(),
     ): List<Long> {
+        if (id in disabledIds) return current
         if (id in current) return current.filterNot { it == id }
         if (current.size >= maxSelection) return current
         return current + id
@@ -122,9 +138,11 @@ object SlideSelectHelper {
         currentIndex: Int,
         selectMode: Boolean,
         maxSelection: Int,
+        disabledIds: Set<Long> = emptySet(),
     ): List<Long> {
         if (allIds.isEmpty() || maxSelection <= 0) return emptyList()
         val safeAnchor = anchorIndex.coerceIn(0, allIds.lastIndex)
+        if (allIds[safeAnchor] in disabledIds) return baseSelection.filterNot { it in disabledIds }
         val safeCurrent = currentIndex.coerceIn(0, allIds.lastIndex)
         val sweptIndices: Iterable<Int> = if (safeAnchor <= safeCurrent) {
             safeAnchor..safeCurrent
@@ -132,11 +150,12 @@ object SlideSelectHelper {
             safeAnchor downTo safeCurrent
         }
         return if (selectMode) {
-            val result = baseSelection.toMutableList()
+            val result = baseSelection.filterNotTo(ArrayList(baseSelection.size)) { it in disabledIds }
             val existing = result.toHashSet()
             for (idx in sweptIndices) {
                 if (result.size >= maxSelection) break
                 val id = allIds[idx]
+                if (id in disabledIds) continue
                 if (existing.add(id)) {
                     result.add(id)
                 }
@@ -145,9 +164,12 @@ object SlideSelectHelper {
         } else {
             val toRemove = HashSet<Long>()
             for (idx in sweptIndices) {
-                toRemove.add(allIds[idx])
+                val id = allIds[idx]
+                if (id !in disabledIds) {
+                    toRemove.add(id)
+                }
             }
-            baseSelection.filterNot { it in toRemove }
+            baseSelection.filterNot { it in toRemove || it in disabledIds }
         }
     }
 }
@@ -214,67 +236,181 @@ private suspend fun loadDevicePhotos(
     limit: Int = 600,
 ): List<DevicePhotoItem> = withContext(Dispatchers.IO) {
     val result = ArrayList<DevicePhotoItem>(128)
+    val volumeVersions = ImportedMediaSourceStore.currentVolumeVersions(context)
     val imageCollection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-    val imageProjection = arrayOf(
+    val imageDateTakenCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        MediaStore.MediaColumns.DATE_TAKEN
+    } else {
+        @Suppress("DEPRECATION")
+        MediaStore.Images.Media.DATE_TAKEN
+    }
+    val richImageProjection = buildList {
+        add(MediaStore.Images.Media._ID)
+        add(MediaStore.Images.Media.DATE_ADDED)
+        add(MediaStore.Images.Media.DISPLAY_NAME)
+        add(MediaStore.Images.Media.SIZE)
+        add(imageDateTakenCol)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            add(MediaStore.MediaColumns.VOLUME_NAME)
+        }
+    }.toTypedArray()
+    val minimalImageProjection = arrayOf(
         MediaStore.Images.Media._ID,
         MediaStore.Images.Media.DATE_ADDED,
     )
-    runCatching {
+    val imageSort = "${MediaStore.Images.Media.DATE_ADDED} DESC, ${MediaStore.Images.Media._ID} DESC"
+
+    fun queryImages(projection: Array<String>): Boolean = runCatching {
         context.contentResolver.query(
             imageCollection,
-            imageProjection,
+            projection,
             null,
             null,
-            "${MediaStore.Images.Media.DATE_ADDED} DESC, ${MediaStore.Images.Media._ID} DESC",
+            imageSort,
         )?.use { cursor ->
             val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
             val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+            val nameCol = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+            val sizeCol = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
+            val takenCol = cursor.getColumnIndex(imageDateTakenCol)
+            val volCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                cursor.getColumnIndex(MediaStore.MediaColumns.VOLUME_NAME)
+            } else {
+                -1
+            }
             while (cursor.moveToNext() && result.size < limit) {
                 val id = cursor.getLong(idCol)
                 val dateAdded = cursor.getLong(dateCol)
                 val uri = ContentUris.withAppendedId(imageCollection, id)
-                result.add(DevicePhotoItem(id = id, uri = uri, dateAddedSec = dateAdded, isVideo = false))
+                val volume = if (volCol >= 0 && !cursor.isNull(volCol)) {
+                    cursor.getString(volCol).orEmpty().ifBlank { "external" }
+                } else {
+                    "external"
+                }
+                val rowVersion = volumeVersions[volume].orEmpty()
+                val displayName = if (nameCol >= 0 && !cursor.isNull(nameCol)) cursor.getString(nameCol).orEmpty() else ""
+                val sizeBytes = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else -1L
+                val dateTaken = if (takenCol >= 0 && !cursor.isNull(takenCol)) cursor.getLong(takenCol).coerceAtLeast(0L) else 0L
+                result.add(
+                    DevicePhotoItem(
+                        id = id,
+                        uri = uri,
+                        dateAddedSec = dateAdded,
+                        isVideo = false,
+                        sourceMeta = MediaSourceMeta(
+                            volumeName = volume,
+                            mediaKind = MediaSourceMeta.KIND_IMAGE,
+                            mediaRowId = id,
+                            mediaStoreVersion = rowVersion,
+                            displayName = displayName,
+                            sizeBytes = sizeBytes,
+                            dateTakenMs = dateTaken,
+                        ),
+                    )
+                )
             }
         }
+        true
+    }.getOrDefault(false)
+
+    // 若个别 OEM 拒绝附加列，单独回退最小投影，绝不导致相册空白
+    if (!queryImages(richImageProjection)) {
+        result.clear()
+        queryImages(minimalImageProjection)
     }
+
     if (includeVideos) {
         val videoCollection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        val videoProjection = arrayOf(
+        val videoDateTakenCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.MediaColumns.DATE_TAKEN
+        } else {
+            @Suppress("DEPRECATION")
+            MediaStore.Video.Media.DATE_TAKEN
+        }
+        val richVideoProjection = buildList {
+            add(MediaStore.Video.Media._ID)
+            add(MediaStore.Video.Media.DATE_ADDED)
+            add(MediaStore.Video.Media.DURATION)
+            add(MediaStore.Video.Media.DISPLAY_NAME)
+            add(MediaStore.Video.Media.SIZE)
+            add(videoDateTakenCol)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                add(MediaStore.MediaColumns.VOLUME_NAME)
+            }
+        }.toTypedArray()
+        val minimalVideoProjection = arrayOf(
             MediaStore.Video.Media._ID,
             MediaStore.Video.Media.DATE_ADDED,
             MediaStore.Video.Media.DURATION,
         )
-        var videoCount = 0
-        runCatching {
+        val videoSort = "${MediaStore.Video.Media.DATE_ADDED} DESC, ${MediaStore.Video.Media._ID} DESC"
+        val videos = ArrayList<DevicePhotoItem>(64)
+
+        fun queryVideos(projection: Array<String>): Boolean = runCatching {
+            var videoCount = 0
             context.contentResolver.query(
                 videoCollection,
-                videoProjection,
+                projection,
                 null,
                 null,
-                "${MediaStore.Video.Media.DATE_ADDED} DESC, ${MediaStore.Video.Media._ID} DESC",
+                videoSort,
             )?.use { cursor ->
                 val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
                 val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
                 val durCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
+                val nameCol = cursor.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndex(MediaStore.Video.Media.SIZE)
+                val takenCol = cursor.getColumnIndex(videoDateTakenCol)
+                val volCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    cursor.getColumnIndex(MediaStore.MediaColumns.VOLUME_NAME)
+                } else {
+                    -1
+                }
                 while (cursor.moveToNext() && videoCount < 200) {
                     val rawId = cursor.getLong(idCol)
                     val dateAdded = cursor.getLong(dateCol)
                     val durMs = cursor.getLong(durCol).coerceAtLeast(0L)
                     val uri = ContentUris.withAppendedId(videoCollection, rawId)
+                    val volume = if (volCol >= 0 && !cursor.isNull(volCol)) {
+                        cursor.getString(volCol).orEmpty().ifBlank { "external" }
+                    } else {
+                        "external"
+                    }
+                    val rowVersion = volumeVersions[volume].orEmpty()
+                    val displayName = if (nameCol >= 0 && !cursor.isNull(nameCol)) cursor.getString(nameCol).orEmpty() else ""
+                    val sizeBytes = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else -1L
+                    val dateTaken = if (takenCol >= 0 && !cursor.isNull(takenCol)) cursor.getLong(takenCol).coerceAtLeast(0L) else 0L
                     // 使用负值空间隔离视频 ID，避免与图片 MediaStore _ID 冲突
-                    result.add(
+                    videos.add(
                         DevicePhotoItem(
                             id = -(rawId + 1L),
                             uri = uri,
                             dateAddedSec = dateAdded,
                             isVideo = true,
                             durationMs = durMs,
+                            sourceMeta = MediaSourceMeta(
+                                volumeName = volume,
+                                mediaKind = MediaSourceMeta.KIND_VIDEO,
+                                mediaRowId = rawId,
+                                mediaStoreVersion = rowVersion,
+                                displayName = displayName,
+                                sizeBytes = sizeBytes,
+                                dateTakenMs = dateTaken,
+                                durationMs = durMs,
+                            ),
                         )
                     )
                     videoCount++
                 }
             }
+            true
+        }.getOrDefault(false)
+
+        if (!queryVideos(richVideoProjection)) {
+            videos.clear()
+            queryVideos(minimalVideoProjection)
         }
+        result.addAll(videos)
         result.sortByDescending { it.dateAddedSec }
     }
     if (result.size > limit) result.take(limit) else result
@@ -301,9 +437,9 @@ private fun findGridItemIndexAt(
 }
 
 /**
- * 支持直接拖动连选（无需长按）的应用内相册选择面板：
- * - 单点照片：切换选中/取消
- * - 横向直接拖动：立即进入连续多选或连续取消模式（滑至顶部/底部热区自动滚屏并实时扩展选中区间）
+ * 支持直接拖动连选（无需长按）与已选置灰去重的应用内相册选择面板：
+ * - 单点照片：切换选中/取消（已发过/本篇已选的媒体置灰禁选并给出轻提示）
+ * - 横向直接拖动：立即进入连续多选或连续取消模式（自动跳过禁用项，滑至顶部/底部热区自动滚屏）
  * - 纵向滑动：保持相册原生流畅滚动
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -311,7 +447,10 @@ private fun findGridItemIndexAt(
 fun SlideSelectPhotoSheet(
     maxSelection: Int,
     allowVideos: Boolean = false,
+    usedMediaMatcher: UsedMediaMatcher = UsedMediaMatcher.EMPTY,
+    isMatcherReady: Boolean = true,
     onConfirm: (List<Uri>) -> Unit,
+    onConfirmItems: ((List<DevicePhotoItem>) -> Unit)? = null,
     onOpenSystemPicker: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -326,9 +465,29 @@ fun SlideSelectPhotoSheet(
     var autoScrollVelocityPx by remember { mutableFloatStateOf(0f) }
     var activeDrag by remember { mutableStateOf<ActiveDragState?>(null) }
     var reloadNonce by remember { mutableIntStateOf(0) }
+    var disabledTapHint by remember { mutableStateOf<String?>(null) }
     var isPartialAccess by remember(allowVideos) { mutableStateOf(PhotoLibraryPermissionHelper.isPartialAccessOnly(context, allowVideos)) }
 
-    val latestPhotos by rememberUpdatedState(photos.orEmpty())
+    // 预计算有序 ID、已用状态表与禁用集合，网格滚动与拖选每格均为 O(1) 零额外分配
+    val orderedIds = remember(photos) { photos.orEmpty().map { it.id } }
+    val usageByItemId = remember(photos, usedMediaMatcher) {
+        val list = photos.orEmpty()
+        if (list.isEmpty() || usedMediaMatcher.isEmpty()) {
+            emptyMap()
+        } else {
+            val map = HashMap<Long, MediaUsageStatus>(minOf(list.size, 64))
+            for (item in list) {
+                usedMediaMatcher.match(item.sourceMeta)?.let { status ->
+                    map[item.id] = status
+                }
+            }
+            map
+        }
+    }
+    val disabledIds = remember(usageByItemId) { usageByItemId.keys }
+
+    val latestOrderedIds by rememberUpdatedState(orderedIds)
+    val latestDisabledIds by rememberUpdatedState(disabledIds)
     val latestSelectedIds by rememberUpdatedState(selectedIds)
     val latestMaxSelection by rememberUpdatedState(maxSelection)
     val latestActiveDrag by rememberUpdatedState(activeDrag)
@@ -344,7 +503,7 @@ fun SlideSelectPhotoSheet(
         reloadNonce++
     }
 
-    // 返回前台或变更 Android 14+ 部分相册授权时自动刷新列表并移除已不可见的选中项
+    // 返回前台或变更 Android 14+ 部分相册授权时自动刷新列表
     DisposableEffect(lifecycleOwner, allowVideos) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -363,8 +522,26 @@ fun SlideSelectPhotoSheet(
             emptyList()
         }
         photos = loaded
-        val validIds = loaded.mapTo(HashSet()) { it.id }
-        selectedIds = selectedIds.filter { it in validIds }
+    }
+
+    // 列表顺序或禁用集合变更时立即中止旧手势、停掉自动滚屏并剔除失效选中项
+    LaunchedEffect(orderedIds, disabledIds) {
+        activeDrag = null
+        autoScrollVelocityPx = 0f
+        if (selectedIds.isNotEmpty()) {
+            val validIds = orderedIds.toHashSet()
+            val cleaned = selectedIds.filter { it in validIds && it !in disabledIds }
+            if (cleaned.size != selectedIds.size) {
+                selectedIds = cleaned
+            }
+        }
+    }
+
+    LaunchedEffect(disabledTapHint) {
+        if (disabledTapHint != null) {
+            delay(2_200L)
+            disabledTapHint = null
+        }
     }
 
     // 拖动至列表顶部/底部热区时自动平滑滚屏，并在每帧滚动后同步扩展选中区间
@@ -380,14 +557,14 @@ fun SlideSelectPhotoSheet(
             if (drag != null) {
                 val hit = findGridItemIndexAt(gridState, drag.lastPointerPos, gridPaddingPx)
                 if (hit != null) {
-                    val allIds = latestPhotos.map { it.id }
                     selectedIds = SlideSelectHelper.applyDragRange(
                         baseSelection = drag.baseSelection,
-                        allIds = allIds,
+                        allIds = latestOrderedIds,
                         anchorIndex = drag.anchorIndex,
                         currentIndex = hit,
                         selectMode = drag.selectMode,
                         maxSelection = latestMaxSelection,
+                        disabledIds = latestDisabledIds,
                     )
                 }
             }
@@ -431,7 +608,7 @@ fun SlideSelectPhotoSheet(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -448,11 +625,15 @@ fun SlideSelectPhotoSheet(
                 }
             }
             Text(
-                text = if (allowVideos) "横向划过可连续多选照片与视频，上下滑动浏览" else "横向划过照片可连续多选，上下滑动浏览相册",
+                text = disabledTapHint ?: if (allowVideos) {
+                    "横向划过可连续多选照片与视频，灰显项表示已选过"
+                } else {
+                    "横向划过照片可连续多选，上下滑动浏览相册"
+                },
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (disabledTapHint != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
-                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp),
@@ -461,7 +642,7 @@ fun SlideSelectPhotoSheet(
             Spacer(Modifier.height(8.dp))
 
             val loadedPhotos = photos
-            if (loadedPhotos == null) {
+            if (loadedPhotos == null || !isMatcherReady) {
                 Box(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     contentAlignment = Alignment.Center,
@@ -494,7 +675,7 @@ fun SlideSelectPhotoSheet(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .pointerInput(Unit) {
+                        .pointerInput(orderedIds, disabledIds) {
                             val touchSlop = viewConfiguration.touchSlop
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
@@ -520,14 +701,14 @@ fun SlideSelectPhotoSheet(
                                             if (dragMode) {
                                                 val finalHit = findGridItemIndexAt(gridState, lastPos, gridPaddingPx)
                                                 if (finalHit != null && finalHit != lastHitIndex) {
-                                                    val allIds = latestPhotos.map { it.id }
                                                     selectedIds = SlideSelectHelper.applyDragRange(
                                                         baseSelection = baseSelection,
-                                                        allIds = allIds,
+                                                        allIds = latestOrderedIds,
                                                         anchorIndex = anchorIndex,
                                                         currentIndex = finalHit,
                                                         selectMode = selectMode,
                                                         maxSelection = latestMaxSelection,
+                                                        disabledIds = latestDisabledIds,
                                                     )
                                                 }
                                             }
@@ -541,12 +722,15 @@ fun SlideSelectPhotoSheet(
                                             if (abs(dx) < touchSlop && abs(dy) < touchSlop) continue
                                             // 必须横向位移跨过 touchSlop 且明显占优（>1.25×纵向）才接管连选，绝不误吞纵向滚屏
                                             if (abs(dx) >= touchSlop && abs(dx) > abs(dy) * 1.25f) {
-                                                val itemsNow = latestPhotos
-                                                if (anchorIndex !in itemsNow.indices) break
+                                                val idsNow = latestOrderedIds
+                                                val disabledNow = latestDisabledIds
+                                                if (anchorIndex !in idsNow.indices) break
+                                                val anchorId = idsNow[anchorIndex]
+                                                // 起手落在禁用格上时不接管连选，避免吞掉滚动或误选
+                                                if (anchorId in disabledNow) break
                                                 dragMode = true
                                                 baseSelection = latestSelectedIds
-                                                selectMode = itemsNow[anchorIndex].id !in baseSelection
-                                                val allIds = itemsNow.map { it.id }
+                                                selectMode = anchorId !in baseSelection
                                                 val hitNow = findGridItemIndexAt(gridState, change.position, gridPaddingPx) ?: anchorIndex
                                                 lastHitIndex = hitNow
                                                 activeDrag = ActiveDragState(
@@ -558,11 +742,12 @@ fun SlideSelectPhotoSheet(
                                                 autoScrollVelocityPx = computeEdgeVelocity(change.position.y, size.height.toFloat())
                                                 selectedIds = SlideSelectHelper.applyDragRange(
                                                     baseSelection = baseSelection,
-                                                    allIds = allIds,
+                                                    allIds = idsNow,
                                                     anchorIndex = anchorIndex,
                                                     currentIndex = hitNow,
                                                     selectMode = selectMode,
                                                     maxSelection = latestMaxSelection,
+                                                    disabledIds = disabledNow,
                                                 )
                                                 change.consume()
                                             } else {
@@ -576,14 +761,14 @@ fun SlideSelectPhotoSheet(
                                             val hit = findGridItemIndexAt(gridState, change.position, gridPaddingPx)
                                             if (hit != null && hit != lastHitIndex) {
                                                 lastHitIndex = hit
-                                                val allIds = latestPhotos.map { it.id }
                                                 selectedIds = SlideSelectHelper.applyDragRange(
                                                     baseSelection = baseSelection,
-                                                    allIds = allIds,
+                                                    allIds = latestOrderedIds,
                                                     anchorIndex = anchorIndex,
                                                     currentIndex = hit,
                                                     selectMode = selectMode,
                                                     maxSelection = latestMaxSelection,
+                                                    disabledIds = latestDisabledIds,
                                                 )
                                             }
                                         }
@@ -596,25 +781,45 @@ fun SlideSelectPhotoSheet(
                         },
                 ) {
                     itemsIndexed(loadedPhotos, key = { _, item -> item.id }) { _, item ->
-                        val orderIdx = selectedIds.indexOf(item.id)
+                        val usage = usageByItemId[item.id]
+                        val isDisabled = usage != null
+                        val orderIdx = if (isDisabled) -1 else selectedIds.indexOf(item.id)
                         val isSelected = orderIdx >= 0
                         val primaryColor = MaterialTheme.colorScheme.primary
                         val onPrimaryColor = MaterialTheme.colorScheme.onPrimary
+                        val mediaTypeLabel = if (item.isVideo) "视频" else "照片"
 
                         Box(
                             modifier = Modifier
                                 .aspectRatio(1f)
                                 .clip(RoundedCornerShape(6.dp))
                                 .semantics {
-                                    contentDescription = if (isSelected) "已选第 ${orderIdx + 1} 张照片" else "未选照片"
+                                    contentDescription = when {
+                                        usage != null -> "$mediaTypeLabel，${usage.badgeText}，不可重复选择"
+                                        isSelected -> "已选第 ${orderIdx + 1} 项$mediaTypeLabel"
+                                        else -> "未选$mediaTypeLabel"
+                                    }
                                 }
                                 .clickable(role = Role.Checkbox) {
-                                    selectedIds = SlideSelectHelper.toggleSingle(selectedIds, item.id, maxSelection)
+                                    if (usage != null) {
+                                        disabledTapHint = when (usage) {
+                                            MediaUsageStatus.IN_CURRENT_DRAFT -> "该${mediaTypeLabel}已在当前草稿中"
+                                            MediaUsageStatus.IN_SAVED_DIARY -> "该${mediaTypeLabel}已发过日记，无需重复选择"
+                                        }
+                                    } else {
+                                        selectedIds = SlideSelectHelper.toggleSingle(
+                                            current = selectedIds,
+                                            id = item.id,
+                                            maxSelection = maxSelection,
+                                            disabledIds = disabledIds,
+                                        )
+                                    }
                                 },
                         ) {
                             if (item.isVideo) {
                                 VideoUriThumbnail(
                                     uri = item.uri,
+                                    colorFilter = if (isDisabled) DisabledThumbColorFilter else null,
                                     modifier = Modifier.fillMaxSize(),
                                 )
                             } else {
@@ -627,7 +832,15 @@ fun SlideSelectPhotoSheet(
                                     },
                                     contentDescription = null,
                                     contentScale = ContentScale.Crop,
+                                    colorFilter = if (isDisabled) DisabledThumbColorFilter else null,
                                     modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                            if (isDisabled) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(DisabledThumbScrim),
                                 )
                             }
                             if (item.isVideo) {
@@ -638,13 +851,13 @@ fun SlideSelectPhotoSheet(
                                         .align(Alignment.BottomEnd)
                                         .padding(4.dp)
                                         .clip(RoundedCornerShape(6.dp))
-                                        .background(Color.Black.copy(alpha = 0.65f))
+                                        .background(Color.Black.copy(alpha = if (isDisabled) 0.50f else 0.65f))
                                         .padding(horizontal = 5.dp, vertical = 2.dp),
                                 ) {
                                     Text(
                                         text = durText,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = Color.White,
+                                        color = Color.White.copy(alpha = if (isDisabled) 0.78f else 1f),
                                         maxLines = 1,
                                     )
                                 }
@@ -657,24 +870,44 @@ fun SlideSelectPhotoSheet(
                                         .border(2.5.dp, primaryColor, RoundedCornerShape(6.dp)),
                                 )
                             }
-                            // 右上角序号圆标
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(5.dp)
-                                    .size(22.dp)
-                                    .clip(CircleShape)
-                                    .background(if (isSelected) primaryColor else Color.Black.copy(alpha = 0.35f))
-                                    .border(1.5.dp, Color.White, CircleShape),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                if (isSelected) {
+                            if (usage != null) {
+                                // 右上角已用状态胶囊（与右下角视频时长彻底分角不重叠）
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(4.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(DisabledBadgeBg)
+                                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                                ) {
                                     Text(
-                                        text = "${orderIdx + 1}",
+                                        text = usage.badgeText,
                                         style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = onPrimaryColor,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White.copy(alpha = 0.92f),
+                                        maxLines = 1,
                                     )
+                                }
+                            } else {
+                                // 右上角序号圆标
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(5.dp)
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isSelected) primaryColor else Color.Black.copy(alpha = 0.35f))
+                                        .border(1.5.dp, Color.White, CircleShape),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (isSelected) {
+                                        Text(
+                                            text = "${orderIdx + 1}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = onPrimaryColor,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -697,13 +930,22 @@ fun SlideSelectPhotoSheet(
                     Text("取消")
                 }
                 Spacer(Modifier.weight(1f))
+                val effectiveSelectedCount = selectedIds.count { it !in disabledIds }
                 Button(
-                    enabled = selectedIds.isNotEmpty(),
+                    enabled = effectiveSelectedCount > 0,
                     onClick = {
                         val map = photos.orEmpty().associateBy { it.id }
-                        val uris = selectedIds.mapNotNull { map[it]?.uri }
-                        if (uris.isNotEmpty()) {
-                            onConfirm(uris)
+                        val items = selectedIds
+                            .asSequence()
+                            .filter { it !in disabledIds }
+                            .mapNotNull { map[it] }
+                            .toList()
+                        if (items.isNotEmpty()) {
+                            if (onConfirmItems != null) {
+                                onConfirmItems(items)
+                            } else {
+                                onConfirm(items.map { it.uri })
+                            }
                         }
                     },
                     shape = RoundedCornerShape(14.dp),
@@ -711,10 +953,10 @@ fun SlideSelectPhotoSheet(
                 ) {
                     Text(
                         text = when {
-                            selectedIds.isEmpty() && allowVideos -> "请选择照片或视频"
-                            selectedIds.isEmpty() -> "请选择照片"
-                            allowVideos -> "添加已选（${selectedIds.size} 项）"
-                            else -> "添加已选（${selectedIds.size} 张）"
+                            effectiveSelectedCount == 0 && allowVideos -> "请选择照片或视频"
+                            effectiveSelectedCount == 0 -> "请选择照片"
+                            allowVideos -> "添加已选（${effectiveSelectedCount} 项）"
+                            else -> "添加已选（${effectiveSelectedCount} 张）"
                         },
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -728,6 +970,7 @@ fun SlideSelectPhotoSheet(
 private fun VideoUriThumbnail(
     uri: Uri,
     modifier: Modifier = Modifier,
+    colorFilter: ColorFilter? = null,
 ) {
     val context = LocalContext.current
     val thumb by produceState<ImageBitmap?>(initialValue = null, uri) {
@@ -761,6 +1004,7 @@ private fun VideoUriThumbnail(
             bitmap = thumb!!,
             contentDescription = null,
             contentScale = ContentScale.Crop,
+            colorFilter = colorFilter,
             modifier = modifier,
         )
     } else {
@@ -771,7 +1015,7 @@ private fun VideoUriThumbnail(
             Text(
                 text = "▶",
                 style = MaterialTheme.typography.titleMedium,
-                color = Color.White.copy(alpha = 0.7f),
+                color = Color.White.copy(alpha = if (colorFilter != null) 0.35f else 0.7f),
             )
         }
     }

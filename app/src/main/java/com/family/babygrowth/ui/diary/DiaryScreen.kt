@@ -31,6 +31,7 @@ import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -249,9 +250,40 @@ fun DiaryScreen(
             emptyList()
         }
     }
-    val rawVideos by remember(child.id) { container.repo.diaryVideos(child.id) }.collectAsState(initial = emptyList())
-    val videosByDiarySyncId = remember(rawVideos, child.id) {
-        rawVideos.filter { it.childId == child.id }.groupBy { it.diarySyncId }
+    val rawVideosEmission by remember(child.id) {
+        container.repo.diaryVideos(child.id).map { child.id to it }
+    }.collectAsState(initial = null)
+    val videosLoaded = rawVideosEmission?.first == child.id
+    val rawVideos = remember(rawVideosEmission, child.id) {
+        if (rawVideosEmission?.first == child.id) {
+            rawVideosEmission!!.second.filter { it.childId == child.id }
+        } else {
+            emptyList()
+        }
+    }
+    val videosByDiarySyncId = remember(rawVideos) {
+        rawVideos.groupBy { it.diarySyncId }
+    }
+    LaunchedEffect(Unit) {
+        container.mediaSourceStore.prewarmAsync()
+    }
+    // 消除刚保存日记后 Room Flow 尚未发出新帧期间立刻重开选图面板的短暂漏标竞态
+    var optimisticSavedMediaPaths by remember(child.id) { mutableStateOf<Set<String>>(emptySet()) }
+    LaunchedEffect(entries, rawVideos, optimisticSavedMediaPaths) {
+        if (optimisticSavedMediaPaths.isNotEmpty()) {
+            val committedInRoom = buildSet {
+                entries.forEach { (_, ps) -> ps.forEach { if (it.path.isNotBlank()) add(it.path) } }
+                rawVideos.forEach { if (it.videoPath.isNotBlank()) add(it.videoPath) }
+            }
+            val remaining = optimisticSavedMediaPaths - committedInRoom
+            if (remaining.size != optimisticSavedMediaPaths.size) {
+                optimisticSavedMediaPaths = remaining
+            } else {
+                // 兜底防云端瞬时删除导致未在 Room 出现过的乐观路径常驻
+                delay(1_500L)
+                optimisticSavedMediaPaths = emptySet()
+            }
+        }
     }
     val familyMembers by container.repo.familyMembers.collectAsState(initial = emptyList())
     val activeMember by container.repo.activeFamilyMember.collectAsState(initial = null)
@@ -991,7 +1023,7 @@ fun DiaryScreen(
 
     // 删除日记二次确认弹窗
     deletingEntry?.let { (entry, photos) ->
-        val dateStr = Formatters.date(Instant.ofEpochMilli(entry.time).atZone(ZoneId.systemDefault()).toLocalDate())
+        val dateStr = Formatters.dateTimeWithSeconds(entry.time)
         val entryVideoCount = if (entry.syncId.isNotBlank()) videosByDiarySyncId[entry.syncId].orEmpty().size else 0
         val summaryParts = buildList {
             add(dateStr)
@@ -1008,6 +1040,17 @@ fun DiaryScreen(
                 TextButton(
                     onClick = {
                         val idToDelete = entry.id
+                        val deletedPaths = buildSet {
+                            photos.forEach { if (it.path.isNotBlank()) add(it.path) }
+                            if (entry.syncId.isNotBlank()) {
+                                videosByDiarySyncId[entry.syncId].orEmpty().forEach {
+                                    if (it.videoPath.isNotBlank()) add(it.videoPath)
+                                }
+                            }
+                        }
+                        if (deletedPaths.isNotEmpty()) {
+                            optimisticSavedMediaPaths = optimisticSavedMediaPaths - deletedPaths
+                        }
                         deletingEntry = null
                         scope.launch { container.repo.deleteDiary(idToDelete) }
                     },
@@ -1043,9 +1086,32 @@ fun DiaryScreen(
     }
 
     if (showEditor) {
-        val editingVideos = editing?.first?.syncId?.takeIf { it.isNotBlank() }
+        val editingEntryId = editing?.first?.id
+        val editingEntrySyncId = editing?.first?.syncId?.takeIf { it.isNotBlank() }
+        val editingVideos = editingEntrySyncId
             ?.let { videosByDiarySyncId[it].orEmpty() }
             .orEmpty()
+        val otherSavedMediaPaths = remember(entries, rawVideos, optimisticSavedMediaPaths, editingEntryId, editingEntrySyncId) {
+            val currentEditingPaths = buildSet {
+                editing?.second?.forEach { if (it.path.isNotBlank()) add(it.path) }
+                editingVideos.forEach { if (it.videoPath.isNotBlank()) add(it.videoPath) }
+            }
+            buildSet {
+                for ((e, ps) in entries) {
+                    if (editingEntryId != null && e.id == editingEntryId) continue
+                    for (p in ps) {
+                        if (p.path.isNotBlank()) add(p.path)
+                    }
+                }
+                for (v in rawVideos) {
+                    if (editingEntrySyncId != null && v.diarySyncId == editingEntrySyncId) continue
+                    if (v.videoPath.isNotBlank()) add(v.videoPath)
+                }
+                for (p in optimisticSavedMediaPaths) {
+                    if (p !in currentEditingPaths) add(p)
+                }
+            }
+        }
         DiaryEditorSheet(
             childId = child.id,
             childBirthDay = child.birthDay,
@@ -1057,6 +1123,9 @@ fun DiaryScreen(
             activeMember = activeMember,
             onEnsureMember = { role, customName -> container.repo.selectOrEnsureRole(role, customName, setLocalActive = false) },
             photoStore = container.photoStore,
+            mediaSourceStore = container.mediaSourceStore,
+            otherSavedMediaPaths = otherSavedMediaPaths,
+            savedMediaLoaded = isLoaded && videosLoaded,
             onCleanupDraftPhotos = container.repo::scheduleCleanupUnreferencedPhotos,
             onDismiss = {
                 showEditor = false
@@ -1064,7 +1133,7 @@ fun DiaryScreen(
                 prefillMilestone = ""
             },
             onSave = { entry, paths, addedPhotoPaths, removedPhotoPaths, addedVideos, removedVideoSyncIds, overrideAuthorSyncId, authorChanged ->
-                container.repo.saveDiary(
+                val ok = container.repo.saveDiary(
                     entry = entry,
                     photoPaths = paths,
                     addedPhotoPaths = addedPhotoPaths,
@@ -1074,6 +1143,18 @@ fun DiaryScreen(
                     overrideAuthorMemberSyncId = overrideAuthorSyncId,
                     authorExplicitlyChanged = authorChanged,
                 )
+                if (ok) {
+                    val savedNow = buildSet {
+                        paths.forEach { if (it.isNotBlank()) add(it) }
+                        addedVideos.forEach { if (it.videoPath.isNotBlank()) add(it.videoPath) }
+                    }
+                    val removedVideoPaths = editingVideos
+                        .filter { it.syncId in removedVideoSyncIds }
+                        .map { it.videoPath }
+                        .toSet()
+                    optimisticSavedMediaPaths = (optimisticSavedMediaPaths - removedPhotoPaths - removedVideoPaths) + savedNow
+                }
+                ok
             },
             onSaveSucceeded = {
                 showEditor = false
@@ -1427,8 +1508,10 @@ private fun DiaryCard(
     val authorName = FamilyRole.resolveDisplayName(authorMember, entry.authorLabelSnapshot)
     var menuExpanded by remember { mutableStateOf(false) }
     val cardFontScale = LocalConfiguration.current.fontScale
-    val useCompactTopDate = cardFontScale >= 1.5f
     val isHighlighted = highlightBorderColor.alpha > 0.001f
+    val entryTimeSeconds = remember(entry.time) { Formatters.timeWithSeconds(entry.time) }
+    val entryDateTimeSeconds = remember(entry.time) { Formatters.dateTimeWithSeconds(entry.time) }
+    val entryAgeLabel = remember(child.birthDay, entryDate) { Formatters.ageText(child.birthDay, entryDate) }
 
     // 精致纸感卡片式日记条目（微渐变 + 柔边 + 轻投影；回跳高亮仅切换边框色与微晕，零重排）
     KeepsakeSurfaceCard(
@@ -1437,112 +1520,120 @@ private fun DiaryCard(
         borderWidth = if (isHighlighted) 1.5.dp else 0.8.dp,
         accentWash = if (isHighlighted) MaterialTheme.colorScheme.primaryContainer else null,
     ) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-        ) {
-            if (!useCompactTopDate) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier
-                        .width(48.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                        .padding(vertical = 6.dp, horizontal = 2.dp),
-                ) {
-                    Text(
-                        text = "%02d".format(entryDate.dayOfMonth),
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = MaterialTheme.colorScheme.onBackground,
-                        maxLines = 1,
-                    )
-                    Text(
-                        text = "${entryDate.monthValue}月",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                    )
-                    Text(
-                        text = "${entryDate.year}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
-                        maxLines = 1,
-                    )
-                }
-            }
-
-            Column(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f),
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val useCompactTopDate = cardFontScale >= 1.35f || maxWidth < 320.dp
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f),
+                if (!useCompactTopDate) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .width(48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                            .padding(vertical = 6.dp, horizontal = 2.dp),
                     ) {
-                        if (authorName.isNotBlank()) {
-                            FamilyMemberAvatar(
-                                member = authorMember,
-                                fallbackLabel = authorName,
-                                photoStore = photoStore,
-                                size = 24.dp,
-                                decorative = true,
-                            )
-                        }
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        Text(
+                            text = "%02d".format(entryDate.dayOfMonth),
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            maxLines = 1,
+                        )
+                        Text(
+                            text = "${entryDate.monthValue}月",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                        Text(
+                            text = "${entryDate.year}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                            maxLines = 1,
+                        )
+                    }
+                }
+
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    if (useCompactTopDate) {
+                        Text(
+                            text = "$entryDateTimeSeconds · $weekdayLabel",
+                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            softWrap = true,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.weight(1f),
                         ) {
-                            if (useCompactTopDate) {
-                                Text(
-                                    text = "${Formatters.date(entryDate)} · $weekdayLabel",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    softWrap = true,
-                                    overflow = TextOverflow.Ellipsis,
+                            if (authorName.isNotBlank()) {
+                                FamilyMemberAvatar(
+                                    member = authorMember,
+                                    fallbackLabel = authorName,
+                                    photoStore = photoStore,
+                                    size = 24.dp,
+                                    decorative = true,
                                 )
                             }
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.fillMaxWidth(),
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                modifier = Modifier.weight(1f),
                             ) {
-                                if (authorName.isNotBlank()) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    if (authorName.isNotBlank()) {
+                                        Text(
+                                            text = authorName,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onBackground,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier
+                                                .weight(1f, fill = false)
+                                                .alignByBaseline(),
+                                        )
+                                    }
                                     Text(
-                                        text = authorName,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onBackground,
+                                        text = entryAgeLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier
-                                            .weight(1f, fill = false)
-                                            .alignByBaseline(),
+                                        modifier = Modifier.alignByBaseline(),
                                     )
                                 }
-                                Text(
-                                    text = if (useCompactTopDate) {
-                                        Formatters.ageText(child.birthDay, entryDate)
-                                    } else {
-                                        "$weekdayLabel · ${Formatters.ageText(child.birthDay, entryDate)}"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.alignByBaseline(),
-                                )
+                                if (!useCompactTopDate) {
+                                    Text(
+                                        text = "$weekdayLabel · $entryTimeSeconds",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
-                    }
                     Box {
                         IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(32.dp)) {
                             Icon(
@@ -1824,6 +1915,7 @@ private fun DiaryCard(
                 }
             }
         }
+            }
         }
     }
 }

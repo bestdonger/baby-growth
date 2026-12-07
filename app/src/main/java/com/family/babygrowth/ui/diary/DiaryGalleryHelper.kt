@@ -97,8 +97,11 @@ object DiaryGalleryHelper {
         entry: DiaryEntry,
         date: LocalDate,
         birthDayEpoch: Long,
+        zone: ZoneId = ZoneId.systemDefault(),
     ): String = buildString {
-        append(Formatters.date(date)).append(" · ").append(Formatters.ageText(birthDayEpoch, date))
+        append(Formatters.dateTimeWithSeconds(entry.time, zone))
+            .append(" · ")
+            .append(Formatters.ageText(birthDayEpoch, date))
         if (!entry.milestone.isNullOrBlank()) {
             append(" · ★ ").append(entry.milestone)
         } else if (entry.title.isNotBlank()) {
@@ -116,7 +119,7 @@ object DiaryGalleryHelper {
         if (photos.isEmpty() && videos.isEmpty()) return emptyList()
         val date = Instant.ofEpochMilli(entry.time).atZone(zone).toLocalDate()
         val monthKey = "${date.year}年${date.monthValue}月"
-        val caption = buildCaption(entry, date, birthDayEpoch)
+        val caption = buildCaption(entry, date, birthDayEpoch, zone)
         val seenCount = mutableMapOf<String, Int>()
         val photoItems = photos.map { photo ->
             val occ = seenCount[photo.path] ?: 0
