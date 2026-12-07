@@ -240,4 +240,53 @@ class DiaryTimelineLayoutTest {
         assertFalse((utcLayout.rows[1] as DiaryTimelineRow.EntryItem).isLastInDay)
         assertFalse((utcLayout.rows[2] as DiaryTimelineRow.EntryItem).isFirstInDay)
     }
+
+    @Test
+    fun resolveStickyTimelineDate_showsOnlyAfterDayHeaderScrollsOffOrOnFollowupEntries() {
+        val birthDay = LocalDate.of(2026, 7, 25).toEpochDay()
+        val entries = listOf(
+            DiaryEntry(id = 1L, childId = 1L, time = epochMs(2026, 12, 7, 18, 0, 0), milestone = "第一次翻身") to emptyList<Photo>(),
+            DiaryEntry(id = 2L, childId = 1L, time = epochMs(2026, 12, 7, 14, 0, 0)) to emptyList<Photo>(),
+            DiaryEntry(id = 3L, childId = 1L, time = epochMs(2026, 12, 7, 9, 0, 0)) to emptyList<Photo>(),
+            DiaryEntry(id = 4L, childId = 1L, time = epochMs(2026, 12, 5, 20, 0, 0)) to emptyList<Photo>(),
+        )
+        val layout = DiaryGalleryHelper.buildTimelineLayout(entries, birthDay, zone = shanghai)
+        // Rows: 0=Chapter(Dec), 1=Dec7#1, 2=Dec7#2, 3=Dec7#3, 4=Dec5#1
+        val thresholdPx = 80
+
+        // 1. Header card above timeline (headerOffset=1, index=0) -> hidden
+        assertNull(DiaryGalleryHelper.resolveStickyTimelineDate(layout, headerOffset = 1, firstVisibleItemIndex = 0, firstVisibleItemScrollOffsetPx = 200, dayHeaderThresholdPx = thresholdPx))
+
+        // 2. MonthChapter at top (headerOffset=1, index=1 -> row 0) -> hidden
+        assertNull(DiaryGalleryHelper.resolveStickyTimelineDate(layout, headerOffset = 1, firstVisibleItemIndex = 1, firstVisibleItemScrollOffsetPx = 50, dayHeaderThresholdPx = thresholdPx))
+
+        // 3. First entry of Dec 7 with day header still visible (offset < 80) -> hidden
+        assertNull(DiaryGalleryHelper.resolveStickyTimelineDate(layout, headerOffset = 1, firstVisibleItemIndex = 2, firstVisibleItemScrollOffsetPx = 40, dayHeaderThresholdPx = thresholdPx))
+
+        // 4. First entry of Dec 7 scrolled past its day header (offset >= 80) -> shown!
+        val midFirst = DiaryGalleryHelper.resolveStickyTimelineDate(layout, headerOffset = 1, firstVisibleItemIndex = 2, firstVisibleItemScrollOffsetPx = 80, dayHeaderThresholdPx = thresholdPx)
+        assertEquals(LocalDate.of(2026, 12, 7), midFirst?.date)
+        assertTrue(midFirst?.dayHasMilestone == true)
+        assertEquals(3, midFirst?.dayEntryCount)
+        assertEquals(1, midFirst?.dayFirstRowIndex)
+
+        // 5. Second & third entries of Dec 7 even at scrollOffset = 0 -> ALWAYS shown!
+        val second = DiaryGalleryHelper.resolveStickyTimelineDate(layout, headerOffset = 1, firstVisibleItemIndex = 3, firstVisibleItemScrollOffsetPx = 0, dayHeaderThresholdPx = thresholdPx)
+        assertEquals(LocalDate.of(2026, 12, 7), second?.date)
+        assertEquals(3, second?.dayEntryCount)
+        assertEquals(1, second?.dayFirstRowIndex)
+
+        val third = DiaryGalleryHelper.resolveStickyTimelineDate(layout, headerOffset = 1, firstVisibleItemIndex = 4, firstVisibleItemScrollOffsetPx = 0, dayHeaderThresholdPx = thresholdPx)
+        assertEquals(LocalDate.of(2026, 12, 7), third?.date)
+
+        // 6. Reached Dec 5 first entry at offset 0 -> Dec 5 header is visible, so sticky hides!
+        assertNull(DiaryGalleryHelper.resolveStickyTimelineDate(layout, headerOffset = 1, firstVisibleItemIndex = 5, firstVisibleItemScrollOffsetPx = 0, dayHeaderThresholdPx = thresholdPx))
+
+        // 7. Scrolled into Dec 5 card past header -> shows Dec 5 (dayEntryCount = 1, no milestone)
+        val dec5 = DiaryGalleryHelper.resolveStickyTimelineDate(layout, headerOffset = 1, firstVisibleItemIndex = 5, firstVisibleItemScrollOffsetPx = 100, dayHeaderThresholdPx = thresholdPx)
+        assertEquals(LocalDate.of(2026, 12, 5), dec5?.date)
+        assertFalse(dec5?.dayHasMilestone == true)
+        assertEquals(1, dec5?.dayEntryCount)
+        assertEquals(4, dec5?.dayFirstRowIndex)
+    }
 }

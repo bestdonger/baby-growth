@@ -96,6 +96,8 @@ internal class MediaAnchorRegistry {
     var hiddenAnchorKey by mutableStateOf<MediaAnchorKey?>(null)
     var hiddenOverflowKey by mutableStateOf<OverflowAnchorKey?>(null)
     var mainTabBottomOcclusionPx: Float = 0f
+    var diaryTopOcclusionWindowY: Float = 0f
+    var milestoneTopOcclusionWindowY: Float = 0f
 
     fun nextToken(): Long = tokenSeq.incrementAndGet()
 
@@ -158,14 +160,29 @@ internal class MediaAnchorRegistry {
         allowOverflowFallback: Boolean = true,
     ): MediaAnchorSnapshot? {
         val bottomOcclusion = if (source == ViewerSource.DETAIL_SHEET) 0f else mainTabBottomOcclusionPx
+        val topOcclusionWindowY = when (source) {
+            ViewerSource.DIARY_CARD -> diaryTopOcclusionWindowY
+            ViewerSource.MILESTONE_CARD -> milestoneTopOcclusionWindowY
+            else -> 0f
+        }
         val exact = anchors[MediaAnchorKey(source, sourceInstanceId, identity)]
         if (exact != null) {
-            snapshotCoordinates(exact, bottomOcclusionPx = bottomOcclusion, isOverflowFallback = false)?.let { return it }
+            snapshotCoordinates(
+                entry = exact,
+                topOcclusionWindowY = topOcclusionWindowY,
+                bottomOcclusionPx = bottomOcclusion,
+                isOverflowFallback = false,
+            )?.let { return it }
         }
         if (allowOverflowFallback && source != ViewerSource.WALL) {
             val overflow = overflowAnchors[OverflowAnchorKey(source, sourceInstanceId, entryId)]
             if (overflow != null) {
-                snapshotCoordinates(overflow, bottomOcclusionPx = bottomOcclusion, isOverflowFallback = true)?.let { return it }
+                snapshotCoordinates(
+                    entry = overflow,
+                    topOcclusionWindowY = topOcclusionWindowY,
+                    bottomOcclusionPx = bottomOcclusion,
+                    isOverflowFallback = true,
+                )?.let { return it }
             }
         }
         return null
@@ -183,6 +200,7 @@ internal class MediaAnchorRegistry {
 
     private fun snapshotCoordinates(
         entry: RegisteredAnchor,
+        topOcclusionWindowY: Float,
         bottomOcclusionPx: Float,
         isOverflowFallback: Boolean,
     ): MediaAnchorSnapshot? {
@@ -203,11 +221,13 @@ internal class MediaAnchorRegistry {
             val rootHeight = root.size.height.toFloat().coerceAtLeast(1f)
             val rootScreenTop = root.localToScreen(Offset.Zero).y
             val safeBottomInWindow = (rootHeight - bottomOcclusionPx.coerceAtLeast(0f)).coerceAtLeast(0f)
+            val safeTopInWindow = topOcclusionWindowY.coerceIn(0f, safeBottomInWindow)
+            val effectiveTop = max(visibleBounds.top, safeTopInWindow)
             val effectiveBottom = min(visibleBounds.bottom, safeBottomInWindow)
-            val effectiveVisibleH = (effectiveBottom - visibleBounds.top).coerceAtLeast(0f)
+            val effectiveVisibleH = (effectiveBottom - effectiveTop).coerceAtLeast(0f)
             val visibleArea = visibleBounds.width.coerceAtLeast(0f) * effectiveVisibleH
             val visibleRatio = (visibleArea / fullArea).coerceIn(0f, 1f)
-            val desiredCenterScreenY = rootScreenTop + safeBottomInWindow * 0.45f
+            val desiredCenterScreenY = rootScreenTop + safeTopInWindow + (safeBottomInWindow - safeTopInWindow) * 0.45f
             MediaAnchorSnapshot(
                 screenLeft = min(tl.x, br.x),
                 screenTop = min(tl.y, br.y),
