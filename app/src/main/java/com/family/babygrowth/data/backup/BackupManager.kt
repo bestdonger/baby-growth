@@ -810,6 +810,10 @@ class BackupManager(
         photoStore.notifyAvatarDownloaded()
     }
 
+    fun notifyMediaDownloaded(relativePath: String? = null) {
+        photoStore.notifyMediaDownloaded(relativePath)
+    }
+
     fun sha256OfMediaCached(relativePath: String, file: File): String = photoStore.sha256OfCached(relativePath, file)
 
     fun clearMediaShaCache() = photoStore.clearShaCache()
@@ -828,9 +832,11 @@ class BackupManager(
         val now = System.currentTimeMillis()
         var removedPhotos: Set<String> = emptySet()
         var nextActiveId: Long? = null
+        var copiedAnyMedia = false
         var committedBefore: BackupPayload? = null
 
-        val result = db.withTransaction {
+        val result = try {
+            db.withTransaction {
             val freshLocal = buildPayloadInTransaction(now)
             committedBefore = freshLocal
             val currentActiveSyncId = prefs.activeChildId.value?.let { id ->
@@ -855,6 +861,7 @@ class BackupManager(
                                 if (!tmpFile.renameTo(localFile)) {
                                     throw IllegalStateException("无法原子落盘恢复照片：${localFile.name}")
                                 }
+                                copiedAnyMedia = true
                             } catch (t: Throwable) {
                                 tmpFile.delete()
                                 throw t
@@ -893,6 +900,11 @@ class BackupManager(
                 mergeRes.copy(remoteNeedsUpdate = true)
             } else {
                 mergeRes
+            }
+        }
+        } finally {
+            if (copiedAnyMedia) {
+                photoStore.notifyMediaDownloaded()
             }
         }
 
@@ -957,6 +969,7 @@ class BackupManager(
             if (rolledForwardNow) {
                 mediaSourceStore?.clearAll()
                 pruneUnreferencedLocalVideos()
+                photoStore.notifyMediaDownloaded()
             }
             res
         }
@@ -1537,6 +1550,7 @@ class BackupManager(
                         pruneUnreferencedLocalVideos()
                         keepStagingForCrashRecovery = false
                     }
+                    photoStore.notifyMediaDownloaded()
 
                     prefs.setActiveChildId(p.children.firstOrNull()?.id)
                     val summary = if (isTextOnly) {

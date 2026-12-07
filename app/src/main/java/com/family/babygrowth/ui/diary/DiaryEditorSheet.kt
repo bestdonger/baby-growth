@@ -190,6 +190,7 @@ import com.family.babygrowth.data.db.Photo
 import java.io.File
 import com.family.babygrowth.ui.components.AmbientTopWash
 import com.family.babygrowth.ui.components.AppDatePickerDialog
+import com.family.babygrowth.ui.components.rememberExistingMediaFile
 import com.family.babygrowth.ui.components.AppRadius
 import com.family.babygrowth.ui.components.KeepsakeSegmentedTabs
 import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
@@ -1085,7 +1086,7 @@ internal fun DiaryEditorSheet(
                                         items = photoPaths,
                                         key = { idx, path -> "p_${idx}_$path" },
                                     ) { _, path ->
-                                        val file = remember(path) { photoStore.fileOfOrNull(path) }
+                                        val file = rememberExistingMediaFile(photoStore, path)
                                         Box(
                                             modifier = Modifier
                                                 .size(width = 108.dp, height = 84.dp)
@@ -1139,9 +1140,7 @@ internal fun DiaryEditorSheet(
                                         items = videoDrafts,
                                         key = { idx, vid -> "v_${idx}_${vid.syncId.ifBlank { vid.videoPath }}" },
                                     ) { _, vid ->
-                                        val posterFile = remember(vid.posterPath) {
-                                            vid.posterPath.takeIf { it.isNotBlank() }?.let { photoStore.fileOfOrNull(it) }
-                                        }
+                                        val posterFile = rememberExistingMediaFile(photoStore, vid.posterPath)
                                         val sec = (vid.durationMs / 1000L).coerceAtLeast(1L)
                                         Box(
                                             modifier = Modifier

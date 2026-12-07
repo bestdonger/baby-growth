@@ -113,6 +113,7 @@ import com.family.babygrowth.ui.components.AmbientTopWash
 import com.family.babygrowth.ui.components.AppIcons
 import com.family.babygrowth.ui.components.AppRadius
 import com.family.babygrowth.ui.components.BabyAvatar
+import com.family.babygrowth.ui.components.rememberExistingMediaFile
 import com.family.babygrowth.ui.components.FamilyIdentityPickerSheet
 import com.family.babygrowth.ui.components.FamilyIdentitySwitcherChip
 import com.family.babygrowth.ui.components.JournalIcons
@@ -1080,32 +1081,36 @@ fun HomeScreen(
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     leadThumbPath?.let { p ->
-                                        container.photoStore.fileOfOrNull(p)?.let { f ->
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(66.dp)
-                                                    .clip(RoundedCornerShape(AppRadius.Control)),
-                                            ) {
+                                        val thumbFile = rememberExistingMediaFile(container.photoStore, p)
+                                        Box(
+                                            modifier = Modifier
+                                                .size(66.dp)
+                                                .clip(RoundedCornerShape(AppRadius.Control))
+                                                .background(
+                                                    if (isLeadVideo) Color(0xFF1F242D) else MaterialTheme.colorScheme.surfaceContainerLow,
+                                                ),
+                                        ) {
+                                            if (thumbFile != null) {
                                                 AsyncImage(
-                                                    model = f,
+                                                    model = thumbFile,
                                                     contentDescription = if (isLeadVideo) "视频封面" else "日记缩略图",
                                                     contentScale = ContentScale.Crop,
                                                     modifier = Modifier.fillMaxSize(),
                                                 )
-                                                if (isLeadVideo) {
-                                                    Box(
-                                                        contentAlignment = Alignment.Center,
-                                                        modifier = Modifier
-                                                            .fillMaxSize()
-                                                            .background(Color.Black.copy(alpha = 0.30f)),
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = JournalIcons.PlayFilled,
-                                                            contentDescription = null,
-                                                            tint = Color.White,
-                                                            modifier = Modifier.size(18.dp),
-                                                        )
-                                                    }
+                                            }
+                                            if (isLeadVideo) {
+                                                Box(
+                                                    contentAlignment = Alignment.Center,
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .background(Color.Black.copy(alpha = 0.30f)),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = JournalIcons.PlayFilled,
+                                                        contentDescription = null,
+                                                        tint = Color.White,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
                                                 }
                                             }
                                         }

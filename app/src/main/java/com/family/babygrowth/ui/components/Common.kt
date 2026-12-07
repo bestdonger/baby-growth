@@ -47,6 +47,7 @@ import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -56,7 +57,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.time.Duration
 import java.time.ZoneId
 import androidx.compose.ui.Alignment
@@ -104,6 +108,35 @@ fun StatusBadge(
     }
 }
 
+/**
+ * 响应式解析已落盘的本机媒体文件：
+ * - 文件已在本地时直接返回，不订阅刷新流，保证列表快速滚动零多余重组；
+ * - 云同步「先写库、后下媒体」期间文件尚未落盘时返回 null（交由调用方渲染柔和占位，避免把缺失路径塞给 Coil 卡死在 Error 态），
+ *   同时订阅 `photoStore.mediaRefreshEpoch`，待文件原子落盘后于 IO 线程重检并立刻触发 Coil 加载。
+ */
+@Composable
+fun rememberExistingMediaFile(
+    photoStore: PhotoStore?,
+    relativePath: String?,
+): File? {
+    if (photoStore == null || relativePath.isNullOrBlank()) return null
+    var readyFile by remember(photoStore, relativePath) {
+        mutableStateOf(photoStore.existingFileOrNull(relativePath))
+    }
+    if (readyFile == null) {
+        val epoch by photoStore.mediaRefreshEpoch.collectAsState()
+        LaunchedEffect(photoStore, relativePath, epoch) {
+            val found = withContext(Dispatchers.IO) {
+                photoStore.existingFileOrNull(relativePath)
+            }
+            if (found != null) {
+                readyFile = found
+            }
+        }
+    }
+    return readyFile
+}
+
 @Composable
 fun BabyAvatar(
     child: Child,
@@ -113,9 +146,7 @@ fun BabyAvatar(
     showCameraBadge: Boolean = false,
     onClick: (() -> Unit)? = null,
 ) {
-    val avatarFile = remember(child.avatarPath) {
-        child.avatarPath?.let { photoStore?.fileOfOrNull(it) }?.takeIf { it.exists() }
-    }
+    val avatarFile = rememberExistingMediaFile(photoStore, child.avatarPath)
     Box(
         modifier = modifier
             .size(sizeDp.dp)
@@ -493,18 +524,22 @@ fun PhotoStrip(
             .padding(vertical = 4.dp),
     ) {
         paths.forEach { path ->
+            val photoFile = rememberExistingMediaFile(photoStore, path)
             Box(
                 modifier = Modifier
                     .size(84.dp)
                     .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
                     .clickable(enabled = onPhotoClick != null) { onPhotoClick?.invoke(path) },
             ) {
-                AsyncImage(
-                    model = photoStore.fileOfOrNull(path),
-                    contentDescription = "照片",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
+                if (photoFile != null) {
+                    AsyncImage(
+                        model = photoFile,
+                        contentDescription = "照片",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
                 if (onRemove != null) {
                     Box(
                         contentAlignment = Alignment.Center,
@@ -555,20 +590,23 @@ fun FullscreenPhotoDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
+        val fullFile = rememberExistingMediaFile(photoStore, path)
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.92f))
                 .clickable { onDismiss() },
         ) {
-            AsyncImage(
-                model = photoStore.fileOfOrNull(path),
-                contentDescription = "大图预览",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(16.dp),
-            )
+            if (fullFile != null) {
+                AsyncImage(
+                    model = fullFile,
+                    contentDescription = "大图预览",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(16.dp),
+                )
+            }
             IconButton(
                 onClick = onDismiss,
                 modifier = Modifier

@@ -212,6 +212,7 @@ import com.family.babygrowth.ui.components.LocalFloatingDockPadding
 import com.family.babygrowth.ui.components.specularTopRim
 import com.family.babygrowth.ui.components.ChildSwitcherChip
 import com.family.babygrowth.ui.components.EmptyPlaceholder
+import com.family.babygrowth.ui.components.rememberExistingMediaFile
 import com.family.babygrowth.ui.components.FamilyIdentityPickerSheet
 import com.family.babygrowth.ui.components.FamilyIdentitySwitcherChip
 import com.family.babygrowth.ui.components.FamilyMemberAvatar
@@ -841,7 +842,7 @@ fun DiaryScreen(
                                                         }
                                                     },
                                             ) {
-                                                val posterFile = container.photoStore.fileOfOrNull(item.path)
+                                                val posterFile = rememberExistingMediaFile(container.photoStore, item.path)
                                                 if (posterFile != null) {
                                                     val wallCtx = LocalContext.current
                                                     AsyncImage(
@@ -853,9 +854,11 @@ fun DiaryScreen(
                                                         },
                                                         contentDescription = item.caption,
                                                         contentScale = ContentScale.Crop,
-                                                        modifier = Modifier.fillMaxSize(),
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .background(MaterialTheme.colorScheme.surfaceContainerLow),
                                                     )
-                                                } else {
+                                                } else if (item.isVideo) {
                                                     Box(
                                                         modifier = Modifier
                                                             .fillMaxSize()
@@ -869,6 +872,12 @@ fun DiaryScreen(
                                                             modifier = Modifier.size(28.dp),
                                                         )
                                                     }
+                                                } else {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .background(MaterialTheme.colorScheme.surfaceContainerLow),
+                                                    )
                                                 }
                                                 if (item.isVideo) {
                                                     val sec = (item.durationMs / 1000L).coerceAtLeast(1L)
@@ -2573,9 +2582,11 @@ internal fun DiaryMediaTile(
     compactOverlay: Boolean = false,
 ) {
     val ctx = LocalContext.current
-    val mediaFile = remember(item.path) { photoStore.fileOfOrNull(item.path) }
+    val mediaFile = rememberExistingMediaFile(photoStore, item.path)
     Box(
-        modifier = modifier.clickable(onClick = onClick),
+        modifier = modifier
+            .background(if (item.isVideo) Color(0xFF1F242D) else MaterialTheme.colorScheme.surfaceContainerLow)
+            .clickable(onClick = onClick),
     ) {
         if (mediaFile != null) {
             AsyncImage(
@@ -2588,12 +2599,6 @@ internal fun DiaryMediaTile(
                 contentDescription = if (item.isVideo) "日记视频" else "日记照片",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0xFF1F242D)),
             )
         }
         if (item.isVideo && overflowCount <= 0) {
@@ -2931,14 +2936,22 @@ private fun DiaryMemoriesCard(
                     ) {
                         val thumbPath = mem.photos.firstOrNull()?.path
                         if (thumbPath != null) {
-                            AsyncImage(
-                                model = photoStore.fileOfOrNull(thumbPath),
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
+                            val memFile = rememberExistingMediaFile(photoStore, thumbPath)
+                            Box(
                                 modifier = Modifier
                                     .size(52.dp)
-                                    .clip(RoundedCornerShape(10.dp)),
-                            )
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceContainerLow),
+                            ) {
+                                if (memFile != null) {
+                                    AsyncImage(
+                                        model = memFile,
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
+                            }
                         }
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(

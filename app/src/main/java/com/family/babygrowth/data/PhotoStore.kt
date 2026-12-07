@@ -18,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -47,8 +48,19 @@ class PhotoStore(private val context: Context) {
     private val _avatarRefreshEpoch = MutableStateFlow(0)
     val avatarRefreshEpoch: StateFlow<Int> = _avatarRefreshEpoch.asStateFlow()
 
+    private val _mediaRefreshEpoch = MutableStateFlow(0)
+    val mediaRefreshEpoch: StateFlow<Int> = _mediaRefreshEpoch.asStateFlow()
+
     fun notifyAvatarDownloaded() {
-        _avatarRefreshEpoch.value = _avatarRefreshEpoch.value + 1
+        _avatarRefreshEpoch.update { it + 1 }
+        _mediaRefreshEpoch.update { it + 1 }
+    }
+
+    fun notifyMediaDownloaded(relativePath: String? = null) {
+        _mediaRefreshEpoch.update { it + 1 }
+        if (relativePath == null || isValidAvatarPath(relativePath)) {
+            _avatarRefreshEpoch.update { it + 1 }
+        }
     }
 
     private val shaCache = java.util.concurrent.ConcurrentHashMap<String, Triple<Long, Long, String>>()
@@ -96,6 +108,9 @@ class PhotoStore(private val context: Context) {
     }
 
     fun fileOfOrNull(relativePath: String): File? = runCatching { fileOf(relativePath) }.getOrNull()
+
+    fun existingFileOrNull(relativePath: String): File? =
+        fileOfOrNull(relativePath)?.takeIf { it.exists() && it.isFile && it.length() > 0L }
 
     fun isVideoUri(uri: Uri): Boolean =
         context.contentResolver.getType(uri)?.lowercase()?.startsWith("video/") == true

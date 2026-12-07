@@ -217,6 +217,7 @@ import com.family.babygrowth.data.db.Photo
 import java.io.File
 import com.family.babygrowth.ui.components.AmbientTopWash
 import com.family.babygrowth.ui.components.AppDatePickerDialog
+import com.family.babygrowth.ui.components.rememberExistingMediaFile
 import com.family.babygrowth.ui.components.AppRadius
 import com.family.babygrowth.ui.components.KeepsakeSegmentedTabs
 import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
@@ -1339,9 +1340,7 @@ private fun TransitionMediaOverlay(
     onImageReady: () -> Unit = {},
 ) {
     val density = LocalDensity.current
-    val mediaFile = remember(item.path) {
-        item.path.takeIf { it.isNotBlank() }?.let { photoStore.fileOfOrNull(it) }?.takeIf { it.exists() && it.isFile }
-    }
+    val mediaFile = rememberExistingMediaFile(photoStore, item.path)
     val clipWidthDp = with(density) { frame.clipRect.width.toDp() }
     val clipHeightDp = with(density) { frame.clipRect.height.toDp() }
     val contentWidthDp = with(density) { frame.contentWidth.toDp() }
@@ -1419,10 +1418,8 @@ private fun ZoomablePhotoPage(
     onSingleTap: () -> Unit,
 ) {
     val context = LocalContext.current
-    val file = remember(item.path) {
-        photoStore.fileOfOrNull(item.path)?.takeIf { it.exists() && it.isFile && it.length() > 0L }
-    }
-    var loadFailed by remember(item.identity) { mutableStateOf(false) }
+    val file = rememberExistingMediaFile(photoStore, item.path)
+    var loadFailed by remember(item.identity, file?.absolutePath) { mutableStateOf(false) }
     var baseLoaded by remember(item.identity) { mutableStateOf(false) }
     var baseMemoryCacheKey by remember(item.identity) { mutableStateOf<MemoryCache.Key?>(null) }
     var basePainter by remember(item.identity) { mutableStateOf<Painter?>(null) }
@@ -1654,12 +1651,8 @@ private fun FullscreenVideoPlayerPage(
     onSingleTap: () -> Unit,
 ) {
     val context = LocalContext.current
-    val videoFile: File? = remember(item.videoPath) {
-        item.videoPath?.let { photoStore.fileOfOrNull(it) }?.takeIf { it.exists() && it.isFile && it.length() > 0L }
-    }
-    val posterFile: File? = remember(item.path) {
-        item.path.takeIf { it.isNotBlank() }?.let { photoStore.fileOfOrNull(it) }?.takeIf { it.exists() && it.isFile }
-    }
+    val videoFile: File? = rememberExistingMediaFile(photoStore, item.videoPath)
+    val posterFile: File? = rememberExistingMediaFile(photoStore, item.path)
     val lifecycleOwner = LocalLifecycleOwner.current
     val latestIsSettledActive by rememberUpdatedState(isSettledActive)
     var isPrepared by remember(item.identity) { mutableStateOf(false) }

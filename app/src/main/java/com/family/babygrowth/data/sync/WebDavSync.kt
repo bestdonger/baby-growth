@@ -679,12 +679,17 @@ class WebDavSyncManager(
                                 tmpFile.delete()
                                 false
                             } else if (!tmpFile.renameTo(localFile)) {
-                                tmpFile.copyTo(localFile, overwrite = true)
+                                try {
+                                    tmpFile.copyTo(localFile, overwrite = true)
+                                } catch (t: Throwable) {
+                                    localFile.delete()
+                                    throw t
+                                }
                                 tmpFile.delete()
-                                if (PhotoStore.isValidAvatarPath(relPath)) backupManager.notifyAvatarDownloaded()
+                                backupManager.notifyMediaDownloaded(relPath)
                                 true
                             } else {
-                                if (PhotoStore.isValidAvatarPath(relPath)) backupManager.notifyAvatarDownloaded()
+                                backupManager.notifyMediaDownloaded(relPath)
                                 true
                             }
                         }
