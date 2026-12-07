@@ -212,7 +212,7 @@ import java.time.LocalTime
 import java.time.ZoneId
 
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun DiaryDetailAndCommentSheet(
     child: Child,
@@ -244,6 +244,9 @@ internal fun DiaryDetailAndCommentSheet(
 
     val entryCreatedAt = entry.effectiveCreatedAt()
     val entryDate = Instant.ofEpochMilli(entryCreatedAt).atZone(ZoneId.systemDefault()).toLocalDate()
+    val entryAgeLabel = remember(child.birthDay, entryDate) {
+        DiaryGalleryHelper.formatEditorDateHeader(entryDate, child.birthDay).second
+    }
     val authorMember = entry.authorMemberSyncId?.let(membersBySyncId::get)
     val authorName = FamilyRole.resolveDisplayName(authorMember, entry.authorLabelSnapshot)
     val commentsBySyncId = remember(comments) { comments.associateBy { it.syncId } }
@@ -330,13 +333,13 @@ internal fun DiaryDetailAndCommentSheet(
                 .imePadding()
                 .navigationBarsPadding(),
         ) {
-            // 顶部栏：作者/日期 + 编辑 + 关闭
+            // 顶部栏：作者+月龄胶囊 / 完整创建时间 + 编辑 + 关闭
             Row(
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 4.dp),
+                    .padding(start = 18.dp, end = 8.dp, top = 4.dp, bottom = 6.dp),
             ) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -348,40 +351,95 @@ internal fun DiaryDetailAndCommentSheet(
                             member = authorMember,
                             fallbackLabel = authorName,
                             photoStore = photoStore,
-                            size = 34.dp,
+                            size = 36.dp,
                             decorative = true,
                         )
                     }
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = if (authorName.isNotBlank()) authorName else Formatters.dateTimeWithSeconds(entryCreatedAt),
-                            style = if (authorName.isNotBlank()) {
-                                MaterialTheme.typography.titleMedium
-                            } else {
-                                MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum")
-                            },
-                            fontWeight = FontWeight.Bold,
-                            maxLines = if (authorName.isNotBlank()) 1 else 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = if (authorName.isNotBlank()) {
-                                "${Formatters.dateTimeWithSeconds(entryCreatedAt)} · ${Formatters.ageText(child.birthDay, entryDate)}"
-                            } else {
-                                Formatters.ageText(child.birthDay, entryDate)
-                            },
-                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        if (authorName.isNotBlank()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                itemVerticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = authorName,
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                    ),
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(AppRadius.Pill),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.85f),
+                                ) {
+                                    Text(
+                                        text = entryAgeLabel,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFeatureSettings = "tnum",
+                                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = Formatters.dateTimeWithSeconds(entryCreatedAt),
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFeatureSettings = "tnum",
+                                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        } else {
+                            Text(
+                                text = Formatters.dateTimeWithSeconds(entryCreatedAt),
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontFeatureSettings = "tnum",
+                                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                ),
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(AppRadius.Pill),
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.85f),
+                            ) {
+                                Text(
+                                    text = entryAgeLabel,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFeatureSettings = "tnum",
+                                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
                     }
                 }
-                TextButton(onClick = onEditDiary) {
-                    Text("编辑", fontWeight = FontWeight.SemiBold, maxLines = 1)
-                }
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Default.Close, contentDescription = "关闭详情")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = onEditDiary,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Text("编辑", fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "关闭详情")
+                    }
                 }
             }
 
