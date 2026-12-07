@@ -793,6 +793,7 @@ internal fun DiaryPhotoViewerDialog(
                             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                             if (phase != ViewerPhase.OPEN ||
                                 closeCommitted ||
+                                activePageZoomed ||
                                 realtimeScaleRef[0] > 1.01f ||
                                 pagerState.isScrollInProgress ||
                                 videoBridge.isScrubbing
@@ -1418,6 +1419,7 @@ private fun ZoomablePhotoPage(
     onSingleTap: () -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val file = rememberExistingMediaFile(photoStore, item.path)
     var loadFailed by remember(item.identity, file?.absolutePath) { mutableStateOf(false) }
     var baseLoaded by remember(item.identity) { mutableStateOf(false) }
@@ -1429,6 +1431,18 @@ private fun ZoomablePhotoPage(
     var scale by remember(item.identity) { mutableFloatStateOf(1f) }
     var offset by remember(item.identity) { mutableStateOf(Offset.Zero) }
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
+    var zoomAnimJob by remember(item.identity) { mutableStateOf<Job?>(null) }
+    var zoomAnimTargetScale by remember(item.identity) { mutableStateOf<Float?>(null) }
+
+    fun cancelZoomAnim() {
+        zoomAnimJob?.cancel()
+        zoomAnimJob = null
+        zoomAnimTargetScale = null
+    }
+
+    DisposableEffect(item.identity) {
+        onDispose { cancelZoomAnim() }
+    }
 
     fun clampOffset(raw: Offset, targetScale: Float): Offset {
         if (targetScale <= 1f || containerSize.width <= 0 || containerSize.height <= 0) {
@@ -1454,11 +1468,67 @@ private fun ZoomablePhotoPage(
         )
     }
 
+    /**
+     * 以单一进度标量同步插值 scale 与 offset，确保双击放大的落点在整段物理弹簧动画中始终钉在指尖下方、
+     * 零飘移零过冲；且逐帧仅驱动 graphicsLayer 渲染节点，不触发 Compose 重组。
+     */
+    fun animateTransformTo(
+        targetScale: Float,
+        targetOffset: Offset,
+        stiffness: Float,
+    ) {
+        cancelZoomAnim()
+        val startScale = scale
+        val startOffset = offset
+        if (kotlin.math.abs(startScale - targetScale) < 0.001f &&
+            kotlin.math.abs(startOffset.x - targetOffset.x) < 0.5f &&
+            kotlin.math.abs(startOffset.y - targetOffset.y) < 0.5f
+        ) {
+            scale = targetScale
+            offset = targetOffset
+            onRealtimeTransformChanged(targetScale, targetOffset)
+            return
+        }
+        zoomAnimTargetScale = targetScale
+        zoomAnimJob = scope.launch {
+            try {
+                val progress = Animatable(0f)
+                progress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = stiffness,
+                    ),
+                ) {
+                    val t = value
+                    val curScale = startScale + (targetScale - startScale) * t
+                    val curOffset = Offset(
+                        x = startOffset.x + (targetOffset.x - startOffset.x) * t,
+                        y = startOffset.y + (targetOffset.y - startOffset.y) * t,
+                    )
+                    scale = curScale
+                    offset = curOffset
+                    onRealtimeTransformChanged(curScale, curOffset)
+                }
+                scale = targetScale
+                offset = targetOffset
+                onRealtimeTransformChanged(targetScale, targetOffset)
+            } finally {
+                if (zoomAnimJob === coroutineContext[Job]) {
+                    zoomAnimJob = null
+                    zoomAnimTargetScale = null
+                }
+            }
+        }
+    }
+
     LaunchedEffect(isCurrentPage) {
         if (!isCurrentPage) {
-            if (scale != 1f) {
+            cancelZoomAnim()
+            if (scale != 1f || offset != Offset.Zero) {
                 scale = 1f
                 offset = Offset.Zero
+                onRealtimeTransformChanged(1f, Offset.Zero)
             }
             // 滑离当前页后释放 4K 原图解码缓冲，避免多页同时驻留高分辨率位图
             if (loadFullRes) {
@@ -1470,15 +1540,30 @@ private fun ZoomablePhotoPage(
     // 坏图解码失败时立即复位缩放并解锁 Pager，防止被卡死在失效页面
     LaunchedEffect(loadFailed) {
         if (loadFailed) {
+            cancelZoomAnim()
             scale = 1f
             offset = Offset.Zero
+            onRealtimeTransformChanged(1f, Offset.Zero)
             if (isCurrentPage) onZoomedChanged(false)
         }
     }
 
-    LaunchedEffect(scale, isCurrentPage, loadFailed) {
+    val isZoomedState by remember(item.identity) {
+        derivedStateOf { !loadFailed && (scale > 1.01f || (zoomAnimTargetScale ?: 1f) > 1.01f) }
+    }
+    val wantsFullRes by remember(item.identity) {
+        derivedStateOf { scale > 1.25f }
+    }
+    val isAtOneX by remember(item.identity) {
+        derivedStateOf { scale <= 1.01f }
+    }
+    val isZoomAnimating by remember(item.identity) {
+        derivedStateOf { zoomAnimJob != null }
+    }
+
+    LaunchedEffect(isZoomedState, isCurrentPage) {
         if (isCurrentPage) {
-            onZoomedChanged(!loadFailed && scale > 1.01f)
+            onZoomedChanged(isZoomedState)
         }
     }
 
@@ -1490,6 +1575,7 @@ private fun ZoomablePhotoPage(
 
     val transformableState = rememberTransformableState { centroid, zoomChange, panChange, _ ->
         if (file == null || loadFailed) return@rememberTransformableState
+        cancelZoomAnim()
         val prevScale = scale
         val nextScale = (prevScale * zoomChange).coerceIn(1f, 4f)
         val effectiveZoom = if (prevScale > 0f) nextScale / prevScale else 1f
@@ -1506,20 +1592,22 @@ private fun ZoomablePhotoPage(
         onRealtimeTransformChanged(nextScale, nextOffset)
     }
 
-    // 仅在捏合手势结束后将微小残余缩放吸附回 1f，避免慢速双指捏合被逐帧清零
+    // 仅在捏合手势结束后将微小残余缩放柔和弹回 1f，避免慢速双指捏合被逐帧清零
     LaunchedEffect(transformableState.isTransformInProgress) {
-        if (!transformableState.isTransformInProgress && scale < 1.03f && scale != 1f) {
-            scale = 1f
-            offset = Offset.Zero
-            onRealtimeTransformChanged(1f, Offset.Zero)
+        if (!transformableState.isTransformInProgress && zoomAnimJob == null && scale < 1.03f && scale != 1f) {
+            animateTransformTo(
+                targetScale = 1f,
+                targetOffset = Offset.Zero,
+                stiffness = 460f,
+            )
         }
     }
 
-    // 仅在基础屏幕图加载成功后再按需升级 4K 原图；回到 1x 且手势结束后释放 4K 位图缓冲
-    LaunchedEffect(scale, isCurrentPage, baseLoaded, loadFailed, fullResFailed, transformableState.isTransformInProgress) {
-        if (isCurrentPage && baseLoaded && !loadFailed && !fullResFailed && scale > 1.25f && !loadFullRes) {
+    // 仅在基础屏幕图加载成功且双击动画落定后再按需升级 4K 原图，保证动画过程全程满帧零卡顿；回到 1x 落定后释放 4K 缓冲
+    LaunchedEffect(wantsFullRes, isAtOneX, isZoomAnimating, isCurrentPage, baseLoaded, loadFailed, fullResFailed, transformableState.isTransformInProgress) {
+        if (isCurrentPage && baseLoaded && !loadFailed && !fullResFailed && wantsFullRes && !isZoomAnimating && !loadFullRes) {
             loadFullRes = true
-        } else if (loadFullRes && !transformableState.isTransformInProgress && scale <= 1.01f) {
+        } else if (loadFullRes && !transformableState.isTransformInProgress && !isZoomAnimating && isAtOneX) {
             loadFullRes = false
         }
     }
@@ -1534,18 +1622,25 @@ private fun ZoomablePhotoPage(
                     onTap = { onSingleTap() },
                     onDoubleTap = { tapOffset ->
                         if (file == null || loadFailed) return@detectTapGestures
-                        if (scale > 1.01f) {
-                            scale = 1f
-                            offset = Offset.Zero
-                            onRealtimeTransformChanged(1f, Offset.Zero)
+                        val effectiveScale = zoomAnimTargetScale ?: scale
+                        if (effectiveScale > 1.01f) {
+                            animateTransformTo(
+                                targetScale = 1f,
+                                targetOffset = Offset.Zero,
+                                stiffness = 400f,
+                            )
                         } else {
                             val targetScale = 2.5f
                             val center = Offset(containerSize.width / 2f, containerSize.height / 2f)
-                            val desiredOffset = (center - tapOffset) * (targetScale - 1f)
+                            val tapFromCenter = tapOffset - center
+                            val curScale = scale.coerceAtLeast(1f)
+                            val desiredOffset = tapFromCenter - (tapFromCenter - offset) * (targetScale / curScale)
                             val clamped = clampOffset(desiredOffset, targetScale)
-                            scale = targetScale
-                            offset = clamped
-                            onRealtimeTransformChanged(targetScale, clamped)
+                            animateTransformTo(
+                                targetScale = targetScale,
+                                targetOffset = clamped,
+                                stiffness = 360f,
+                            )
                         }
                     },
                 )
