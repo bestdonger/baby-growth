@@ -211,16 +211,18 @@ internal fun WebDavSyncManager.ensurePhotosUploadedS3(
 
     val forceReupload = configStore.shouldForceReuploadPhotos()
     val remoteByKey: Map<String, S3ObjectEntry> = if (forceReupload || !configStore.isPhotosSeededFromRemote()) {
-        val remotePhotos = listAllS3Objects(endpoint, cfg, "photos")
-            .filter { PhotoStore.isValidRelativePath(it.key) }
-        val remoteVideos = listAllS3Objects(endpoint, cfg, "videos")
-            .filter { PhotoStore.isValidVideoPath(it.key) }
-        val remoteAvatars = listAllS3Objects(endpoint, cfg, "avatars")
-            .filter { PhotoStore.isValidAvatarPath(it.key) }
+        val photosRes = listAllS3ObjectsWithMeta(endpoint, cfg, "photos")
+        val videosRes = listAllS3ObjectsWithMeta(endpoint, cfg, "videos")
+        val avatarsRes = listAllS3ObjectsWithMeta(endpoint, cfg, "avatars")
+        val remotePhotos = photosRes.entries.filter { PhotoStore.isValidRelativePath(it.key) }
+        val remoteVideos = videosRes.entries.filter { PhotoStore.isValidVideoPath(it.key) }
+        val remoteAvatars = avatarsRes.entries.filter { PhotoStore.isValidAvatarPath(it.key) }
         val allRemote = remotePhotos + remoteVideos + remoteAvatars
         if (!forceReupload) {
             configStore.markPhotosUploaded(token, allRemote.map { it.key })
-            configStore.setPhotosSeededFromRemote(token, true)
+            if (photosRes.complete && videosRes.complete && avatarsRes.complete) {
+                configStore.setPhotosSeededFromRemote(token, true)
+            }
         }
         allRemote.associateBy { it.key }
     } else {
@@ -300,12 +302,17 @@ internal fun WebDavSyncManager.ensurePhotosUploadedS3(
  * 3. 真正删除前再次复核 heads-v2/ ETag 与 states/ 列表未发生变化，防止与并发发布/恢复撞车；
  * 4. 仅删除满足 lastModified <= serverNow - 24h 且无任何引用的合法照片，并仅对确认删除/404 的项清理本地已传缓存。
  */
+private const val S3_ORPHAN_MEDIA_GC_ENABLED = false
+
 internal fun WebDavSyncManager.reclaimOrphanedCloudPhotosS3(
     endpoint: String,
     cfg: WebDavConfig,
     token: SyncTargetToken,
     currentMergedPayload: BackupPayload,
 ): Boolean {
+    // 暂禁用自动物理删除 S3 孤儿媒体：防止另一台设备本地恢复并命中 HEAD 去重后、尚未发布新 head 前的窗口期被误删。
+    // 直接返回 false，避免每日白耗两轮全桶 ListObjectsV2 请求并保留待回收脏标记。
+    if (!S3_ORPHAN_MEDIA_GC_ENABLED) return false
     if (!configStore.isCurrentToken(token)) return false
 
     val headsBefore = listAllS3ObjectsWithMeta(endpoint, cfg, WebDavSyncManager.HEADS_V2_PREFIX)
@@ -373,8 +380,9 @@ internal fun WebDavSyncManager.reclaimOrphanedCloudPhotosS3(
         .toSet()
     if (stateKeysAfter != stateKeysBefore) return false
 
-    // 暂禁用自动物理删除 S3 孤儿媒体：防止另一台设备本地恢复并命中 HEAD 去重后、尚未发布新 head 前的窗口期被误删
-    return true
+    // 暂禁用自动物理删除 S3 孤儿媒体：防止另一台设备本地恢复并命中 HEAD 去重后、尚未发布新 head 前的窗口期被误删。
+    // 返回 false 以保留待回收脏标记且避免假标记本日已清理。
+    return false
 }
 
 /**
@@ -487,9 +495,11 @@ internal suspend fun WebDavSyncManager.syncS3Split(
     // 手动同步或跨自然日时执行一次旧版目录检查（每天仅 1 次 LIST）；照片 GC 仅在有媒体删除或满 7 天时触发，省去无删图日额外 LIST/GET
     val needsLegacyCheck = !isBackgroundAuto || todayEpochDay > configStore.lastLegacyCheckDay()
     val lastGcDay = configStore.lastPhotoGcDay()
-    val needsDailyPhotoGc = (prefs?.hasPendingMediaDeleteForGc() == true && todayEpochDay > lastGcDay) ||
-        (lastGcDay > 0L && (todayEpochDay - lastGcDay) >= 7L) ||
-        (lastGcDay == 0L && !isBackgroundAuto)
+    val needsDailyPhotoGc = S3_ORPHAN_MEDIA_GC_ENABLED && (
+        (prefs?.hasPendingMediaDeleteForGc() == true && todayEpochDay > lastGcDay) ||
+            (lastGcDay > 0L && (todayEpochDay - lastGcDay) >= 7L) ||
+            (lastGcDay == 0L && !isBackgroundAuto)
+        )
 
     // 零读库极速短路：远端 ETag 未变 + 本地变更代次未变 + 无 GC/旧版检查/强制重传/协议升级 -> 0 次业务表查询与 0 次磁盘 stat()
     if (!protocolUpgraded &&

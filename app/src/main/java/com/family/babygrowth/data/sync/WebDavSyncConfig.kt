@@ -347,8 +347,10 @@ class WebDavConfigStore(context: Context) {
     internal var onConfigUpdated: ((WebDavConfig, SyncTargetToken) -> Unit)? = null
 
     val deviceId: String
-        get() = sp.getString(KEY_DEVICE_ID, null) ?: UUID.randomUUID().toString().also {
-            sp.edit { putString(KEY_DEVICE_ID, it) }
+        get() = synchronized(cacheLock) {
+            sp.getString(KEY_DEVICE_ID, null) ?: UUID.randomUUID().toString().also {
+                sp.edit(commit = true) { putString(KEY_DEVICE_ID, it) }
+            }
         }
 
     fun load(): WebDavConfig = _configFlow.value
@@ -400,8 +402,20 @@ class WebDavConfigStore(context: Context) {
 
     fun lastSyncedLocalFingerprint(): String = synchronized(cacheLock) { sp.getString(KEY_LAST_SYNCED_SIG, "") ?: "" }
 
+    private fun processedRemoteZipsOrderedLocked(): List<String> {
+        val orderedJson = sp.getString(KEY_PROCESSED_ZIPS_ORDERED, null)
+        if (!orderedJson.isNullOrBlank()) {
+            val parsed = runCatching { json.decodeFromString<List<String>>(orderedJson) }.getOrNull()
+            if (parsed != null) return parsed.filter { it.isNotBlank() }
+        }
+        return sp.getStringSet(KEY_PROCESSED_ZIPS, emptySet())
+            ?.filter { it.isNotBlank() }
+            ?.sorted()
+            ?: emptyList()
+    }
+
     fun processedRemoteZips(): Set<String> = synchronized(cacheLock) {
-        sp.getStringSet(KEY_PROCESSED_ZIPS, emptySet())?.toSet() ?: emptySet()
+        processedRemoteZipsOrderedLocked().toSet()
     }
 
     fun uploadedPhotos(): Set<String> = synchronized(cacheLock) {
@@ -584,15 +598,26 @@ class WebDavConfigStore(context: Context) {
     ) {
         synchronized(cacheLock) {
             if (!isCurrentToken(expectedToken)) return
-            val mergedZips = (processedRemoteZips() + additionalProcessedZips + remoteZipFile)
-                .filter { it.isNotBlank() }
-                .toList()
-                .takeLast(80)
-                .toSet()
+            val ordered = LinkedHashSet<String>()
+            for (item in processedRemoteZipsOrderedLocked()) {
+                if (item.isNotBlank()) ordered.add(item)
+            }
+            for (item in additionalProcessedZips) {
+                if (item.isNotBlank()) {
+                    ordered.remove(item)
+                    ordered.add(item)
+                }
+            }
+            if (remoteZipFile.isNotBlank()) {
+                ordered.remove(remoteZipFile)
+                ordered.add(remoteZipFile)
+            }
+            val trimmedList = ordered.toList().takeLast(80)
             sp.edit {
                 putString(KEY_LAST_SYNCED_ZIP, remoteZipFile)
                 putString(KEY_LAST_SYNCED_SIG, localFingerprint)
-                putStringSet(KEY_PROCESSED_ZIPS, mergedZips)
+                putString(KEY_PROCESSED_ZIPS_ORDERED, json.encodeToString(trimmedList))
+                putStringSet(KEY_PROCESSED_ZIPS, trimmedList.toSet())
                 putLong(KEY_LAST_SYNC, ts)
             }
             _configFlow.value = _configFlow.value.copy(lastSyncAt = ts)
@@ -623,6 +648,7 @@ class WebDavConfigStore(context: Context) {
                 remove(KEY_LAST_SYNCED_ZIP)
                 remove(KEY_LAST_SYNCED_SIG)
                 remove(KEY_PROCESSED_ZIPS)
+                remove(KEY_PROCESSED_ZIPS_ORDERED)
                 remove(KEY_KNOWN_HEAD_ETAGS)
                 remove(KEY_LAST_OWN_STATE)
                 remove(KEY_LAST_OWN_PREV_STATE)
@@ -656,6 +682,7 @@ class WebDavConfigStore(context: Context) {
             .remove(KEY_LAST_SYNCED_ZIP)
             .remove(KEY_LAST_SYNCED_SIG)
             .remove(KEY_PROCESSED_ZIPS)
+            .remove(KEY_PROCESSED_ZIPS_ORDERED)
             .remove(KEY_UPLOADED_PHOTOS)
             .remove(KEY_PHOTOS_SEEDED)
             .remove(KEY_FORCE_REUPLOAD_PHOTOS)
@@ -718,6 +745,7 @@ class WebDavConfigStore(context: Context) {
         private const val KEY_LAST_SYNCED_ZIP = "last_synced_zip"
         private const val KEY_LAST_SYNCED_SIG = "last_synced_sig"
         private const val KEY_PROCESSED_ZIPS = "processed_remote_zips"
+        private const val KEY_PROCESSED_ZIPS_ORDERED = "processed_remote_zips_ordered_v1"
         private const val KEY_UPLOADED_PHOTOS = "uploaded_photos_v2"
         private const val KEY_PHOTOS_SEEDED = "photos_seeded_v2"
         private const val KEY_KNOWN_HEAD_ETAGS = "known_head_etags_v2"

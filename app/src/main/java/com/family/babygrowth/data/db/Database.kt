@@ -298,6 +298,9 @@ interface BabyDao {
     @Query("SELECT optionKey FROM vaccine_option WHERE childId = :childId")
     suspend fun optionsNow(childId: Long): List<String>
 
+    @Query("SELECT * FROM vaccine_option WHERE childId = :childId AND optionKey = :optionKey LIMIT 1")
+    suspend fun optionByKey(childId: Long, optionKey: String): ChildVaccineOption?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun addOption(o: ChildVaccineOption)
 

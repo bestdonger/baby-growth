@@ -44,9 +44,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -85,19 +90,23 @@ fun WhiteNoiseSheet(
     onDismiss: () -> Unit,
 ) {
     val sem = AppTheme.colors
+    val lifecycleOwner = LocalLifecycleOwner.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val state by controller.state.collectAsState()
 
     var nowElapsed by remember(state.sessionId, state.status, state.deadlineElapsedMs) {
         mutableLongStateOf(SystemClock.elapsedRealtime())
     }
-    LaunchedEffect(state.sessionId, state.status, state.deadlineElapsedMs) {
-        if (state.status == WhiteNoisePlaybackStatus.STOPPED || state.status == WhiteNoisePlaybackStatus.PAUSED_BY_USER) {
+    LaunchedEffect(lifecycleOwner, state.sessionId, state.status, state.deadlineElapsedMs) {
+        if (state.status == WhiteNoisePlaybackStatus.STOPPED) {
             return@LaunchedEffect
         }
-        while (true) {
-            nowElapsed = SystemClock.elapsedRealtime()
-            delay(1_000L)
+        val tickMs = if (state.status == WhiteNoisePlaybackStatus.PAUSED_BY_USER) 15_000L else 1_000L
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                nowElapsed = SystemClock.elapsedRealtime()
+                delay(tickMs)
+            }
         }
     }
 
@@ -210,7 +219,7 @@ fun WhiteNoiseSheet(
                 }
             }
 
-            // 2. 6 种精选音色 2×3 卡片网格
+            // 2. 8 种精选音色 2×4 卡片网格
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = "选择助眠音色",
@@ -299,9 +308,30 @@ fun WhiteNoiseSheet(
                 }
             }
 
-            // 3. 柔和音量滑杆（应用内数字增益软上限）
+            // 3. 柔和音量滑杆（应用内数字增益软上限，拖动期间 40ms 节流避免高频 Binder/通知风暴）
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                val volPercent = (state.volume * 100f).roundToInt().coerceIn(5, 100)
+                var sliderVolume by remember { mutableFloatStateOf(state.volume) }
+                var isDraggingVolume by remember { mutableStateOf(false) }
+                var pendingCommittedVolume by remember { mutableStateOf<Float?>(null) }
+                var lastDispatchedAt by remember { mutableLongStateOf(0L) }
+                LaunchedEffect(state.volume, isDraggingVolume, pendingCommittedVolume) {
+                    if (isDraggingVolume) return@LaunchedEffect
+                    val committed = pendingCommittedVolume
+                    if (committed != null) {
+                        if (kotlin.math.abs(state.volume - committed) <= 0.015f) {
+                            pendingCommittedVolume = null
+                            sliderVolume = state.volume
+                        } else {
+                            // 等待 Service 异步 IPC 回推追平，避免松手瞬间被旧 state.volume 拉回造成回跳；超时兜底回归真实状态
+                            delay(350L)
+                            pendingCommittedVolume = null
+                            sliderVolume = state.volume
+                        }
+                    } else {
+                        sliderVolume = state.volume
+                    }
+                }
+                val volPercent = (sliderVolume * 100f).roundToInt().coerceIn(5, 100)
                 Row(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
@@ -321,8 +351,23 @@ fun WhiteNoiseSheet(
                     )
                 }
                 Slider(
-                    value = state.volume,
-                    onValueChange = { controller.setVolume(it) },
+                    value = sliderVolume,
+                    onValueChange = { next ->
+                        isDraggingVolume = true
+                        pendingCommittedVolume = null
+                        sliderVolume = next
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastDispatchedAt >= 40L) {
+                            lastDispatchedAt = now
+                            controller.setVolume(next)
+                        }
+                    },
+                    onValueChangeFinished = {
+                        isDraggingVolume = false
+                        pendingCommittedVolume = sliderVolume
+                        lastDispatchedAt = SystemClock.elapsedRealtime()
+                        controller.setVolume(sliderVolume)
+                    },
                     valueRange = 0.05f..1.0f,
                     colors = SliderDefaults.colors(
                         thumbColor = sem.accentSleep,

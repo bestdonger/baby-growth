@@ -38,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -144,9 +145,16 @@ fun FamilyMemberAvatar(
     val fontScale = LocalConfiguration.current.fontScale
     val decodePx = with(density) { (size * 2.5f).roundToPx().coerceIn(72, 256) }
     val avatarRefreshEpoch by photoStore.avatarRefreshEpoch.collectAsState()
-    val avatarFile = remember(member?.avatarPath, avatarRefreshEpoch) {
-        member?.avatarPath?.takeIf { it.isNotBlank() }?.let { photoStore.fileOfOrNull(it) }
-            ?.takeIf { it.exists() && it.isFile && it.length() > 0L }
+    val rawAvatarPath = member?.avatarPath?.takeIf { it.isNotBlank() }
+    var avatarFile by remember(photoStore, rawAvatarPath, avatarRefreshEpoch) {
+        mutableStateOf(rawAvatarPath?.let { photoStore.existingFileOrNull(it) })
+    }
+    if (rawAvatarPath != null && avatarFile == null) {
+        LaunchedEffect(photoStore, rawAvatarPath, avatarRefreshEpoch) {
+            avatarFile = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                photoStore.existingFileOrNull(rawAvatarPath)
+            }
+        }
     }
     var imageLoadFailed by remember(avatarFile, avatarRefreshEpoch) { mutableStateOf(false) }
     val label = FamilyRole.resolveDisplayName(member, fallbackLabel)
@@ -174,19 +182,23 @@ fun FamilyMemberAvatar(
         contentAlignment = Alignment.Center,
         modifier = boxModifier,
     ) {
-        if (avatarFile != null && !imageLoadFailed) {
-            AsyncImage(
-                model = remember(avatarFile, decodePx) {
-                    ImageRequest.Builder(ctx)
-                        .data(avatarFile)
-                        .size(decodePx)
-                        .build()
-                },
-                contentDescription = if (decorative) null else label.ifBlank { "家庭成员头像" },
-                contentScale = ContentScale.Crop,
-                onError = { imageLoadFailed = true },
-                modifier = Modifier.fillMaxSize(),
-            )
+            val currentAvatar = avatarFile
+            if (currentAvatar != null && !imageLoadFailed) {
+                AsyncImage(
+                    model = remember(currentAvatar, decodePx, avatarRefreshEpoch) {
+                        val cacheKey = "${currentAvatar.absolutePath}:$avatarRefreshEpoch"
+                        ImageRequest.Builder(ctx)
+                            .data(currentAvatar)
+                            .size(decodePx)
+                            .memoryCacheKey(cacheKey)
+                            .diskCacheKey(cacheKey)
+                            .build()
+                    },
+                    contentDescription = if (decorative) null else label.ifBlank { "家庭成员头像" },
+                    contentScale = ContentScale.Crop,
+                    onError = { imageLoadFailed = true },
+                    modifier = Modifier.fillMaxSize(),
+                )
         } else if (displayBadge.isNotBlank()) {
             val fontSizeSp = when {
                 size <= 20.dp -> if (displayGraphemes >= 2) 8.sp else 10.sp

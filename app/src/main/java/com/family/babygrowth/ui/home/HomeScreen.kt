@@ -121,7 +121,6 @@ import com.family.babygrowth.ui.components.KeepsakeSurfaceCard
 import com.family.babygrowth.ui.components.LiveElapsedDurationText
 import com.family.babygrowth.ui.components.LocalFloatingDockPadding
 import com.family.babygrowth.ui.components.StatusBadge
-import com.family.babygrowth.ui.components.rememberCurrentDate
 import com.family.babygrowth.ui.components.specularTopRim
 import com.family.babygrowth.ui.components.startOfDayMillis
 import com.family.babygrowth.ui.theme.AppTheme
@@ -247,12 +246,14 @@ fun HomeScreen(
     // 独立于睡眠秒级计时器的精准进位时钟：
     // - 顶部同步新鲜度按自然分钟刷新；
     // - 今日照护（睡眠累计并集、已睡/已清醒、上次奶、上次尿布）按 CareQuickHelper.nextHomeCareTickDelayMs 精确进位，0 秒滞后。
-    LaunchedEffect(syncStatus.lastVerifiedSyncAt, resumeTick) {
-        while (true) {
-            val now = System.currentTimeMillis()
-            freshnessNowMillis = now
-            val nextMinuteWait = (60_000L - (now % 60_000L)).coerceAtLeast(1_000L)
-            delay(nextMinuteWait)
+    LaunchedEffect(lifecycleOwner, syncStatus.lastVerifiedSyncAt, resumeTick) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val now = System.currentTimeMillis()
+                freshnessNowMillis = now
+                val nextMinuteWait = (60_000L - (now % 60_000L)).coerceAtLeast(1_000L)
+                delay(nextMinuteWait)
+            }
         }
     }
 
@@ -260,6 +261,7 @@ fun HomeScreen(
         rawActiveSleeps.orEmpty().filter { it.childId == child.id && it.end == null }
     }
     LaunchedEffect(
+        lifecycleOwner,
         child.id,
         todayStart,
         todayEnd,
@@ -270,20 +272,22 @@ fun HomeScreen(
         latestDiaper,
         resumeTick,
     ) {
-        while (true) {
-            val now = System.currentTimeMillis()
-            careNowMillis = now
-            val waitMs = CareQuickHelper.nextHomeCareTickDelayMs(
-                todaySleepLogs = todayCare,
-                activeSleeps = activeSleepsForChild,
-                latestCompletedSleep = latestCompletedSleep,
-                latestMilk = latestMilk,
-                latestDiaper = latestDiaper,
-                dayStart = todayStart,
-                dayEnd = todayEnd,
-                nowMillis = now,
-            )
-            delay(waitMs)
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val now = System.currentTimeMillis()
+                careNowMillis = now
+                val waitMs = CareQuickHelper.nextHomeCareTickDelayMs(
+                    todaySleepLogs = todayCare,
+                    activeSleeps = activeSleepsForChild,
+                    latestCompletedSleep = latestCompletedSleep,
+                    latestMilk = latestMilk,
+                    latestDiaper = latestDiaper,
+                    dayStart = todayStart,
+                    dayEnd = todayEnd,
+                    nowMillis = now,
+                )
+                delay(waitMs)
+            }
         }
     }
 
@@ -323,8 +327,21 @@ fun HomeScreen(
         lastQuickTapAt = now
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         scope.launch {
-            val savedId = container.repo.saveCare(log)
-            val persisted = log.copy(id = if (savedId > 0) savedId else log.id)
+            val savedId = try {
+                container.repo.saveCare(log)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                snackbarHostState.currentSnackbarData?.dismiss()
+                snackbarHostState.showSnackbar("保存失败，请重试：${t.message ?: "未知错误"}")
+                return@launch
+            }
+            if (savedId <= 0L) {
+                snackbarHostState.currentSnackbarData?.dismiss()
+                snackbarHostState.showSnackbar("该记录已被同步删除")
+                return@launch
+            }
+            val persisted = log.copy(id = savedId)
             snackbarHostState.currentSnackbarData?.dismiss()
             val res = snackbarHostState.showSnackbar(
                 message = "已记录：$toastLabel",
@@ -1246,6 +1263,7 @@ fun HomeScreen(
     }
 
     quickCareSheetKind?.let { kind ->
+        var careSaveError by remember(kind, editingCareLog?.id) { mutableStateOf<String?>(null) }
         CareAddSheet(
             childId = child.id,
             kind = kind,
@@ -1256,6 +1274,7 @@ fun HomeScreen(
             existingSolidLogs = childSolidLogs,
             solidHistoryLoaded = true,
             isSaving = isSavingCare,
+            saveErrorText = careSaveError,
             autoPlayWhiteNoiseOnSleep = autoPlayWhiteNoiseOnSleep,
             onAutoPlayWhiteNoiseOnSleepChanged = { enabled ->
                 container.prefs.setWhiteNoiseAutoPlayOnSleep(enabled)
@@ -1264,14 +1283,25 @@ fun HomeScreen(
                 if (isSavingCare) return@CareAddSheet
                 scope.launch {
                     isSavingCare = true
+                    careSaveError = null
+                    var failedMsg: String? = null
                     val saved = try {
                         container.repo.startActiveSleepIfNone(
                             childId = log.childId,
                             startMillis = log.start,
                             note = log.note,
                         )
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        failedMsg = "保存失败，请重试：${t.message ?: "未知错误"}"
+                        null
                     } finally {
                         isSavingCare = false
+                    }
+                    if (failedMsg != null) {
+                        careSaveError = failedMsg
+                        return@launch
                     }
                     quickCareSheetKind = null
                     editingCareLog = null
@@ -1294,10 +1324,12 @@ fun HomeScreen(
                 }
             },
             onDismiss = {
+                careSaveError = null
                 quickCareSheetKind = null
                 editingCareLog = null
             },
             onQuickSave = { log, label ->
+                careSaveError = null
                 quickCareSheetKind = null
                 editingCareLog = null
                 quickLogCare(log, label)
@@ -1306,10 +1338,21 @@ fun HomeScreen(
                 if (isSavingCare) return@CareAddSheet
                 scope.launch {
                     isSavingCare = true
+                    careSaveError = null
+                    var failedMsg: String? = null
                     val savedId = try {
                         container.repo.saveCare(log)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        failedMsg = "保存失败，请重试：${t.message ?: "未知错误"}"
+                        0L
                     } finally {
                         isSavingCare = false
+                    }
+                    if (failedMsg != null) {
+                        careSaveError = failedMsg
+                        return@launch
                     }
                     if (log.id > 0L && savedId <= 0L) {
                         snackbarHostState.showSnackbar("该记录已被家人同步删除，无法保存修改")

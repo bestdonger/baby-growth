@@ -11,7 +11,6 @@ import android.net.Uri
 import android.view.Surface
 import android.view.TextureView
 import android.view.WindowManager
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -257,10 +256,11 @@ internal fun DiaryEditorSheet(
     val initialVideoSyncIds = remember(initial) { initialVideos.map { it.syncId }.filter { it.isNotBlank() }.toSet() }
     val membersBySyncId = remember(familyMembers) { familyMembers.associateBy { it.syncId } }
 
+    val editorDraftKey = "${childId}_${initial?.first?.id ?: 0L}_${prefillMilestone}"
     var date by remember(initial) { mutableStateOf(initialDate) }
-    var title by remember(initial) { mutableStateOf(initialTitle) }
-    var content by remember(initial) { mutableStateOf(initialContent) }
-    var milestone by remember(initial, prefillMilestone) { mutableStateOf(initialMilestone) }
+    var title by androidx.compose.runtime.saveable.rememberSaveable(editorDraftKey) { mutableStateOf(initialTitle) }
+    var content by androidx.compose.runtime.saveable.rememberSaveable(editorDraftKey) { mutableStateOf(initialContent) }
+    var milestone by androidx.compose.runtime.saveable.rememberSaveable(editorDraftKey) { mutableStateOf(initialMilestone) }
     var showDatePicker by remember(initial) { mutableStateOf(false) }
     var showMilestoneSheet by remember(initial) { mutableStateOf(false) }
     var showMilestonePicker by remember(initial) { mutableStateOf(false) }
@@ -704,6 +704,19 @@ internal fun DiaryEditorSheet(
             decorFitsSystemWindows = false,
         ),
     ) {
+        val dialogView = androidx.compose.ui.platform.LocalView.current
+        val useLightBars = !AppTheme.colors.isDark
+        DisposableEffect(dialogView, useLightBars) {
+            val window = (dialogView.parent as? androidx.compose.ui.window.DialogWindowProvider)?.window
+            if (window != null) {
+                androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
+                androidx.core.view.WindowCompat.getInsetsController(window, dialogView).apply {
+                    isAppearanceLightStatusBars = useLightBars
+                    isAppearanceLightNavigationBars = useLightBars
+                }
+            }
+            onDispose {}
+        }
         Surface(
             color = MaterialTheme.colorScheme.surface,
             modifier = Modifier.fillMaxSize(),
@@ -711,6 +724,7 @@ internal fun DiaryEditorSheet(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
+                    .displayCutoutPadding()
                     .statusBarsPadding()
                     .navigationBarsPadding()
                     .imePadding(),

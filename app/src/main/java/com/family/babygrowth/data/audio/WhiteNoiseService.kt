@@ -51,7 +51,6 @@ class WhiteNoiseService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val sessionSeq = AtomicLong(0L)
     private val runnerGenSeq = AtomicLong(0L)
 
     private lateinit var controller: WhiteNoiseController
@@ -147,15 +146,13 @@ class WhiteNoiseService : Service() {
             }
 
             ACTION_RESUME -> {
-                // 仅恢复当前有效会话，拒绝陈旧通知触发意外的新开播
+                // 仅恢复当前有效会话，拒绝陈旧通知触发意外的新开播，也绝不因过期会话误杀正在 STARTING 的新会话
                 if (matchesActiveSession(targetSessionId) &&
                     (currentState.status == WhiteNoisePlaybackStatus.PAUSED_BY_USER ||
                         currentState.status == WhiteNoisePlaybackStatus.PAUSED_TRANSIENT)
                 ) {
                     resumeFromPaused()
-                } else if (currentState.status == WhiteNoisePlaybackStatus.STOPPED ||
-                    currentState.status == WhiteNoisePlaybackStatus.STARTING
-                ) {
+                } else if (currentState.status == WhiteNoisePlaybackStatus.STOPPED) {
                     stopImmediatelyAndReset()
                 }
             }
@@ -177,21 +174,25 @@ class WhiteNoiseService : Service() {
             }
 
             ACTION_SELECT_SOUND -> {
-                if (matchesActiveSession(targetSessionId)) {
+                if (matchesActiveSession(targetSessionId) && currentState.status != WhiteNoisePlaybackStatus.STOPPED) {
                     val sound = WhiteNoiseSound.fromId(intent.getStringExtra(EXTRA_SOUND_ID))
                     handleSelectSound(sound)
+                } else if (currentState.status == WhiteNoisePlaybackStatus.STOPPED) {
+                    stopForegroundAndSelf(startId)
                 }
             }
 
             ACTION_SET_VOLUME -> {
-                if (matchesActiveSession(targetSessionId)) {
+                if (matchesActiveSession(targetSessionId) && currentState.status != WhiteNoisePlaybackStatus.STOPPED) {
                     val volume = intent.getFloatExtra(EXTRA_VOLUME, currentState.volume).coerceIn(0.05f, 1f)
                     handleSetVolume(volume)
+                } else if (currentState.status == WhiteNoisePlaybackStatus.STOPPED) {
+                    stopForegroundAndSelf(startId)
                 }
             }
 
             ACTION_SET_TIMER -> {
-                if (matchesActiveSession(targetSessionId)) {
+                if (matchesActiveSession(targetSessionId) && currentState.status != WhiteNoisePlaybackStatus.STOPPED) {
                     val timerMode = runCatching {
                         WhiteNoiseTimerMode.valueOf(intent.getStringExtra(EXTRA_TIMER_MODE) ?: WhiteNoiseTimerMode.FIXED_MINUTES.name)
                     }.getOrDefault(WhiteNoiseTimerMode.FIXED_MINUTES)
@@ -204,12 +205,16 @@ class WhiteNoiseService : Service() {
                         fixedMinutes = fixedMinutes,
                         boundSleep = boundSleep,
                     )
+                } else if (currentState.status == WhiteNoisePlaybackStatus.STOPPED) {
+                    stopForegroundAndSelf(startId)
                 }
             }
 
             ACTION_EXTEND_15 -> {
-                if (matchesActiveSession(targetSessionId)) {
+                if (matchesActiveSession(targetSessionId) && currentState.status != WhiteNoisePlaybackStatus.STOPPED) {
                     handleExtend15Minutes()
+                } else if (currentState.status == WhiteNoisePlaybackStatus.STOPPED) {
+                    stopForegroundAndSelf(startId)
                 }
             }
 
@@ -1197,13 +1202,27 @@ class WhiteNoiseService : Service() {
         // 渐出态仅提供立即停止，与面板/迷你条/MediaSession 保持一致
         if (!isFading) {
             val toggleActionName = if (isPlaying) ACTION_PAUSE else ACTION_RESUME
-            val toggleIntent = buildSimpleActionIntent(this, toggleActionName, sessionId = st.sessionId)
-            val togglePi = PendingIntent.getService(
-                this,
-                REQ_TOGGLE,
-                toggleIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            val toggleIntent = buildSimpleActionIntent(
+                context = this,
+                action = toggleActionName,
+                sessionId = st.sessionId,
+                startedAsFgs = !isPlaying,
             )
+            val togglePi = if (!isPlaying) {
+                PendingIntent.getForegroundService(
+                    this,
+                    REQ_TOGGLE,
+                    toggleIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+            } else {
+                PendingIntent.getService(
+                    this,
+                    REQ_TOGGLE,
+                    toggleIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+            }
             builder.addAction(
                 Notification.Action.Builder(null, if (isPlaying) "暂停" else "继续", togglePi).build(),
             )
@@ -1236,6 +1255,18 @@ class WhiteNoiseService : Service() {
         )
         builder.addAction(Notification.Action.Builder(null, "停止", stopPi).build())
         compactIndices.add(actionIdx)
+
+        // 暂停态通知允许用户左滑清除，清除时立刻结束休眠会话避免后台残留空挂服务
+        if (!isPlaying && !isFading) {
+            val deleteIntent = buildSimpleActionIntent(this, ACTION_STOP_IMMEDIATE, sessionId = st.sessionId)
+            val deletePi = PendingIntent.getService(
+                this,
+                REQ_DELETE,
+                deleteIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.setDeleteIntent(deletePi)
+        }
 
         val token = mediaSession?.sessionToken
         if (token != null) {
@@ -1310,17 +1341,22 @@ class WhiteNoiseService : Service() {
                 return false
             }
 
+            val routeLock = Any()
             var lastWasExternalOutput: Boolean? = null
             fun evaluateRoute(router: AudioRouting) {
                 if (stopRequested.get()) return
                 val snapshot = inspectExternalOutput(router) ?: return
                 val (hasExternal, isBuiltinSpeakerOnly) = snapshot
-                if (lastWasExternalOutput == true && !hasExternal && isBuiltinSpeakerOnly) {
+                val droppedToSpeaker = synchronized(routeLock) {
+                    val dropped = lastWasExternalOutput == true && !hasExternal && isBuiltinSpeakerOnly
+                    lastWasExternalOutput = hasExternal
+                    dropped
+                }
+                if (droppedToSpeaker) {
                     // 先同步原子锁存断连会话 ID，再立刻静音停播，杜绝焦点恢复在两步间隙抢跑外放
                     onExternalToSpeakerRouteDrop(sessionId, runnerGen)
                     stopImmediate()
                 }
-                lastWasExternalOutput = hasExternal
             }
 
             val routingListener = AudioRouting.OnRoutingChangedListener { router ->
@@ -1394,12 +1430,19 @@ class WhiteNoiseService : Service() {
                     runCatching { track.removeOnRoutingChangedListener(routingListener) }
                     synchronized(startLock) {
                         runCatching {
-                            track.setVolume(0f)
-                            if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                                track.pause()
+                            if (fadeFinished && !stopRequested.get()) {
+                                // 自然渐出完成：仅 stop() 让硬件缓冲尾静音平稳排空，避免 flush() 咔嗒截断尾音
+                                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                                    track.stop()
+                                }
+                            } else {
+                                track.setVolume(0f)
+                                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                                    track.pause()
+                                }
+                                track.flush()
+                                track.stop()
                             }
-                            track.flush()
-                            track.stop()
                         }
                         runCatching { track.release() }
                         trackRef = null
@@ -1447,7 +1490,12 @@ class WhiteNoiseService : Service() {
                     }
                 }
             }
-            workerThread?.interrupt()
+            workerThread?.let { t ->
+                t.interrupt()
+                if (Thread.currentThread() !== t) {
+                    runCatching { t.join(150L) }
+                }
+            }
         }
 
         /** 返回 (是否存在外接耳机/蓝牙输出, 是否仅内置外放)；若系统尚未上报路由（null/空）返回 null 保留上次记录。 */
@@ -1507,10 +1555,13 @@ class WhiteNoiseService : Service() {
         private const val EXTRA_SESSION_ID = "session_id"
         private const val EXTRA_STARTED_AS_FGS = "started_as_fgs"
 
+        private val sessionSeq = AtomicLong(0L)
+
         private const val REQ_CONTENT = 3101
         private const val REQ_TOGGLE = 3102
         private const val REQ_EXTEND = 3103
         private const val REQ_STOP = 3104
+        private const val REQ_DELETE = 3105
 
         private const val PAUSED_IDLE_TIMEOUT_MS = 10L * 60_000L
 

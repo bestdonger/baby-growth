@@ -309,7 +309,7 @@ fun DiaryScreen(
     }
     var showIdentityPicker by remember { mutableStateOf(false) }
     var detailEntryId by remember(child.id) { mutableStateOf<Long?>(null) }
-    var detailFocusCommentInput by remember(child.id) { mutableStateOf(false) }
+    var detailFocusCommentTrigger by remember(child.id) { androidx.compose.runtime.mutableLongStateOf(0L) }
     var detailSheetInstanceId by remember(child.id) { androidx.compose.runtime.mutableLongStateOf(0L) }
     val detailListState = remember(child.id, detailEntryId, detailSheetInstanceId) { LazyListState() }
     val anchorRegistry = remember(child.id) { MediaAnchorRegistry() }
@@ -320,7 +320,11 @@ fun DiaryScreen(
             detailSheetInstanceId += 1L
         }
         detailEntryId = entryId
-        detailFocusCommentInput = focusComment
+        if (focusComment) {
+            detailFocusCommentTrigger += 1L
+        } else {
+            detailFocusCommentTrigger = 0L
+        }
     }
 
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 }) // 0=全部日记, 1=里程碑, 2=照片墙
@@ -441,12 +445,20 @@ fun DiaryScreen(
         }
     }
     val shouldBuildWall = selectedTab == 2 || viewerSession?.source == ViewerSource.WALL
-    val wallLayout = remember(shouldBuildWall, entries, videosByDiarySyncId, child.birthDay) {
-        if (shouldBuildWall) {
-            DiaryGalleryHelper.buildWallLayout(entries, child.birthDay, videosByDiarySyncId = videosByDiarySyncId)
-        } else {
-            WallLayout(emptyList(), emptyList(), emptyMap(), emptyList())
+    var wallLayout by remember(child.id) { mutableStateOf(WallLayout(emptyList(), emptyList(), emptyMap(), emptyList())) }
+    var wallLayoutReady by remember(child.id) { mutableStateOf(false) }
+    LaunchedEffect(shouldBuildWall, entries, videosByDiarySyncId, child.birthDay, zone) {
+        if (!shouldBuildWall) return@LaunchedEffect
+        val built = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            DiaryGalleryHelper.buildWallLayout(
+                entries = entries,
+                birthDayEpoch = child.birthDay,
+                zone = zone,
+                videosByDiarySyncId = videosByDiarySyncId,
+            )
         }
+        wallLayout = built
+        wallLayoutReady = true
     }
 
     // 照片墙底部「看原日记」切换回日记 Tab 后等待搜索清空且数据就绪并校验 syncId 精准定位到时间轴行
@@ -762,6 +774,9 @@ fun DiaryScreen(
                     }
                 }
 
+                if (totalMediaCount > 0 && !wallLayoutReady) {
+                    Box(modifier = Modifier.fillMaxSize())
+                } else {
                 LazyColumn(
                     state = wallListState,
                     contentPadding = PaddingValues(
@@ -922,6 +937,7 @@ fun DiaryScreen(
                         }
                     }
                 }
+                }
                         }
                     } else {
                         val isMilestoneTab = page == 1
@@ -990,8 +1006,8 @@ fun DiaryScreen(
                                     val entry = row.entry
                                     val photos = row.photos
                                     val entryVideos = if (entry.syncId.isNotBlank()) videosByDiarySyncId[entry.syncId].orEmpty() else emptyList()
-                                    val entryGallery = remember(entry, photos, entryVideos, child.birthDay) {
-                                        DiaryGalleryHelper.buildEntryGallery(entry, photos, child.birthDay, videos = entryVideos)
+                                    val entryGallery = remember(entry, photos, entryVideos, child.birthDay, zone) {
+                                        DiaryGalleryHelper.buildEntryGallery(entry, photos, child.birthDay, zone = zone, videos = entryVideos)
                                     }
                                     val isCardHighlighted = highlightedEntryId == entry.id
                                     val entryComments = if (entry.syncId.isNotBlank()) commentsByDiarySyncId[entry.syncId].orEmpty() else emptyList()
@@ -1332,7 +1348,9 @@ fun DiaryScreen(
                 anchorRegistry.clearHiddenTarget()
                 if (detailEntryId == entryId) {
                     viewerSession = null
-                    detailFocusCommentInput = focusInput
+                    if (focusInput) {
+                        detailFocusCommentTrigger += 1L
+                    }
                 } else if (entriesById.containsKey(entryId)) {
                     viewerSession = null
                     openDetailSheet(entryId, focusComment = focusInput)
@@ -1431,8 +1449,8 @@ fun DiaryScreen(
         } else {
             val (entry, photos) = livePair
             val entryVideos = if (entry.syncId.isNotBlank()) videosByDiarySyncId[entry.syncId].orEmpty() else emptyList()
-            val entryGallery = remember(entry, photos, entryVideos, child.birthDay) {
-                DiaryGalleryHelper.buildEntryGallery(entry, photos, child.birthDay, videos = entryVideos)
+            val entryGallery = remember(entry, photos, entryVideos, child.birthDay, zone) {
+                DiaryGalleryHelper.buildEntryGallery(entry, photos, child.birthDay, zone = zone, videos = entryVideos)
             }
             val entryComments = if (entry.syncId.isNotBlank()) commentsByDiarySyncId[entry.syncId].orEmpty() else emptyList()
             DiaryDetailAndCommentSheet(
@@ -1443,18 +1461,18 @@ fun DiaryScreen(
                 familyMembers = familyMembers,
                 membersBySyncId = membersBySyncId,
                 activeMember = activeMember,
-                focusCommentInput = detailFocusCommentInput,
+                focusCommentTrigger = detailFocusCommentTrigger,
                 photoStore = container.photoStore,
                 anchorRegistry = anchorRegistry,
                 detailInstanceId = detailSheetInstanceId,
                 listState = detailListState,
                 onDismiss = {
                     detailEntryId = null
-                    detailFocusCommentInput = false
+                    detailFocusCommentTrigger = 0L
                 },
                 onEditDiary = {
                     detailEntryId = null
-                    detailFocusCommentInput = false
+                    detailFocusCommentTrigger = 0L
                     editing = entry to photos
                     showEditor = true
                 },

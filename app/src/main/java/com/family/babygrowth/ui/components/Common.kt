@@ -126,11 +126,8 @@ fun rememberExistingMediaFile(
     if (readyFile == null) {
         val epoch by photoStore.mediaRefreshEpoch.collectAsState()
         LaunchedEffect(photoStore, relativePath, epoch) {
-            val found = withContext(Dispatchers.IO) {
+            readyFile = withContext(Dispatchers.IO) {
                 photoStore.existingFileOrNull(relativePath)
-            }
-            if (found != null) {
-                readyFile = found
             }
         }
     }

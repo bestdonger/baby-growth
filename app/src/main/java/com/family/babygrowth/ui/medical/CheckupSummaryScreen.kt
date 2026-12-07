@@ -156,9 +156,11 @@ fun CheckupSummaryScreen(
             }
     }
     var draftQuestion by remember(child.id) { mutableStateOf("") }
+    var isAddingQuestion by remember(child.id) { mutableStateOf(false) }
     var previewSummaryText by remember(child.id) { mutableStateOf<String?>(null) }
 
     fun tryAddQuestion(rawText: String): Boolean {
+        if (isAddingQuestion) return false
         val trimmed = rawText.trim()
         if (trimmed.isEmpty()) return false
         if (questions.size >= AppPrefs.MAX_CHECKUP_QUESTIONS) {
@@ -168,8 +170,13 @@ fun CheckupSummaryScreen(
             }
             return false
         }
+        isAddingQuestion = true
         scope.launch {
-            val added = container.repo.addCheckupQuestion(child.id, trimmed)
+            val added = try {
+                container.repo.addCheckupQuestion(child.id, trimmed)
+            } finally {
+                isAddingQuestion = false
+            }
             if (!added) {
                 snackbarHostState.currentSnackbarData?.dismiss()
                 snackbarHostState.showSnackbar("最多保存 ${AppPrefs.MAX_CHECKUP_QUESTIONS} 条待问问题，请先删除或清理已勾选项")
@@ -185,7 +192,7 @@ fun CheckupSummaryScreen(
 
     val sem = AppTheme.colors
     val cardBorder = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
-    val dockPadding = if (embeddedInHub) com.family.babygrowth.ui.components.LocalFloatingDockPadding.current else 0.dp
+    val dockPadding = com.family.babygrowth.ui.components.LocalFloatingDockPadding.current
     Scaffold(
         containerColor = if (embeddedInHub) androidx.compose.ui.graphics.Color.Transparent else MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState, modifier = Modifier.padding(bottom = dockPadding)) },

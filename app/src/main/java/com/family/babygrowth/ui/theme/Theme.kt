@@ -14,17 +14,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.family.babygrowth.data.ThemePalette
 
-// 固定暖色海报专用常量（仅用于 ShareCardGenerator 导出长图，运行态界面请使用 MaterialTheme.colorScheme 或 AppTheme.colors）
-val Coral = Color(0xFFE8776B)
-val CoralDark = Color(0xFFC95A4E)
-val CoralContainer = Color(0xFFFFE5E0)
-val Cream = Color(0xFFFFFBF6)
-val WarmWhite = Color(0xFFFFFFFF)
-val SoftPeach = Color(0xFFFFF2EC)
-val WarmBrown = Color(0xFF3E2D28)
-val MutedBrown = Color(0xFF7D6B65)
-val OutlineWarm = Color(0xFFE8DBD5)
-
 @Immutable
 data class AppSemanticColors(
     val isDark: Boolean,
@@ -94,12 +83,8 @@ data class AppSemanticColors(
 )
 
 private val DefaultLightTheme = ThemePalettes.resolve(ThemePalette.NORD, darkTheme = false)
-private val DefaultDarkTheme = ThemePalettes.resolve(ThemePalette.NORD, darkTheme = true)
 
 val LightSemanticColors: AppSemanticColors = DefaultLightTheme.semantic
-val DarkSemanticColors: AppSemanticColors = DefaultDarkTheme.semantic
-val BabyLightColorScheme = DefaultLightTheme.colorScheme
-val BabyDarkColorScheme = DefaultDarkTheme.colorScheme
 
 val LocalAppSemanticColors = staticCompositionLocalOf { LightSemanticColors }
 

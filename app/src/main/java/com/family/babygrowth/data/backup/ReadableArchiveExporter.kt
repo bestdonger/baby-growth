@@ -32,7 +32,7 @@ data class ReadableArchiveReport(
 /**
  * 脱离 App 也能永久打开阅读的年度归档包导出器：
  * - README.md（中文总览与字段说明）
- * - csv/（6 张 UTF-8 BOM 流式写入 CSV 表格，Excel / Numbers 双击直开零乱码）
+ * - csv/（7 张 UTF-8 BOM 流式写入 CSV 表格，Excel / Numbers 双击直开零乱码）
  * - photos/YYYY-MM/（按月归档的普通照片文件）+ photos/avatar/
  */
 object ReadableArchiveExporter {
@@ -192,6 +192,7 @@ object ReadableArchiveExporter {
             payload.growth.size +
             payload.vaccinations.size +
             payload.diary.size +
+            payload.diaryComments.size +
             payload.medical.size +
             payload.teeth.size
 
@@ -217,7 +218,7 @@ object ReadableArchiveExporter {
             "${it.name}（${if (it.gender == "F") "女宝" else "男宝"}，出生 ${LocalDate.ofEpochDay(it.birthDay)}）"
         }
         w.write("- **宝宝档案**：$babies\n")
-        w.write("- **数据汇总**：照护 ${payload.careLogs.size} 条 · 生长 ${payload.growth.size} 条 · 疫苗 ${payload.vaccinations.size} 条 · 日记 ${payload.diary.size} 篇 · 就医/病程 ${payload.medical.size} 条 · 乳牙 ${payload.teeth.size} 颗\n")
+        w.write("- **数据汇总**：照护 ${payload.careLogs.size} 条 · 生长 ${payload.growth.size} 条 · 疫苗 ${payload.vaccinations.size} 条 · 日记 ${payload.diary.size} 篇 · 评论 ${payload.diaryComments.size} 条 · 就医/病程 ${payload.medical.size} 条 · 乳牙 ${payload.teeth.size} 颗\n")
         w.write("- **照片汇总**：已归档 $writtenPhotos 张" + if (missingPhotos > 0) "（本机缺失 $missingPhotos 张）\n\n" else "\n\n")
         w.write("## 目录说明\n")
         w.write("- `csv/care_logs.csv`：喂奶、睡眠、尿布、辅食与排敏记录（UTF-8 BOM，Excel / Numbers 双击直开）\n")
@@ -247,7 +248,7 @@ object ReadableArchiveExporter {
             val endText = log.end?.let { Instant.ofEpochMilli(it).atZone(zoneId).format(DATETIME_FMT) } ?: ""
             val kindLabel = when (log.kind) {
                 CareKind.BREAST -> "亲喂"
-                CareKind.FORMULA -> "瓶喂"
+                CareKind.FORMULA, CareKind.BOTTLE -> "瓶喂"
                 CareKind.SLEEP -> "睡眠"
                 CareKind.DIAPER -> "尿布"
                 CareKind.SOLID -> "辅食"
@@ -343,7 +344,7 @@ object ReadableArchiveExporter {
         cancellationCheck: () -> Unit,
     ) {
         w.write(UTF8_BOM)
-        w.write(csvRow("宝宝", "时间", "发布人", "里程碑", "内容", "关联照片", "关联视频"))
+        w.write(csvRow("宝宝", "时间", "发布人", "标题", "里程碑", "内容", "关联照片", "关联视频"))
         w.newLine()
         val membersBySyncId = payload.familyMembers.associateBy { it.syncId }
         val videosByDiarySyncId = payload.diaryVideos.groupBy { it.diarySyncId }
@@ -370,7 +371,7 @@ object ReadableArchiveExporter {
                     }
                 }
                 .joinToString(" ; ")
-            w.write(csvRow(childNameById[entry.childId] ?: "", timeText, authorName, entry.milestone.orEmpty(), entry.content, photos, videos))
+            w.write(csvRow(childNameById[entry.childId] ?: "", timeText, authorName, entry.title, entry.milestone.orEmpty(), entry.content, photos, videos))
             w.newLine()
         }
     }

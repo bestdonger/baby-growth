@@ -144,7 +144,10 @@ object VaccineNotifications {
         }
     }
 
-    fun scheduleDaily(context: Context) {
+    fun scheduleDaily(
+        context: Context,
+        policy: ExistingPeriodicWorkPolicy = ExistingPeriodicWorkPolicy.UPDATE,
+    ) {
         val now = LocalDateTime.now()
         var nextRun = now.with(LocalTime.of(9, 0))
         if (!nextRun.isAfter(now)) nextRun = nextRun.plusDays(1)
@@ -155,7 +158,7 @@ object VaccineNotifications {
             .build()
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(
             WORK_NAME,
-            ExistingPeriodicWorkPolicy.UPDATE,
+            policy,
             request,
         )
     }

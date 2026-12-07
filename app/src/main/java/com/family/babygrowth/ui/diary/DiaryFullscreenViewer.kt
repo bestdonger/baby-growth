@@ -14,7 +14,6 @@ import android.net.Uri
 import android.view.Surface
 import android.view.TextureView
 import android.view.WindowManager
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -1736,6 +1735,9 @@ private class ActiveVideoControlBridge {
     var captureFrame: (() -> Bitmap?)? = null
 }
 
+private val videoReleaseDispatcher = kotlinx.coroutines.Dispatchers.IO.limitedParallelism(1)
+private val lastVideoReleaseJob = java.util.concurrent.atomic.AtomicReference<kotlinx.coroutines.Job?>(null)
+
 @Composable
 private fun FullscreenVideoPlayerPage(
     item: DiaryGalleryPhoto,
@@ -1749,6 +1751,7 @@ private fun FullscreenVideoPlayerPage(
     val videoFile: File? = rememberExistingMediaFile(photoStore, item.videoPath)
     val posterFile: File? = rememberExistingMediaFile(photoStore, item.path)
     val lifecycleOwner = LocalLifecycleOwner.current
+    val playerScope = rememberCoroutineScope()
     val latestIsSettledActive by rememberUpdatedState(isSettledActive)
     var isPrepared by remember(item.identity) { mutableStateOf(false) }
     var hasFirstVideoFrame by remember(item.identity) { mutableStateOf(false) }
@@ -1774,16 +1777,23 @@ private fun FullscreenVideoPlayerPage(
             var videoHeight: Int = 0
             var resumePositionMs: Int = 0
             var pendingSeek: Boolean = false
+            var openGeneration: Long = 0L
 
             private fun requestAudioFocus(): Boolean {
                 val am = audioManager ?: return true
                 val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                     .setAudioAttributes(audioAttrs)
                     .setOnAudioFocusChangeListener { change ->
-                        if (change == AudioManager.AUDIOFOCUS_LOSS ||
-                            change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
-                        ) {
-                            pauseInternal(fromUser = false)
+                        when (change) {
+                            AudioManager.AUDIOFOCUS_LOSS,
+                            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                            -> pauseInternal(fromUser = false)
+                            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                                runCatching { mediaPlayer?.setVolume(0.25f, 0.25f) }
+                            }
+                            AudioManager.AUDIOFOCUS_GAIN -> {
+                                runCatching { mediaPlayer?.setVolume(1f, 1f) }
+                            }
                         }
                     }
                     .build()
@@ -1824,6 +1834,8 @@ private fun FullscreenVideoPlayerPage(
                 if (!latestIsSettledActive || !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
                 if (!requestAudioFocus()) return
                 runCatching {
+                    // 闪避降音后若期间暂停/切后台并放弃了音频焦点，恢复播放时确保音量回归 100%
+                    mp.setVolume(1f, 1f)
                     if (!mp.isPlaying) mp.start()
                     isPlaying = mp.isPlaying
                 }
@@ -1873,7 +1885,12 @@ private fun FullscreenVideoPlayerPage(
             }
 
             fun releasePlayer() {
-                mediaPlayer?.let { mp ->
+                openGeneration++
+                val mpToRelease = mediaPlayer
+                val surfToRelease = surface
+                mediaPlayer = null
+                surface = null
+                mpToRelease?.let { mp ->
                     runCatching {
                         if (mp.isPlaying) {
                             resumePositionMs = mp.currentPosition
@@ -1881,16 +1898,22 @@ private fun FullscreenVideoPlayerPage(
                         }
                     }
                     runCatching { mp.setSurface(null) }
-                    runCatching { mp.release() }
                 }
-                mediaPlayer = null
                 abandonAudioFocus()
-                runCatching { surface?.release() }
-                surface = null
                 pendingSeek = false
                 isPrepared = false
                 hasFirstVideoFrame = false
                 isPlaying = false
+                if (mpToRelease != null || surfToRelease != null) {
+                    // 将 mediaserver IPC release 串行移出主线程，避免快滑或退场阻塞 UI 及新旧解码器争抢
+                    val prevJob = lastVideoReleaseJob.get()
+                    val nextJob = kotlinx.coroutines.CoroutineScope(videoReleaseDispatcher).launch {
+                        runCatching { prevJob?.join() }
+                        runCatching { mpToRelease?.release() }
+                        runCatching { surfToRelease?.release() }
+                    }
+                    lastVideoReleaseJob.set(nextJob)
+                }
             }
 
             fun captureSmallFrame(): Bitmap? {
@@ -1911,8 +1934,26 @@ private fun FullscreenVideoPlayerPage(
             }
 
             fun openOnSurface(st: SurfaceTexture) {
-                val file = videoFile ?: return
+                if (videoFile == null) return
                 releasePlayer()
+                val gen = ++openGeneration
+                val pendingRelease = lastVideoReleaseJob.get()
+                if (pendingRelease != null && pendingRelease.isActive) {
+                    playerScope.launch {
+                        kotlinx.coroutines.withTimeoutOrNull(300L) {
+                            pendingRelease.join()
+                        }
+                        if (gen == openGeneration && latestIsSettledActive && textureView?.surfaceTexture === st) {
+                            openOnSurfaceNow(st)
+                        }
+                    }
+                } else {
+                    openOnSurfaceNow(st)
+                }
+            }
+
+            private fun openOnSurfaceNow(st: SurfaceTexture) {
+                val file = videoFile ?: return
                 playbackError = false
                 val surf = Surface(st)
                 surface = surf
@@ -1923,7 +1964,8 @@ private fun FullscreenVideoPlayerPage(
                     mp.setDataSource(file.absolutePath)
                     mp.setSurface(surf)
                     mp.isLooping = true
-                    mp.setOnVideoSizeChangedListener { _, width, height ->
+                    mp.setOnVideoSizeChangedListener { sizeMp, width, height ->
+                        if (mediaPlayer !== sizeMp) return@setOnVideoSizeChangedListener
                         if (width > 0 && height > 0) {
                             videoWidth = width
                             videoHeight = height

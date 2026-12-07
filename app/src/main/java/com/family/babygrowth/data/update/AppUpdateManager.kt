@@ -570,6 +570,8 @@ class AppUpdateManager(
     private var activeRoute: GitHubRoute? = null
     @Volatile
     private var lastDiscoveredProxies: List<String> = emptyList()
+    @Volatile
+    private var lastAutoCheckFailedAtMs: Long = 0L
 
     private fun verifySignedManifest(manifest: AppReleaseManifest): Boolean {
         if (trustedPublicKeys.isEmpty()) return false
@@ -582,6 +584,7 @@ class AppUpdateManager(
         val m = runCatching { json.decodeFromString<AppReleaseManifest>(raw) }.getOrNull() ?: return null
         if (!AppUpdatePolicy.isSafeApkKey(m.apkKey) || !AppUpdatePolicy.isValidSha256(m.sha256)) return null
         if (!verifySignedManifest(m)) return null
+        if (m.versionCode == prefs.ignoredUpdateVersionCode()) return null
         return m.takeIf { AppUpdatePolicy.hasUpdate(currentVersionCode, it) }
     }
 
@@ -824,8 +827,11 @@ class AppUpdateManager(
 
             val now = System.currentTimeMillis()
             val todayEpochDay = LocalDate.now().toEpochDay()
+            val recentlyFailedAuto = !manual &&
+                lastAutoCheckFailedAtMs > 0L &&
+                now - lastAutoCheckFailedAtMs < AUTO_CHECK_FAILURE_BACKOFF_MS
             val shouldQueryNetwork = manual ||
-                AppUpdatePolicy.shouldAutoCheck(now, prefs.lastUpdateCheckAt())
+                (!recentlyFailedAuto && AppUpdatePolicy.shouldAutoCheck(now, prefs.lastUpdateCheckAt()))
 
             if (!shouldQueryNetwork) {
                 val cached = _latestAvailable.value ?: loadCachedAvailableManifest(currentVersionCode)?.also {
@@ -851,6 +857,7 @@ class AppUpdateManager(
                 ) ?: throw IllegalStateException("无法连接 GitHub 及国内加速镜像，请检查网络后重试")
 
                 val manifest = probeResult.manifest
+                lastAutoCheckFailedAtMs = 0L
                 prefs.setLastUpdateCheckAt(now)
                 prefs.setLastUpdateCheckDay(todayEpochDay)
                 prefs.setHighestVerifiedUpdateVersionCode(manifest.versionCode)
@@ -860,7 +867,8 @@ class AppUpdateManager(
                 }
 
                 if (AppUpdatePolicy.hasUpdate(currentVersionCode, manifest)) {
-                    _latestAvailable.value = manifest
+                    val isIgnored = !manual && manifest.versionCode == prefs.ignoredUpdateVersionCode()
+                    _latestAvailable.value = if (isIgnored) null else manifest
                     prefs.setCachedUpdateManifestJson(json.encodeToString(manifest))
                     if (isDownloadOrInstallActive()) {
                         return@withContext AppUpdateCheckOutcome.UpdateAvailable(manifest)
@@ -893,6 +901,9 @@ class AppUpdateManager(
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
+                if (!manual) {
+                    lastAutoCheckFailedAtMs = System.currentTimeMillis()
+                }
                 val msg = t.message ?: "网络异常，检查更新失败"
                 if (manual && _state.value is AppUpdateState.Checking) _state.value = AppUpdateState.Idle
                 AppUpdateCheckOutcome.Error(msg)
@@ -958,9 +969,12 @@ class AppUpdateManager(
             client.newBuilder()
                 .connectTimeout(GitHubUpdatePolicy.FAST_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
+                .callTimeout(0, TimeUnit.MILLISECONDS)
                 .build()
         } else {
-            client
+            client.newBuilder()
+                .callTimeout(0, TimeUnit.MILLISECONDS)
+                .build()
         }
         val call = routeClient.newCall(req)
         activeCall.set(call)
@@ -1417,10 +1431,15 @@ class AppUpdateManager(
 
     fun ignoreVersion(versionCode: Int) {
         prefs.setIgnoredUpdateVersionCode(versionCode)
-        if (_readyUpdate.value?.manifest?.versionCode == versionCode) {
-            _readyUpdate.value = null
+        synchronized(stateLock) {
+            if (_latestAvailable.value?.versionCode == versionCode) {
+                _latestAvailable.value = null
+            }
+            if (_readyUpdate.value?.manifest?.versionCode == versionCode) {
+                _readyUpdate.value = null
+            }
+            _state.value = AppUpdateState.Idle
         }
-        _state.value = AppUpdateState.Idle
     }
 
     fun dismissDialog() {
@@ -1431,6 +1450,7 @@ class AppUpdateManager(
 
     companion object {
         private const val SILENT_RETRY_BACKOFF_MS = 30L * 60_000L
+        private const val AUTO_CHECK_FAILURE_BACKOFF_MS = 10L * 60_000L
 
         fun canInstallPackages(context: Context): Boolean =
             context.packageManager.canRequestPackageInstalls()

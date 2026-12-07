@@ -350,38 +350,6 @@ object AppIcons {
         }
     }
 
-    /** 体检听诊 / 医疗箱 */
-    val MedicalCross: ImageVector by lazy {
-        outlineIcon("MedicalCross") {
-            strokePath {
-                moveTo(5f, 7.5f)
-                horizontalLineTo(19f)
-                arcToRelative(1.8f, 1.8f, 0f, false, true, 1.8f, 1.8f)
-                verticalLineTo(17.7f)
-                arcToRelative(1.8f, 1.8f, 0f, false, true, -1.8f, 1.8f)
-                horizontalLineTo(5f)
-                arcToRelative(1.8f, 1.8f, 0f, false, true, -1.8f, -1.8f)
-                verticalLineTo(9.3f)
-                arcToRelative(1.8f, 1.8f, 0f, false, true, 1.8f, -1.8f)
-                close()
-            }
-            strokePath {
-                moveTo(9f, 7.5f)
-                verticalLineTo(5.8f)
-                arcToRelative(1.2f, 1.2f, 0f, false, true, 1.2f, -1.2f)
-                horizontalLineTo(13.8f)
-                arcToRelative(1.2f, 1.2f, 0f, false, true, 1.2f, 1.2f)
-                verticalLineTo(7.5f)
-            }
-            strokePath {
-                moveTo(12f, 11f)
-                verticalLineTo(16f)
-                moveTo(9.5f, 13.5f)
-                horizontalLineTo(14.5f)
-            }
-        }
-    }
-
     /** 浅色模式切换：太阳 */
     val Sun: ImageVector by lazy {
         outlineIcon("Sun") {

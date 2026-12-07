@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -203,7 +204,7 @@ fun MeScreen(
                         }
                         snackbar.showSnackbar("已更新「${target.name}」的头像")
                     } else {
-                        container.photoStore.delete(path)
+                        container.repo.scheduleCleanupUnreferencedPhotos(listOf(path))
                         snackbar.showSnackbar("该宝宝档案已被删除，无法更新头像")
                     }
                 } else {
@@ -227,7 +228,7 @@ fun MeScreen(
                         editingMember = editingMember?.takeIf { it.syncId == targetSyncId }?.copy(avatarPath = path)
                         snackbar.showSnackbar("已更新成员头像")
                     } else {
-                        container.photoStore.delete(path)
+                        container.repo.scheduleCleanupUnreferencedPhotos(listOf(path))
                     }
                 } else {
                     snackbar.showSnackbar("读取头像图片失败，请换一张重试")
@@ -542,10 +543,15 @@ fun MeScreen(
     if (showChildSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         val currentEditing = editingChild
-        ModalBottomSheet(onDismissRequest = { showChildSheet = false }, sheetState = sheetState) {
+        var isSavingChild by remember(currentEditing?.id) { mutableStateOf(false) }
+        ModalBottomSheet(onDismissRequest = { if (!isSavingChild) showChildSheet = false }, sheetState = sheetState) {
             Column(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .imePadding()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
             ) {
                 if (currentEditing != null) {
                     val displayChild = currentEditing.copy(avatarPath = editingAvatarPath ?: currentEditing.avatarPath)
@@ -571,13 +577,19 @@ fun MeScreen(
                 }
                 ChildFormDialogContent(
                     initial = currentEditing,
-                    onDismiss = { showChildSheet = false },
+                    onDismiss = { if (!isSavingChild) showChildSheet = false },
                     onSave = { child, w, h ->
+                        if (isSavingChild) return@ChildFormDialogContent
                         val isNewChild = currentEditing == null
                         val merged = if (isNewChild) child else child.copy(avatarPath = editingAvatarPath ?: child.avatarPath)
+                        isSavingChild = true
                         scope.launch {
-                            container.repo.saveChild(merged, w, h, selectAfterSave = isNewChild)
-                            showChildSheet = false
+                            try {
+                                container.repo.saveChild(merged, w, h, selectAfterSave = isNewChild)
+                                showChildSheet = false
+                            } finally {
+                                isSavingChild = false
+                            }
                         }
                     },
                 )
@@ -770,8 +782,13 @@ fun MeScreen(
                     pendingBackupPreview = null
                     scope.launch {
                         busy = true
-                        val res = container.webDavSync.confirmPreparedLocalRestore(token)
-                        busy = false
+                        val res = try {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                                container.webDavSync.confirmPreparedLocalRestore(token)
+                            }
+                        } finally {
+                            busy = false
+                        }
                         snackbar.showSnackbar(res.fold(onSuccess = { it.summary }, onFailure = { "恢复失败：${it.message}" }))
                     }
                 }) { Text("确认覆盖恢复", color = MaterialTheme.colorScheme.error) }
@@ -1187,6 +1204,13 @@ fun ReminderSettingsSheet(
     val context = androidx.compose.ui.platform.LocalContext.current
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     var channelState by remember { mutableStateOf(VaccineNotifications.inspectChannelState(context)) }
+    var askedRuntimePermission by remember { mutableStateOf(false) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        askedRuntimePermission = true
+        channelState = VaccineNotifications.inspectChannelState(context)
+    }
     androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
@@ -1237,6 +1261,10 @@ fun ReminderSettingsSheet(
                         if (on) {
                             VaccineNotifications.ensureChannel(context)
                             VaccineNotifications.scheduleDaily(context)
+                            channelState = VaccineNotifications.inspectChannelState(context)
+                            if (Build.VERSION.SDK_INT >= 33 && channelState == VaccineChannelState.PERMISSION_DENIED) {
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
                         } else {
                             VaccineNotifications.cancelDaily(context)
                         }
@@ -1269,18 +1297,28 @@ fun ReminderSettingsSheet(
                             )
                             TextButton(
                                 onClick = {
-                                    openSystemNotificationSettings(
-                                        openChannel = channelState == VaccineChannelState.CHANNEL_BLOCKED ||
-                                            channelState == VaccineChannelState.CHANNEL_SILENT
-                                    )
+                                    if (Build.VERSION.SDK_INT >= 33 &&
+                                        channelState == VaccineChannelState.PERMISSION_DENIED &&
+                                        !askedRuntimePermission
+                                    ) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    } else {
+                                        openSystemNotificationSettings(
+                                            openChannel = channelState == VaccineChannelState.CHANNEL_BLOCKED ||
+                                                channelState == VaccineChannelState.CHANNEL_SILENT
+                                        )
+                                    }
                                 },
                                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
                             ) {
                                 Text(
-                                    text = if (channelState == VaccineChannelState.CHANNEL_BLOCKED || channelState == VaccineChannelState.CHANNEL_SILENT) {
-                                        "去开启疫苗通知渠道 ›"
-                                    } else {
-                                        "去开启系统通知 ›"
+                                    text = when {
+                                        Build.VERSION.SDK_INT >= 33 &&
+                                            channelState == VaccineChannelState.PERMISSION_DENIED &&
+                                            !askedRuntimePermission -> "立即授予通知权限 ›"
+                                        channelState == VaccineChannelState.CHANNEL_BLOCKED ||
+                                            channelState == VaccineChannelState.CHANNEL_SILENT -> "去开启疫苗通知渠道 ›"
+                                        else -> "去开启系统通知 ›"
                                     },
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,

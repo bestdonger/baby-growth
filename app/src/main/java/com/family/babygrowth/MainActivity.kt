@@ -88,7 +88,6 @@ import com.family.babygrowth.ui.diary.DiaryScreen
 import com.family.babygrowth.ui.growth.GrowthScreen
 import com.family.babygrowth.ui.home.HomeScreen
 import com.family.babygrowth.ui.medical.CheckupSummaryScreen
-import com.family.babygrowth.ui.medical.MedicalScreen
 import com.family.babygrowth.ui.settings.MeScreen
 import com.family.babygrowth.ui.settings.WebDavConfigSheet
 import com.family.babygrowth.ui.share.ShareCardSheet
@@ -633,24 +632,6 @@ private fun BabyGrowthAppRoot(
                         container = container,
                         child = child,
                         onBack = { navController.popBackStack() },
-                    )
-                }
-                composable("medical") {
-                    MedicalScreen(
-                        container = container,
-                        child = child,
-                        onOpenCheckupSummary = { navController.navigate("checkup_summary") { launchSingleTop = true } },
-                        initialFilterIllness = pendingMedicalIllnessFilter,
-                        initialOpenIllnessEditor = pendingMedicalIllnessEditor,
-                        onInitialRequestConsumed = {
-                            pendingMedicalIllnessFilter = false
-                            pendingMedicalIllnessEditor = false
-                        },
-                        onBack = {
-                            pendingMedicalIllnessFilter = false
-                            pendingMedicalIllnessEditor = false
-                            navController.popBackStack()
-                        },
                     )
                 }
                 composable("checkup_summary") {

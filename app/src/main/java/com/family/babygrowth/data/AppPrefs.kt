@@ -249,14 +249,34 @@ class AppPrefs(context: Context) {
         sp.edit { putInt(KEY_REMINDER_DAYS, clamped) }
     }
 
-    fun sentReminderKeys(): Set<String> =
-        sp.getStringSet(KEY_SENT_REMINDERS, emptySet())?.toSet() ?: emptySet()
+    private fun sentReminderKeysOrdered(): List<String> {
+        val raw = sp.getString(KEY_SENT_REMINDERS_ORDERED, null)
+        if (!raw.isNullOrBlank()) {
+            val parsed = runCatching { checkupJson.decodeFromString<List<String>>(raw) }.getOrNull()
+            if (parsed != null) return parsed.filter { it.isNotBlank() }
+        }
+        return sp.getStringSet(KEY_SENT_REMINDERS, emptySet())?.filter { it.isNotBlank() } ?: emptyList()
+    }
+
+    fun sentReminderKeys(): Set<String> = sentReminderKeysOrdered().toSet()
 
     fun markRemindersSent(keys: Collection<String>) {
         if (keys.isEmpty()) return
-        val merged = sentReminderKeys().toMutableSet().apply { addAll(keys) }
-        val trimmed = if (merged.size > 300) merged.sorted().takeLast(300).toSet() else merged
-        sp.edit { putStringSet(KEY_SENT_REMINDERS, trimmed) }
+        val ordered = LinkedHashSet<String>()
+        for (k in sentReminderKeysOrdered()) {
+            if (k.isNotBlank()) ordered.add(k)
+        }
+        for (k in keys) {
+            if (k.isNotBlank()) {
+                ordered.remove(k)
+                ordered.add(k)
+            }
+        }
+        val trimmedList = ordered.toList().takeLast(300)
+        sp.edit {
+            putString(KEY_SENT_REMINDERS_ORDERED, checkupJson.encodeToString(trimmedList))
+            putStringSet(KEY_SENT_REMINDERS, trimmedList.toSet())
+        }
     }
 
     fun lastUpdateCheckAt(): Long = sp.getLong(KEY_LAST_UPDATE_CHECK, 0L)
@@ -366,6 +386,7 @@ class AppPrefs(context: Context) {
         private const val KEY_REMINDER_ENABLED = "reminder_enabled"
         private const val KEY_REMINDER_DAYS = "reminder_days_before"
         private const val KEY_SENT_REMINDERS = "sent_reminder_keys"
+        private const val KEY_SENT_REMINDERS_ORDERED = "sent_reminder_keys_ordered_v1"
         private const val KEY_LAST_UPDATE_CHECK = "last_update_check_at"
         private const val KEY_LAST_UPDATE_CHECK_DAY = "last_update_check_day"
         private const val KEY_LAST_UPDATE_PROMPT_DAY = "last_update_prompt_day"

@@ -11,7 +11,6 @@ import android.net.Uri
 import android.view.Surface
 import android.view.TextureView
 import android.view.WindowManager
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -222,7 +221,7 @@ internal fun DiaryDetailAndCommentSheet(
     familyMembers: List<FamilyMember>,
     membersBySyncId: Map<String, FamilyMember>,
     activeMember: FamilyMember?,
-    focusCommentInput: Boolean,
+    focusCommentTrigger: Long = 0L,
     photoStore: PhotoStore,
     anchorRegistry: MediaAnchorRegistry? = null,
     detailInstanceId: Long = 0L,
@@ -251,8 +250,8 @@ internal fun DiaryDetailAndCommentSheet(
     val authorName = FamilyRole.resolveDisplayName(authorMember, entry.authorLabelSnapshot)
     val commentsBySyncId = remember(comments) { comments.associateBy { it.syncId } }
 
-    var draft by remember(entry.id) { mutableStateOf("") }
-    var editDraft by remember(entry.id) { mutableStateOf("") }
+    var draft by androidx.compose.runtime.saveable.rememberSaveable(entry.id) { mutableStateOf("") }
+    var editDraft by androidx.compose.runtime.saveable.rememberSaveable(entry.id) { mutableStateOf("") }
     var replyingTo by remember(entry.id) { mutableStateOf<DiaryComment?>(null) }
     var editingComment by remember(entry.id) { mutableStateOf<DiaryComment?>(null) }
     var deletingComment by remember(entry.id) { mutableStateOf<DiaryComment?>(null) }
@@ -264,8 +263,8 @@ internal fun DiaryDetailAndCommentSheet(
     var pendingSendBody by remember(entry.id) { mutableStateOf<String?>(null) }
     var pendingSendReplyTo by remember(entry.id) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(focusCommentInput, entry.id) {
-        if (focusCommentInput) {
+    LaunchedEffect(focusCommentTrigger, entry.id) {
+        if (focusCommentTrigger > 0L) {
             delay(180)
             runCatching {
                 commentFocusRequester.requestFocus()
@@ -279,8 +278,13 @@ internal fun DiaryDetailAndCommentSheet(
         isSending = true
         commentError = null
         scope.launch {
-            val ok = runCatching { onAddComment(body, replyTo, memberSyncId) }.getOrDefault(false)
-            isSending = false
+            val ok = try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    runCatching { onAddComment(body, replyTo, memberSyncId) }.getOrDefault(false)
+                }
+            } finally {
+                isSending = false
+            }
             if (ok) {
                 draft = ""
                 replyingTo = null
@@ -302,8 +306,13 @@ internal fun DiaryDetailAndCommentSheet(
             isSending = true
             commentError = null
             scope.launch {
-                val ok = runCatching { onEditComment(editTarget.syncId, trimmedEdit) }.getOrDefault(false)
-                isSending = false
+                val ok = try {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        runCatching { onEditComment(editTarget.syncId, trimmedEdit) }.getOrDefault(false)
+                    }
+                } finally {
+                    isSending = false
+                }
                 if (ok) {
                     editDraft = ""
                     editingComment = null
@@ -330,8 +339,7 @@ internal fun DiaryDetailAndCommentSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .imePadding()
-                .navigationBarsPadding(),
+                .imePadding(),
         ) {
             // 顶部栏：作者+月龄胶囊 / 完整创建时间 + 编辑 + 关闭
             Row(
@@ -873,16 +881,26 @@ internal fun DiaryDetailAndCommentSheet(
             confirmButton = {
                 TextButton(
                     onClick = {
+                        if (isSending) return@TextButton
                         val sid = target.syncId
                         deletingComment = null
                         if (editingComment?.syncId == sid) {
                             editingComment = null
-                            draft = ""
+                            editDraft = ""
                         }
                         if (replyingTo?.syncId == sid) {
                             replyingTo = null
                         }
-                        scope.launch { onDeleteComment(sid) }
+                        isSending = true
+                        scope.launch {
+                            try {
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                                    runCatching { onDeleteComment(sid) }
+                                }
+                            } finally {
+                                isSending = false
+                            }
+                        }
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                 ) { Text("确认删除") }

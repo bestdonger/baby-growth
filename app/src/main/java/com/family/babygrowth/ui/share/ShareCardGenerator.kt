@@ -310,7 +310,7 @@ object ShareCardGenerator {
         canvas.drawBitmap(src, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
     }
 
-    fun shareBitmap(context: Context, bitmap: Bitmap) {
+    fun prepareShareChooserIntent(context: Context, bitmap: Bitmap): Intent {
         val dir = File(context.cacheDir, "share_cards").apply { mkdirs() }
         // 每次分享使用独立文件与 URI，防止连续分享时覆盖上一个接收应用尚未读取的图片；保留最近 5 张旧缓存
         dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(5)?.forEach { it.delete() }
@@ -322,7 +322,12 @@ object ShareCardGenerator {
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(intent, "分享宝宝成长纪念卡"))
+        return Intent.createChooser(intent, "分享宝宝成长纪念卡")
+    }
+
+    fun shareBitmap(context: Context, bitmap: Bitmap) {
+        val chooser = prepareShareChooserIntent(context, bitmap)
+        context.startActivity(chooser)
     }
 
     fun saveToGallery(context: Context, bitmap: Bitmap, fileName: String): Result<String> = runCatching {
@@ -337,13 +342,20 @@ object ShareCardGenerator {
         val resolver = context.contentResolver
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: throw IllegalStateException("无法创建相册图片")
-        resolver.openOutputStream(uri)?.use { out ->
-            bitmap.compress(Bitmap.CompressFormat.PNG, 95, out)
-        } ?: throw IllegalStateException("无法写入相册")
-        if (Build.VERSION.SDK_INT >= 29) {
-            values.clear()
-            values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+        try {
+            resolver.openOutputStream(uri)?.use { out ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 95, out)) {
+                    throw IllegalStateException("图片编码失败")
+                }
+            } ?: throw IllegalStateException("无法写入相册")
+            if (Build.VERSION.SDK_INT >= 29) {
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+        } catch (t: Throwable) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw t
         }
         "已保存到系统相册（Pictures/宝宝成长记）"
     }
@@ -418,7 +430,10 @@ fun ShareCardSheet(
 
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(cardData, featuredPath, child.avatarPath) {
-        val bmp = withContext(Dispatchers.Default) {
+        if (previewBitmap != null) {
+            kotlinx.coroutines.delay(220L)
+        }
+        val bmp = withContext(Dispatchers.IO) {
             ShareCardGenerator.renderBitmap(
                 data = cardData,
                 avatarFile = child.avatarPath?.let { container.photoStore.fileOfOrNull(it) },
@@ -435,7 +450,7 @@ fun ShareCardSheet(
             scope.launch {
                 val p = container.photoStore.importFromUri(uri)
                 if (p != null) {
-                    tempPickedPath?.let { container.photoStore.delete(it) }
+                    tempPickedPath?.let { container.repo.scheduleCleanupUnreferencedPhotos(listOf(it)) }
                     tempPickedPath = p
                     customPhotoPath = p
                 }
@@ -443,8 +458,15 @@ fun ShareCardSheet(
         }
     }
 
+    androidx.compose.runtime.DisposableEffect(child.id) {
+        onDispose {
+            tempPickedPath?.let { container.repo.scheduleCleanupUnreferencedPhotos(listOf(it)) }
+            tempPickedPath = null
+        }
+    }
+
     fun cleanupAndDismiss() {
-        tempPickedPath?.let { container.photoStore.delete(it) }
+        tempPickedPath?.let { container.repo.scheduleCleanupUnreferencedPhotos(listOf(it)) }
         tempPickedPath = null
         onDismiss()
     }
@@ -537,7 +559,16 @@ fun ShareCardSheet(
                     onClick = {
                         val bmp = previewBitmap ?: return@KeepsakePrimaryButton
                         scope.launch {
-                            withContext(Dispatchers.IO) { ShareCardGenerator.shareBitmap(context, bmp) }
+                            val chooserRes = withContext(Dispatchers.IO) {
+                                runCatching { ShareCardGenerator.prepareShareChooserIntent(context, bmp) }
+                            }
+                            chooserRes.fold(
+                                onSuccess = { chooser ->
+                                    runCatching { context.startActivity(chooser) }
+                                        .onFailure { statusMsg = "未找到可用的分享应用" }
+                                },
+                                onFailure = { statusMsg = "生成分享图片失败：${it.message ?: "未知错误"}" },
+                            )
                         }
                     },
                     modifier = Modifier.weight(1f).sizeIn(minHeight = 48.dp),

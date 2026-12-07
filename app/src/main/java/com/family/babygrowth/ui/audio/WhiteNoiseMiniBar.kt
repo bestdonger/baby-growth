@@ -42,6 +42,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.family.babygrowth.data.audio.WhiteNoisePauseReason
 import com.family.babygrowth.data.audio.WhiteNoisePlaybackStatus
 import com.family.babygrowth.data.audio.WhiteNoiseState
@@ -68,15 +71,18 @@ fun WhiteNoiseMiniBar(
 ) {
     val sem = AppTheme.colors
     val visible = state.status.shouldShowMiniBar
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     var nowElapsed by remember(state.sessionId, state.deadlineElapsedMs, state.status) {
         mutableLongStateOf(SystemClock.elapsedRealtime())
     }
-    LaunchedEffect(visible, state.sessionId, state.status, state.deadlineElapsedMs) {
+    LaunchedEffect(lifecycleOwner, visible, state.sessionId, state.status, state.deadlineElapsedMs) {
         if (!visible || state.status == WhiteNoisePlaybackStatus.PAUSED_BY_USER) return@LaunchedEffect
-        while (true) {
-            nowElapsed = SystemClock.elapsedRealtime()
-            delay(1_000L)
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                nowElapsed = SystemClock.elapsedRealtime()
+                delay(1_000L)
+            }
         }
     }
 

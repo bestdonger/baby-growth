@@ -204,13 +204,19 @@ object PhotoLibraryPermissionHelper {
 
     fun hasAnyReadAccess(context: Context, includeVideo: Boolean = false): Boolean = when {
         Build.VERSION.SDK_INT >= 34 -> {
-            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
-                (includeVideo && ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED) ||
-                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+            val hasFullImages = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+            val hasFullVideos = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
+            val hasUserSelected = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+            // Android 14+ 授予 READ_MEDIA_IMAGES 时系统会同步将 READ_MEDIA_VISUAL_USER_SELECTED 置为 GRANTED，
+            // 仅当三者中只有 USER_SELECTED 为真时才是真正的“部分照片”授权；已授全量图片但缺视频时不应短路视频权限请求。
+            val hasFull = hasFullImages && (!includeVideo || hasFullVideos)
+            val isPurePartialSelection = hasUserSelected && !hasFullImages && !hasFullVideos
+            hasFull || isPurePartialSelection
         }
         Build.VERSION.SDK_INT >= 33 -> {
-            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
-                (includeVideo && ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED)
+            val hasFullImages = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+            val hasFullVideos = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
+            hasFullImages && (!includeVideo || hasFullVideos)
         }
         else -> {
             ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED

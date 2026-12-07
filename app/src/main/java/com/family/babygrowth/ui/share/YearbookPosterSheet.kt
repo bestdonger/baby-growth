@@ -364,11 +364,35 @@ fun YearbookPosterSheet(
                 com.family.babygrowth.ui.components.KeepsakePrimaryButton(
                     enabled = isLoaded && !isExporting,
                     onClick = {
-                        exportFullRes { fullBmp ->
-                            runCatching {
-                                ShareCardGenerator.shareBitmap(context, fullBmp)
-                                "已调起系统分享"
+                        if (!isLoaded || isExporting) return@KeepsakePrimaryButton
+                        val snapshotData = posterData
+                        val snapshotColors = paletteColors
+                        scope.launch {
+                            isExporting = true
+                            statusMsg = "正在生成高清年鉴长图…"
+                            val chooserRes = withContext(Dispatchers.IO) {
+                                val fullBmp = YearbookPosterGenerator.renderBitmap(
+                                    data = snapshotData,
+                                    photoResolver = { path -> container.photoStore.fileOfOrNull(path) },
+                                    colors = snapshotColors,
+                                    targetWidth = YearbookPosterGenerator.FULL_WIDTH,
+                                ) ?: return@withContext Result.failure<android.content.Intent>(IllegalStateException("生成海报失败"))
+                                try {
+                                    runCatching { ShareCardGenerator.prepareShareChooserIntent(context, fullBmp) }
+                                } finally {
+                                    fullBmp.recycle()
+                                }
                             }
+                            isExporting = false
+                            statusMsg = chooserRes.fold(
+                                onSuccess = { chooser ->
+                                    runCatching {
+                                        context.startActivity(chooser)
+                                        "已调起系统分享"
+                                    }.getOrElse { "未找到可用的分享应用" }
+                                },
+                                onFailure = { "操作失败：${it.message}" },
+                            )
                         }
                     },
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),

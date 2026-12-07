@@ -562,8 +562,12 @@ class WebDavSyncManager(
     }
 
     internal fun computeLocalFingerprint(payload: BackupPayload): String {
-        val existingPhotos = backupManager.existingReferencedPhotos(payload).sorted().joinToString(",")
-        val raw = FamilySyncMerger.semanticSignature(payload) + "\nPHOTOS:" + existingPhotos
+        val existingMedia = (
+            backupManager.existingReferencedPhotos(payload) +
+                backupManager.existingReferencedVideos(payload) +
+                backupManager.existingReferencedAvatars(payload)
+            ).distinct().sorted().joinToString(",")
+        val raw = FamilySyncMerger.semanticSignature(payload) + "\nPHOTOS:" + existingMedia
         return S3SigV4.sha256Hex(raw.toByteArray(Charsets.UTF_8))
     }
 

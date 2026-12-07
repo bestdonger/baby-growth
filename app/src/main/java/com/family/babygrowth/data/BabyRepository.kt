@@ -295,7 +295,7 @@ class BabyRepository(
             val videos = dao.allDiaryVideos().filter { it.childId == childId }
             val comments = dao.diaryCommentsOfChildNow(childId)
             if (target != null && target.syncId.isNotBlank()) {
-                dao.putTombstone(SyncTombstone(SyncTombstone.CHILD, target.syncId, now))
+                dao.putTombstone(SyncTombstone(SyncTombstone.CHILD, target.syncId, maxOf(now, target.updatedAt + 1L)))
             }
             for (v in videos) {
                 if (v.syncId.isNotBlank()) {
@@ -316,7 +316,7 @@ class BabyRepository(
                     if (v.posterPath.isNotBlank()) add(v.posterPath)
                 }
                 target?.avatarPath?.let { add(it) }
-            }.distinct()
+            }.distinct().filter { isMediaPathUnreferenced(it) }
         }
         mediaPaths.forEach { photoStore.delete(it) }
         if (mediaPaths.isNotEmpty()) {
@@ -360,11 +360,12 @@ class BabyRepository(
         val todayEpochDay = java.time.LocalDate.now().toEpochDay()
         if (doneDay > todayEpochDay) return
         val now = System.currentTimeMillis()
-        var oldPhotos: List<Photo> = emptyList()
+        var unreferencedPhotos: List<String> = emptyList()
         db.withTransaction {
             val existing = dao.vaccinationByKey(childId, doseKey)
-            oldPhotos = if (existing != null) dao.photosOf(Photo.VACCINE, existing.id) else emptyList()
+            val oldPhotos = if (existing != null) dao.photosOf(Photo.VACCINE, existing.id) else emptyList()
             val cKey = childSyncKey(childId)
+            val tomb = dao.tombstone(SyncTombstone.VACCINATION, "$cKey:$doseKey")
             val record = VaccinationRecord(
                 id = existing?.id ?: 0,
                 childId = childId,
@@ -376,7 +377,7 @@ class BabyRepository(
                 batchNo = batchNo.trim(),
                 note = note.trim(),
                 syncId = newSyncId(existing?.syncId ?: ""),
-                updatedAt = now,
+                updatedAt = maxOf(now, (existing?.updatedAt ?: 0L) + 1L, (tomb?.deletedAt ?: 0L) + 1L),
             )
             val savedId = dao.upsertVaccination(record).let { if (it == -1L) record.id else it }
             dao.clearTombstone(SyncTombstone.VACCINATION, "$cKey:$doseKey")
@@ -386,9 +387,12 @@ class BabyRepository(
                     Photo(ownerType = Photo.VACCINE, ownerId = savedId, path = p, sort = idx)
                 })
             }
+            val keep = photoPaths.toSet()
+            unreferencedPhotos = oldPhotos.map { it.path }.distinct()
+                .filter { it !in keep && isMediaPathUnreferenced(it) }
         }
-        val keep = photoPaths.toSet()
-        oldPhotos.filter { it.path !in keep }.forEach { photoStore.delete(it.path) }
+        unreferencedPhotos.forEach { photoStore.delete(it) }
+        if (unreferencedPhotos.isNotEmpty()) prefs.markMediaDeletedForGc()
         notifyMutated()
     }
 
@@ -401,6 +405,7 @@ class BabyRepository(
             for ((doseKey, doneDay) in items) {
                 val existing = dao.vaccinationByKey(childId, doseKey)
                 if (existing?.status == VaccinationRecord.DONE) continue
+                val tomb = dao.tombstone(SyncTombstone.VACCINATION, "$cKey:$doseKey")
                 dao.upsertVaccination(
                     VaccinationRecord(
                         id = existing?.id ?: 0,
@@ -413,7 +418,7 @@ class BabyRepository(
                         batchNo = existing?.batchNo ?: "",
                         note = existing?.note?.ifBlank { "批量补录" } ?: "批量补录",
                         syncId = newSyncId(existing?.syncId ?: ""),
-                        updatedAt = now,
+                        updatedAt = maxOf(now, (existing?.updatedAt ?: 0L) + 1L, (tomb?.deletedAt ?: 0L) + 1L),
                     )
                 )
                 dao.clearTombstone(SyncTombstone.VACCINATION, "$cKey:$doseKey")
@@ -426,9 +431,10 @@ class BabyRepository(
 
     suspend fun rescheduleDose(childId: Long, doseKey: String, plannedDay: Long, note: String = "") {
         val now = System.currentTimeMillis()
-        val existing = dao.vaccinationByKey(childId, doseKey)
         db.withTransaction {
+            val existing = dao.vaccinationByKey(childId, doseKey)
             val cKey = childSyncKey(childId)
+            val tomb = dao.tombstone(SyncTombstone.VACCINATION, "$cKey:$doseKey")
             dao.upsertVaccination(
                 VaccinationRecord(
                     id = existing?.id ?: 0,
@@ -439,7 +445,7 @@ class BabyRepository(
                     plannedDay = plannedDay,
                     note = note.trim(),
                     syncId = newSyncId(existing?.syncId ?: ""),
-                    updatedAt = now,
+                    updatedAt = maxOf(now, (existing?.updatedAt ?: 0L) + 1L, (tomb?.deletedAt ?: 0L) + 1L),
                 )
             )
             dao.clearTombstone(SyncTombstone.VACCINATION, "$cKey:$doseKey")
@@ -449,9 +455,10 @@ class BabyRepository(
 
     suspend fun skipDose(childId: Long, doseKey: String, note: String = "") {
         val now = System.currentTimeMillis()
-        val existing = dao.vaccinationByKey(childId, doseKey)
         db.withTransaction {
+            val existing = dao.vaccinationByKey(childId, doseKey)
             val cKey = childSyncKey(childId)
+            val tomb = dao.tombstone(SyncTombstone.VACCINATION, "$cKey:$doseKey")
             dao.upsertVaccination(
                 VaccinationRecord(
                     id = existing?.id ?: 0,
@@ -460,7 +467,7 @@ class BabyRepository(
                     status = VaccinationRecord.SKIPPED,
                     note = note.trim(),
                     syncId = newSyncId(existing?.syncId ?: ""),
-                    updatedAt = now,
+                    updatedAt = maxOf(now, (existing?.updatedAt ?: 0L) + 1L, (tomb?.deletedAt ?: 0L) + 1L),
                 )
             )
             dao.clearTombstone(SyncTombstone.VACCINATION, "$cKey:$doseKey")
@@ -470,14 +477,16 @@ class BabyRepository(
 
     suspend fun restoreVaccination(prev: VaccinationRecord, photoPaths: List<String>) {
         val now = System.currentTimeMillis()
-        val current = dao.vaccinationByKey(prev.childId, prev.doseKey)
-        val currentPhotos = if (current != null) dao.photosOf(Photo.VACCINE, current.id) else emptyList()
+        var unreferencedPhotos: List<String> = emptyList()
         db.withTransaction {
+            val current = dao.vaccinationByKey(prev.childId, prev.doseKey)
+            val currentPhotos = if (current != null) dao.photosOf(Photo.VACCINE, current.id) else emptyList()
             val cKey = childSyncKey(prev.childId)
+            val tomb = dao.tombstone(SyncTombstone.VACCINATION, "$cKey:${prev.doseKey}")
             val restored = prev.copy(
                 id = current?.id ?: prev.id,
                 syncId = newSyncId(prev.syncId.ifBlank { current?.syncId ?: "" }),
-                updatedAt = now,
+                updatedAt = maxOf(now, maxOf(prev.updatedAt, current?.updatedAt ?: 0L) + 1L, (tomb?.deletedAt ?: 0L) + 1L),
             )
             val savedId = dao.upsertVaccination(restored).let { if (it == -1L) restored.id else it }
             dao.clearTombstone(SyncTombstone.VACCINATION, "$cKey:${prev.doseKey}")
@@ -487,23 +496,30 @@ class BabyRepository(
                     Photo(ownerType = Photo.VACCINE, ownerId = savedId, path = p, sort = idx)
                 })
             }
+            val keep = photoPaths.toSet()
+            unreferencedPhotos = currentPhotos.map { it.path }.distinct()
+                .filter { it !in keep && isMediaPathUnreferenced(it) }
         }
-        val keep = photoPaths.toSet()
-        currentPhotos.filter { it.path !in keep }.forEach { photoStore.delete(it.path) }
+        unreferencedPhotos.forEach { photoStore.delete(it) }
+        if (unreferencedPhotos.isNotEmpty()) prefs.markMediaDeletedForGc()
         notifyMutated()
     }
 
     suspend fun resetDose(childId: Long, doseKey: String) {
         val now = System.currentTimeMillis()
-        val existing = dao.vaccinationByKey(childId, doseKey)
-        val oldPhotos = if (existing != null) dao.photosOf(Photo.VACCINE, existing.id) else emptyList()
+        var unreferencedPhotos: List<String> = emptyList()
         db.withTransaction {
+            val existing = dao.vaccinationByKey(childId, doseKey)
+            val oldPhotos = if (existing != null) dao.photosOf(Photo.VACCINE, existing.id) else emptyList()
             val cKey = childSyncKey(childId)
-            dao.putTombstone(SyncTombstone(SyncTombstone.VACCINATION, "$cKey:$doseKey", now))
+            val tombAt = maxOf(now, (existing?.updatedAt ?: 0L) + 1L)
+            dao.putTombstone(SyncTombstone(SyncTombstone.VACCINATION, "$cKey:$doseKey", tombAt))
             if (existing != null) dao.deletePhotosOf(Photo.VACCINE, existing.id)
             dao.deleteVaccination(childId, doseKey)
+            unreferencedPhotos = oldPhotos.map { it.path }.distinct().filter { isMediaPathUnreferenced(it) }
         }
-        oldPhotos.forEach { photoStore.delete(it.path) }
+        unreferencedPhotos.forEach { photoStore.delete(it) }
+        if (unreferencedPhotos.isNotEmpty()) prefs.markMediaDeletedForGc()
         notifyMutated()
     }
 
@@ -511,12 +527,15 @@ class BabyRepository(
         val now = System.currentTimeMillis()
         db.withTransaction {
             val cKey = childSyncKey(childId)
+            val existing = dao.optionByKey(childId, optionKey)
+            val tomb = dao.tombstone(SyncTombstone.OPTION, "$cKey:$optionKey")
+            val writeTs = maxOf(now, (existing?.updatedAt ?: 0L) + 1L, (tomb?.deletedAt ?: 0L) + 1L)
             if (enabled) {
-                dao.addOption(ChildVaccineOption(childId, optionKey, updatedAt = now))
+                dao.addOption(ChildVaccineOption(childId, optionKey, updatedAt = writeTs))
                 dao.clearTombstone(SyncTombstone.OPTION, "$cKey:$optionKey")
             } else {
                 dao.removeOption(ChildVaccineOption(childId, optionKey))
-                dao.putTombstone(SyncTombstone(SyncTombstone.OPTION, "$cKey:$optionKey", now))
+                dao.putTombstone(SyncTombstone(SyncTombstone.OPTION, "$cKey:$optionKey", writeTs))
             }
         }
         notifyMutated()
@@ -531,12 +550,13 @@ class BabyRepository(
         val saved = db.withTransaction {
             val existing = if (isEdit) dao.growthById(record.id) else null
             val targetSyncId = record.syncId.ifBlank { existing?.syncId ?: "" }
-            if (isEdit && (existing == null || (targetSyncId.isNotBlank() && dao.tombstone(SyncTombstone.GROWTH, targetSyncId) != null))) {
+            val growthTomb = if (targetSyncId.isNotBlank()) dao.tombstone(SyncTombstone.GROWTH, targetSyncId) else null
+            if (isEdit && (existing == null || (growthTomb != null && growthTomb.deletedAt >= existing.updatedAt))) {
                 return@withTransaction false
             }
             val stamped = record.copy(
                 syncId = newSyncId(targetSyncId),
-                updatedAt = now,
+                updatedAt = maxOf(now, (existing?.updatedAt ?: 0L) + 1L),
             )
             dao.upsertGrowth(stamped)
             dao.clearTombstone(SyncTombstone.GROWTH, stamped.syncId)
@@ -778,12 +798,7 @@ class BabyRepository(
                 }
             }
 
-            unreferencedMedia = removedMediaCandidates.distinct().filter { p ->
-                dao.photoReferenceCount(p) == 0 &&
-                    dao.avatarReferenceCount(p) == 0 &&
-                    dao.videoReferenceCount(p) == 0 &&
-                    dao.memberAvatarReferenceCount(p) == 0
-            }
+            unreferencedMedia = removedMediaCandidates.distinct().filter { isMediaPathUnreferenced(it) }
             true
         }
         if (!saved) return false
@@ -796,16 +811,17 @@ class BabyRepository(
         return true
     }
 
+    private suspend fun isMediaPathUnreferenced(path: String): Boolean =
+        dao.photoReferenceCount(path) == 0 &&
+            dao.avatarReferenceCount(path) == 0 &&
+            dao.videoReferenceCount(path) == 0 &&
+            dao.memberAvatarReferenceCount(path) == 0
+
     suspend fun deleteUnreferencedPhotos(paths: Collection<String>) {
         val unique = paths.distinct().filter { it.isNotBlank() }
         if (unique.isEmpty()) return
         val unreferenced = db.withTransaction {
-            unique.filter { p ->
-                dao.photoReferenceCount(p) == 0 &&
-                    dao.avatarReferenceCount(p) == 0 &&
-                    dao.videoReferenceCount(p) == 0 &&
-                    dao.memberAvatarReferenceCount(p) == 0
-            }
+            unique.filter { isMediaPathUnreferenced(it) }
         }
         if (unreferenced.isNotEmpty()) {
             unreferenced.forEach { photoStore.delete(it) }
@@ -858,9 +874,7 @@ class BabyRepository(
             dao.deletePhotosOf(Photo.DIARY, entryId)
             dao.deleteDiary(entryId)
             val candidates = photos.map { it.path } + videos.flatMap { listOfNotNull(it.videoPath.takeIf(String::isNotBlank), it.posterPath.takeIf(String::isNotBlank)) }
-            candidates.distinct().filter { p ->
-                dao.photoReferenceCount(p) == 0 && dao.avatarReferenceCount(p) == 0 && dao.videoReferenceCount(p) == 0
-            }
+            candidates.distinct().filter { isMediaPathUnreferenced(it) }
         }
         if (unreferencedMedia.isNotEmpty()) {
             unreferencedMedia.forEach { photoStore.delete(it) }
@@ -949,7 +963,9 @@ class BabyRepository(
         val id = db.withTransaction {
             val existing = if (isEdit) dao.careById(log.id) else null
             val targetSyncId = log.syncId.ifBlank { existing?.syncId ?: "" }
-            if (isEdit && (existing == null || (targetSyncId.isNotBlank() && dao.tombstone(SyncTombstone.CARE, targetSyncId) != null))) {
+            val careTomb = if (targetSyncId.isNotBlank()) dao.tombstone(SyncTombstone.CARE, targetSyncId) else null
+            val existingEffectiveTs = existing?.let { maxOf(it.updatedAt, it.solidDetails?.revisedAt ?: 0L) } ?: 0L
+            if (isEdit && (existing == null || (careTomb != null && careTomb.deletedAt >= existingEffectiveTs))) {
                 return@withTransaction -1L
             }
             // 若用户编辑了基础字段（时间/备注），且并发同步已更新数据库基础版本，拒绝静默覆盖
@@ -1000,7 +1016,7 @@ class BabyRepository(
             val baseLog = if (isEdit && existing != null && !baseFieldsEdited) {
                 existing
             } else {
-                log.copy(updatedAt = now)
+                log.copy(updatedAt = maxOf(now, (existing?.updatedAt ?: 0L) + 1L))
             }
             val stamped = baseLog.copy(
                 solidDetails = normalizedSolidDetails,
@@ -1021,13 +1037,14 @@ class BabyRepository(
             val stored = dao.careById(logId) ?: return@withTransaction null
             if (stored.kind != CareKind.SLEEP || stored.end != null) return@withTransaction null
             val targetSyncId = stored.syncId
-            if (targetSyncId.isNotBlank() && dao.tombstone(SyncTombstone.CARE, targetSyncId) != null) {
+            val careTomb = if (targetSyncId.isNotBlank()) dao.tombstone(SyncTombstone.CARE, targetSyncId) else null
+            if (careTomb != null && careTomb.deletedAt >= stored.updatedAt) {
                 return@withTransaction null
             }
             val finished = stored.copy(
                 end = maxOf(endMillis, stored.start),
                 syncId = newSyncId(targetSyncId),
-                updatedAt = now,
+                updatedAt = maxOf(now, stored.updatedAt + 1L),
             )
             dao.upsertCare(finished)
             finished
@@ -1042,7 +1059,12 @@ class BabyRepository(
             val stored = if (log.id > 0L) dao.careById(log.id) else null
             val syncKey = log.syncId.ifBlank { stored?.syncId ?: "" }
             if (syncKey.isNotBlank()) {
-                dao.putTombstone(SyncTombstone(SyncTombstone.CARE, syncKey, now))
+                val tombAt = maxOf(
+                    now,
+                    maxOf(log.updatedAt, stored?.updatedAt ?: 0L) + 1L,
+                    maxOf(log.solidDetails?.revisedAt ?: 0L, stored?.solidDetails?.revisedAt ?: 0L) + 1L,
+                )
+                dao.putTombstone(SyncTombstone(SyncTombstone.CARE, syncKey, tombAt))
             }
             dao.deleteCare(stored ?: log)
         }
@@ -1091,7 +1113,8 @@ class BabyRepository(
         val saved = db.withTransaction {
             val existing = if (isEdit) dao.medicalById(record.id) else null
             val targetSyncId = record.syncId.ifBlank { existing?.syncId ?: "" }
-            if (isEdit && (existing == null || existing.childId != record.childId || (targetSyncId.isNotBlank() && dao.tombstone(SyncTombstone.MEDICAL, targetSyncId) != null))) {
+            val medicalTomb = if (targetSyncId.isNotBlank()) dao.tombstone(SyncTombstone.MEDICAL, targetSyncId) else null
+            if (isEdit && (existing == null || existing.childId != record.childId || medicalTomb != null)) {
                 return@withTransaction false
             }
 
@@ -1252,7 +1275,8 @@ class BabyRepository(
             val targetSyncId = record.syncId.ifBlank { existing?.syncId ?: "" }
             if (isEdit) {
                 if (existing == null || existing.childId != record.childId) return@withTransaction SAVE_DELETED
-                if (targetSyncId.isNotBlank() && dao.tombstone(SyncTombstone.MEDICAL, targetSyncId) != null) {
+                val medicalTomb = if (targetSyncId.isNotBlank()) dao.tombstone(SyncTombstone.MEDICAL, targetSyncId) else null
+                if (medicalTomb != null) {
                     return@withTransaction SAVE_DELETED
                 }
                 val currentRev = existing.illnessDetails?.revisedAt ?: NO_SOLID_REVISION
@@ -1331,16 +1355,15 @@ class BabyRepository(
             val existing = dao.medicalById(recordId)
             val photos = dao.photosOf(Photo.MEDICAL, recordId)
             if (existing != null && existing.syncId.isNotBlank()) {
-                val stampAt = maxOf(now, existing.updatedAt, existing.illnessDetails?.revisedAt ?: 0L)
+                val stampAt = maxOf(now, existing.updatedAt + 1L, (existing.illnessDetails?.revisedAt ?: 0L) + 1L)
                 dao.putTombstone(SyncTombstone(SyncTombstone.MEDICAL, existing.syncId, stampAt))
             }
             dao.deletePhotosOf(Photo.MEDICAL, recordId)
             dao.deleteMedical(recordId)
-            unreferencedPhotos = photos.map { it.path }.distinct().filter { p ->
-                dao.photoReferenceCount(p) == 0 && dao.avatarReferenceCount(p) == 0
-            }
+            unreferencedPhotos = photos.map { it.path }.distinct().filter { isMediaPathUnreferenced(it) }
         }
         unreferencedPhotos.forEach { photoStore.delete(it) }
+        if (unreferencedPhotos.isNotEmpty()) prefs.markMediaDeletedForGc()
         notifyMutated()
     }
 
@@ -1431,7 +1454,7 @@ class BabyRepository(
         db.withTransaction {
             val cKey = childSyncKey(childId)
             val existing = dao.toothByKey(childId, cleanKey)
-            val tombAt = maxOf(now, existing?.updatedAt ?: 0L)
+            val tombAt = maxOf(now, (existing?.updatedAt ?: 0L) + 1L)
             dao.putTombstone(SyncTombstone(SyncTombstone.TOOTH, "$cKey:$cleanKey", tombAt))
             dao.deleteTooth(childId, cleanKey)
         }

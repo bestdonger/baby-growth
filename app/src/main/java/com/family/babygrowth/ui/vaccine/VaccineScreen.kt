@@ -121,9 +121,9 @@ fun VaccineScreen(
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
     val snackbarHostState = remember { SnackbarHostState() }
-    val records by container.repo.vaccinations(child.id).collectAsState(initial = emptyList())
-    val photosByDoseKey by container.repo.vaccinePhotosByDoseKey(child.id).collectAsState(initial = emptyMap())
-    val enabledOptions by container.repo.vaccineOptions(child.id).collectAsState(initial = emptySet())
+    val records by remember(child.id) { container.repo.vaccinations(child.id) }.collectAsState(initial = emptyList())
+    val photosByDoseKey by remember(child.id) { container.repo.vaccinePhotosByDoseKey(child.id) }.collectAsState(initial = emptyMap())
+    val enabledOptions by remember(child.id) { container.repo.vaccineOptions(child.id) }.collectAsState(initial = emptySet())
     val today = rememberCurrentDate()
 
     val allPlans = remember(child, records, enabledOptions, today) {
@@ -1075,7 +1075,7 @@ private fun DoseActionSheet(
                     photoStore = photoStore,
                     onRemove = { p ->
                         photoPaths = photoPaths - p
-                        if (draftAdded.remove(p)) photoStore.delete(p)
+                        if (draftAdded.remove(p)) onCleanupDraftPhotos(listOf(p))
                     },
                     onAddClick = {
                         if (!importingPhotos) {
@@ -1095,12 +1095,12 @@ private fun DoseActionSheet(
 
                 KeepsakePrimaryButton(
                     onClick = {
-                        if (isFutureDoneDate) return@KeepsakePrimaryButton
+                        if (isFutureDoneDate || committedAction) return@KeepsakePrimaryButton
                         committedAction = true
                         draftAdded.clear()
                         onMarkDone(doneDate.toEpochDay(), location, batchNo, note, photoPaths)
                     },
-                    enabled = !importingPhotos && !isFutureDoneDate,
+                    enabled = !importingPhotos && !isFutureDoneDate && !committedAction,
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                     shape = RoundedCornerShape(14.dp),
                 ) {
@@ -1123,10 +1123,14 @@ private fun DoseActionSheet(
                 )
                 KeepsakePrimaryButton(
                     onClick = {
-                        draftAdded.toList().forEach { photoStore.delete(it) }
+                        if (committedAction) return@KeepsakePrimaryButton
+                        committedAction = true
+                        val toClean = draftAdded.toList()
                         draftAdded.clear()
+                        if (toClean.isNotEmpty()) onCleanupDraftPhotos(toClean)
                         onReschedule(plannedDate.toEpochDay(), note)
                     },
+                    enabled = !committedAction,
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                     shape = RoundedCornerShape(14.dp),
                 ) {
@@ -1139,20 +1143,28 @@ private fun DoseActionSheet(
                 if (plan.status != DoseStatus.SKIPPED && plan.status != DoseStatus.DONE) {
                     OutlinedButton(
                         onClick = {
-                            draftAdded.toList().forEach { photoStore.delete(it) }
+                            if (committedAction) return@OutlinedButton
+                            committedAction = true
+                            val toClean = draftAdded.toList()
                             draftAdded.clear()
+                            if (toClean.isNotEmpty()) onCleanupDraftPhotos(toClean)
                             onSkip(note)
                         },
+                        enabled = !committedAction,
                         modifier = Modifier.weight(1f),
                     ) { Text("跳过此剂") }
                 }
                 if (plan.record != null) {
                     OutlinedButton(
                         onClick = {
-                            draftAdded.toList().forEach { photoStore.delete(it) }
+                            if (committedAction) return@OutlinedButton
+                            committedAction = true
+                            val toClean = draftAdded.toList()
                             draftAdded.clear()
+                            if (toClean.isNotEmpty()) onCleanupDraftPhotos(toClean)
                             onReset()
                         },
+                        enabled = !committedAction,
                         modifier = Modifier.weight(1f),
                     ) { Text("撤销记录") }
                 }

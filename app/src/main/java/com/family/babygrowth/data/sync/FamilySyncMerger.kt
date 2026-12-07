@@ -84,17 +84,25 @@ object FamilySyncMerger {
             val remoteChild: Child?,
         )
 
+        fun childTieBreaker(c: Child): String = Json.encodeToString(
+            listOf(c.name, c.gender, c.birthDay.toString(), c.avatarPath.orEmpty())
+        )
+
         val localBySid = linkedMapOf<String, Child>()
         for (c in local.children) {
             val sid = effectiveSyncId(c.syncId, "local-child-${c.id}")
             val prev = localBySid[sid]
-            if (prev == null || c.updatedAt >= prev.updatedAt) localBySid[sid] = c
+            if (prev == null || isStrictlyPreferred(c, prev, { it.updatedAt }, ::childTieBreaker)) {
+                localBySid[sid] = c
+            }
         }
         val remoteBySid = linkedMapOf<String, Child>()
         for (c in remote.children) {
             val sid = effectiveSyncId(c.syncId, "remote-child-${c.id}")
             val prev = remoteBySid[sid]
-            if (prev == null || c.updatedAt >= prev.updatedAt) remoteBySid[sid] = c
+            if (prev == null || isStrictlyPreferred(c, prev, { it.updatedAt }, ::childTieBreaker)) {
+                remoteBySid[sid] = c
+            }
         }
 
         val groups = mutableListOf<ChildGroup>()
@@ -114,10 +122,11 @@ object FamilySyncMerger {
         // 先为含本地记录的组保留原有 id，再为纯远端新宝宝分配新 id
         val orderedGroups = groups.sortedBy { if (it.localChild != null) 0 else 1 }
         for (g in orderedGroups) {
-            val winner = pickWinner(g.localChild, g.remoteChild) { it.updatedAt } ?: continue
+            val winner = pickWinner(g.localChild, g.remoteChild, { it.updatedAt }, ::childTieBreaker) ?: continue
             if (isDeleted(SyncTombstone.CHILD, g.canonicalSyncId, winner.updatedAt)) continue
 
-            val avatar = winner.avatarPath ?: g.localChild?.avatarPath ?: g.remoteChild?.avatarPath
+            val loser = if (winner === g.localChild) g.remoteChild else g.localChild
+            val avatar = winner.avatarPath ?: loser?.avatarPath
             val newId = childIdAlloc.keepOrAllocate(g.localChild?.id)
             val resolved = newId to g.canonicalSyncId
             g.localChild?.let { localChildIdToResolved[it.id] = resolved }
@@ -209,9 +218,32 @@ object FamilySyncMerger {
         }
         val vacIdAlloc = IdAllocator(local.vaccinations.map { it.id })
         val mergedVaccinations = mutableListOf<VaccinationRecord>()
+        fun vacTieBreaker(v: VaccinationRecord, photos: List<Photo>): String {
+            val orderedPhotos = photos.sortedBy { it.sort }.map { it.path }
+            return Json.encodeToString(
+                listOf(
+                    v.status,
+                    v.doneDay?.toString().orEmpty(),
+                    v.plannedDay?.toString().orEmpty(),
+                    v.location,
+                    v.batchNo,
+                    v.note,
+                    Json.encodeToString(orderedPhotos),
+                )
+            )
+        }
         for ((k, pair) in vacMap.entries.sortedBy { if (it.value.first != null) 0 else 1 }) {
             val (lp, rp) = pair
-            val pickRemote = rp != null && (lp == null || rp.second.updatedAt > lp.second.updatedAt)
+            val pickRemote = when {
+                rp == null -> false
+                lp == null -> true
+                else -> isStrictlyPreferred(
+                    candidate = rp.second to remotePhotosByOwner[Photo.VACCINE to rp.second.id].orEmpty(),
+                    current = lp.second to localPhotosByOwner[Photo.VACCINE to lp.second.id].orEmpty(),
+                    updatedAtOf = { it.first.updatedAt },
+                    tieBreakerOf = { vacTieBreaker(it.first, it.second) },
+                )
+            }
             val chosen = (if (pickRemote) rp else lp) ?: continue
             if (isDeleted(SyncTombstone.VACCINATION, k, chosen.second.updatedAt)) continue
             val newId = vacIdAlloc.keepOrAllocate(lp?.second?.id)
@@ -238,9 +270,30 @@ object FamilySyncMerger {
         }
         val diaryIdAlloc = IdAllocator(local.diary.map { it.id })
         val mergedDiary = mutableListOf<DiaryEntry>()
+        // createdAt / createdAtUpdatedAt 与 author* 均走独立字段级合并，决胜串必须排除它们以维持三方合并结合律
+        fun diaryTieBreaker(d: DiaryEntry, photos: List<Photo>): String {
+            val orderedPhotos = photos.sortedBy { it.sort }.map { it.path }
+            return Json.encodeToString(
+                listOf(
+                    d.title,
+                    d.content,
+                    d.milestone.orEmpty(),
+                    Json.encodeToString(orderedPhotos),
+                )
+            )
+        }
         for ((k, pair) in diaryMap.entries.sortedBy { if (it.value.first != null) 0 else 1 }) {
             val (lp, rp) = pair
-            val pickRemote = rp != null && (lp == null || rp.second.updatedAt > lp.second.updatedAt)
+            val pickRemote = when {
+                rp == null -> false
+                lp == null -> true
+                else -> isStrictlyPreferred(
+                    candidate = rp.second to remotePhotosByOwner[Photo.DIARY to rp.second.id].orEmpty(),
+                    current = lp.second to localPhotosByOwner[Photo.DIARY to lp.second.id].orEmpty(),
+                    updatedAtOf = { it.first.updatedAt },
+                    tieBreakerOf = { diaryTieBreaker(it.first, it.second) },
+                )
+            }
             val chosen = (if (pickRemote) rp else lp) ?: continue
             if (isDeleted(SyncTombstone.DIARY, k, chosen.second.updatedAt)) continue
             val (authSid, authLabel, authTs) = mergeAttribution(
@@ -612,10 +665,15 @@ object FamilySyncMerger {
         )
     }
 
-    private fun <T> pickWinner(local: T?, remote: T?, updatedAtOf: (T) -> Long): T? = when {
+    private fun <T> pickWinner(
+        local: T?,
+        remote: T?,
+        updatedAtOf: (T) -> Long,
+        tieBreakerOf: (T) -> String,
+    ): T? = when {
         local == null -> remote
         remote == null -> local
-        updatedAtOf(remote) > updatedAtOf(local) -> remote
+        isStrictlyPreferred(remote, local, updatedAtOf, tieBreakerOf) -> remote
         else -> local
     }
 

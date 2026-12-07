@@ -15,15 +15,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -294,7 +299,7 @@ fun KeepsakePrimaryButton(
         color = if (enabled) sem.primaryBottom else cs.surfaceContainerHigh,
         shadowElevation = if (enabled) (if (sem.isDark) 4.dp else 2.5.dp) else 0.dp,
         modifier = modifier
-            .defaultMinSize(minWidth = 64.dp, minHeight = 44.dp)
+            .defaultMinSize(minWidth = 64.dp, minHeight = 48.dp)
             .semantics { role = Role.Button },
     ) {
         Row(
@@ -559,6 +564,9 @@ fun KeepsakeFloatingDock(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
+                    .windowInsetsPadding(
+                        WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
+                    )
                     .padding(horizontal = innerHorizontalPad, vertical = 6.dp),
             ) {
                 BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {

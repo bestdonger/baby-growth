@@ -146,8 +146,16 @@ private class BiquadFilter(
     }
 }
 
-/** Paul Kellet 7 阶 1/f 粉红噪声滤波器，音色柔和温暖。 */
-private class PinkNoiseFilter {
+/** Paul Kellet 7 阶 1/f 粉红噪声滤波器，按采样率缩放极点衰减系数，44.1kHz 保持原值，48k/96k 滚降一致。 */
+private class PinkNoiseFilter(sampleRate: Int = 44_100) {
+    private val ratio = 44_100.0 / sampleRate.coerceIn(16_000, 96_000).toDouble()
+    private val c0 = if (sampleRate == 44_100) 0.99886f else Math.pow(0.99886, ratio).toFloat()
+    private val c1 = if (sampleRate == 44_100) 0.99332f else Math.pow(0.99332, ratio).toFloat()
+    private val c2 = if (sampleRate == 44_100) 0.96900f else Math.pow(0.96900, ratio).toFloat()
+    private val c3 = if (sampleRate == 44_100) 0.86650f else Math.pow(0.86650, ratio).toFloat()
+    private val c4 = if (sampleRate == 44_100) 0.55000f else Math.pow(0.55000, ratio).toFloat()
+    private val gScale = Math.sqrt(ratio).toFloat()
+
     private var b0 = 0f
     private var b1 = 0f
     private var b2 = 0f
@@ -157,11 +165,11 @@ private class PinkNoiseFilter {
     private var b6 = 0f
 
     fun process(white: Float): Float {
-        b0 = 0.99886f * b0 + white * 0.0555179f
-        b1 = 0.99332f * b1 + white * 0.0750759f
-        b2 = 0.96900f * b2 + white * 0.1538520f
-        b3 = 0.86650f * b3 + white * 0.3104856f
-        b4 = 0.55000f * b4 + white * 0.5329522f
+        b0 = c0 * b0 + white * (0.0555179f * gScale)
+        b1 = c1 * b1 + white * (0.0750759f * gScale)
+        b2 = c2 * b2 + white * (0.1538520f * gScale)
+        b3 = c3 * b3 + white * (0.3104856f * gScale)
+        b4 = c4 * b4 + white * (0.5329522f * gScale)
         b5 = -0.7616f * b5 - white * 0.0168980f
         val pink = b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362f
         b6 = white * 0.115926f
@@ -172,7 +180,7 @@ private class PinkNoiseFilter {
 /** 粉红噪声：4.2 kHz 二阶 Butterworth 柔和滚降，削弱手机扬声器 4 kHz 以上尖锐嘶感。 */
 private class PinkNoiseVoice(sampleRate: Int, seed: Long) : WhiteNoiseVoice {
     private val prng = FastNoisePrng(seed)
-    private val pink = PinkNoiseFilter()
+    private val pink = PinkNoiseFilter(sampleRate)
     private val lpf = BiquadFilter.lowPass(4_200f, 0.7071f, sampleRate)
     private val dc = DcBlocker(25f, sampleRate)
 
@@ -186,7 +194,7 @@ private class PinkNoiseVoice(sampleRate: Int, seed: Long) : WhiteNoiseVoice {
 private class BrownNoiseVoice(sampleRate: Int, seed: Long) : WhiteNoiseVoice {
     private val sr = sampleRate.coerceIn(16_000, 96_000)
     private val prng = FastNoisePrng(seed)
-    private val pink = PinkNoiseFilter()
+    private val pink = PinkNoiseFilter(sr)
     private val leak = onePoleHighPassCoeff(32f, sr)
     private val step = (0.048 * (44_100.0 / sr)).toFloat()
     private val lpf = BiquadFilter.lowPass(1_050f, 0.7071f, sr)
@@ -220,7 +228,7 @@ private class SoftWhiteNoiseVoice(sampleRate: Int, seed: Long) : WhiteNoiseVoice
 private class GentleRainVoice(sampleRate: Int, seed: Long) : WhiteNoiseVoice {
     private val sr = sampleRate.coerceIn(16_000, 96_000)
     private val prng = FastNoisePrng(seed)
-    private val pink = PinkNoiseFilter()
+    private val pink = PinkNoiseFilter(sr)
     private val bedLpf = BiquadFilter.lowPass(3_300f, 0.7071f, sr)
     private val bedDc = DcBlocker(160f, sr)
     private val dropBp = BiquadFilter.bandPass(1_850f, 1.2f, sr)
@@ -260,7 +268,7 @@ private class GentleRainVoice(sampleRate: Int, seed: Long) : WhiteNoiseVoice {
 private class OceanWavesVoice(sampleRate: Int, seed: Long) : WhiteNoiseVoice {
     private val sr = sampleRate.coerceIn(16_000, 96_000)
     private val prng = FastNoisePrng(seed)
-    private val pink = PinkNoiseFilter()
+    private val pink = PinkNoiseFilter(sr)
     private val dc = DcBlocker(45f, sr)
     private val lfo1Step = (2.0 * PI * 0.082 / sr).toFloat() // ~12.2s 主潮周期
     private val lfo2Step = (2.0 * PI * 0.035 / sr).toFloat() // ~28.5s 非谐波起伏
@@ -299,7 +307,7 @@ private class OceanWavesVoice(sampleRate: Int, seed: Long) : WhiteNoiseVoice {
 private class WombSoundVoice(sampleRate: Int, seed: Long) : WhiteNoiseVoice {
     private val sr = sampleRate.coerceIn(16_000, 96_000)
     private val prng = FastNoisePrng(seed)
-    private val pink = PinkNoiseFilter()
+    private val pink = PinkNoiseFilter(sr)
     private val leak = onePoleHighPassCoeff(30f, sr)
     private val step = (0.044 * (44_100.0 / sr)).toFloat()
     private val bedLpf = BiquadFilter.lowPass(580f, 0.7071f, sr)
@@ -356,7 +364,7 @@ private class WombSoundVoice(sampleRate: Int, seed: Long) : WhiteNoiseVoice {
 private class GentleShushVoice(sampleRate: Int, seed: Long) : WhiteNoiseVoice {
     private val sr = sampleRate.coerceIn(16_000, 96_000)
     private val prng = FastNoisePrng(seed)
-    private val pink = PinkNoiseFilter()
+    private val pink = PinkNoiseFilter(sr)
     private val formant1 = BiquadFilter.bandPass(1_580f, 1.05f, sr)
     private val formant2 = BiquadFilter.bandPass(2_480f, 1.35f, sr)
     private val shushLpf = BiquadFilter.lowPass(3_200f, 0.7071f, sr)
@@ -413,7 +421,7 @@ private class GentleShushVoice(sampleRate: Int, seed: Long) : WhiteNoiseVoice {
 private class HairdryerVoice(sampleRate: Int, seed: Long) : WhiteNoiseVoice {
     private val sr = sampleRate.coerceIn(16_000, 96_000)
     private val prng = FastNoisePrng(seed)
-    private val pink = PinkNoiseFilter()
+    private val pink = PinkNoiseFilter(sr)
     private val airHp = DcBlocker(120f, sr)
     private val mainLpf = BiquadFilter.lowPass(2_900f, 0.7071f, sr)
     private val ductLowBp = BiquadFilter.bandPass(820f, 1.55f, sr)

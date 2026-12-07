@@ -107,10 +107,15 @@ class WhoLmsTable(
 }
 
 class WhoLmsRepository(private val context: Context) {
-    private val cache = mutableMapOf<GrowthMetric, WhoLmsTable>()
+    private val cache = java.util.concurrent.ConcurrentHashMap<GrowthMetric, WhoLmsTable>()
+    private val loadLock = Any()
 
-    fun table(metric: GrowthMetric): WhoLmsTable =
-        cache.getOrPut(metric) {
-            context.assets.open(metric.assetFile).use { WhoLmsTable.parse(it) }
+    fun table(metric: GrowthMetric): WhoLmsTable {
+        cache[metric]?.let { return it }
+        return synchronized(loadLock) {
+            cache[metric] ?: context.assets.open(metric.assetFile).use { WhoLmsTable.parse(it) }.also {
+                cache[metric] = it
+            }
         }
+    }
 }

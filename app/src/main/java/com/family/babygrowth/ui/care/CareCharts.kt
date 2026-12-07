@@ -138,6 +138,7 @@ object CareAnalytics {
         var diaperCount = 0
 
         for (log in logs) {
+            if (log.start > nowMillis) continue
             if (log.kind == CareKind.SLEEP) {
                 val endMs = log.end ?: effectiveCap
                 val clampedStart = maxOf(log.start, dayStart)
@@ -178,12 +179,12 @@ object CareAnalytics {
                     val nextTransition = rules.nextTransition(Instant.ofEpochMilli(cursor))
                     val transitionMs = nextTransition?.instant?.toEpochMilli()
                     if (transitionMs != null && transitionMs in (cursor + 1)..e) {
-                        val sHour = if (cursor == dayStart) 0f else localClockHour(cursor, dayEnd, zone)
+                        val sHour = localClockHour(cursor, dayEnd, zone)
                         val eHour = if (transitionMs == dayEnd) 24f else localClockHourBefore(nextTransition, date)
                         add(SleepSpan(sHour, max(eHour, sHour)))
                         cursor = transitionMs
                     } else {
-                        val sHour = if (cursor == dayStart) 0f else localClockHour(cursor, dayEnd, zone)
+                        val sHour = localClockHour(cursor, dayEnd, zone)
                         val eHour = if (e == dayEnd) 24f else localClockHour(e, dayEnd, zone)
                         add(SleepSpan(sHour, max(eHour, sHour)))
                         cursor = e
@@ -606,6 +607,21 @@ private fun DayRhythmBar(rhythm: DayRhythm, modifier: Modifier = Modifier) {
     val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
     val pointHalo = sem.chartPointHalo
 
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val tickPaint = remember(labelColor, density) {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            color = android.graphics.Color.argb(
+                (labelColor.alpha * 255).toInt(),
+                (labelColor.red * 255).toInt(),
+                (labelColor.green * 255).toInt(),
+                (labelColor.blue * 255).toInt(),
+            )
+            textSize = with(density) { 10.dp.toPx() }
+            textAlign = android.graphics.Paint.Align.CENTER
+        }
+    }
+
     Canvas(modifier = modifier) {
         val barTop = 10.dp.toPx()
         val barHeight = 32.dp.toPx()
@@ -634,11 +650,13 @@ private fun DayRhythmBar(rhythm: DayRhythm, modifier: Modifier = Modifier) {
             cornerRadius = CornerRadius(10.dp.toPx(), 10.dp.toPx()),
         )
 
-        // 睡眠区间色块
+        // 睡眠区间色块（钳制右侧边界，避免临近 24h 的短色块因最小宽度溢出轨道）
+        val rightEdge = padH + w
         rhythm.sleepSpans.forEach { span ->
-            val sx = xOf(span.startHour)
+            val rawSx = xOf(span.startHour)
             val ex = xOf(span.endHour)
-            val sw = max(ex - sx, 4.dp.toPx())
+            val sw = max(ex - rawSx, 4.dp.toPx()).coerceAtMost(w)
+            val sx = rawSx.coerceIn(padH, (rightEdge - sw).coerceAtLeast(padH))
             drawRoundRect(
                 color = sleepBarColor,
                 topLeft = Offset(sx, barTop + 4.dp.toPx()),
@@ -660,17 +678,6 @@ private fun DayRhythmBar(rhythm: DayRhythm, modifier: Modifier = Modifier) {
         }
 
         // 刻度文字 0 / 6 / 12 / 18 / 24
-        val paint = android.graphics.Paint().apply {
-            isAntiAlias = true
-            color = android.graphics.Color.argb(
-                (labelColor.alpha * 255).toInt(),
-                (labelColor.red * 255).toInt(),
-                (labelColor.green * 255).toInt(),
-                (labelColor.blue * 255).toInt(),
-            )
-            textSize = 10.dp.toPx()
-            textAlign = android.graphics.Paint.Align.CENTER
-        }
         listOf(0, 6, 12, 18, 24).forEach { h ->
             val x = xOf(h.toFloat())
             drawLine(
@@ -679,7 +686,7 @@ private fun DayRhythmBar(rhythm: DayRhythm, modifier: Modifier = Modifier) {
                 end = Offset(x, barTop + barHeight + 6.dp.toPx()),
                 strokeWidth = 1.dp.toPx(),
             )
-            drawContext.canvas.nativeCanvas.drawText("${h}h", x, barTop + barHeight + 19.dp.toPx(), paint)
+            drawContext.canvas.nativeCanvas.drawText("${h}h", x, barTop + barHeight + 19.dp.toPx(), tickPaint)
         }
     }
 }
@@ -694,6 +701,21 @@ private fun SevenDayBarChart(
     val barColor = if (isMilk) sem.accentMilk else sem.accentSleep
     val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
 
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val tickPaint = remember(labelColor, density) {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            color = android.graphics.Color.argb(
+                (labelColor.alpha * 255).toInt(),
+                (labelColor.red * 255).toInt(),
+                (labelColor.green * 255).toInt(),
+                (labelColor.blue * 255).toInt(),
+            )
+            textSize = with(density) { 10.dp.toPx() }
+            textAlign = android.graphics.Paint.Align.CENTER
+        }
+    }
+
     Canvas(modifier = modifier) {
         if (trend.isEmpty()) return@Canvas
         val padTop = 20.dp.toPx()
@@ -704,18 +726,7 @@ private fun SevenDayBarChart(
 
         val values = trend.map { if (isMilk) it.milkMl.toFloat() else it.sleepMinutes / 60f }
         val maxV = max(values.maxOrNull() ?: 1f, if (isMilk) 100f else 1f)
-
-        val paint = android.graphics.Paint().apply {
-            isAntiAlias = true
-            color = android.graphics.Color.argb(
-                (labelColor.alpha * 255).toInt(),
-                (labelColor.red * 255).toInt(),
-                (labelColor.green * 255).toInt(),
-                (labelColor.blue * 255).toInt(),
-            )
-            textSize = 10.dp.toPx()
-            textAlign = android.graphics.Paint.Align.CENTER
-        }
+        val paint = tickPaint
 
         trend.forEachIndexed { idx, item ->
             val v = values[idx]
@@ -850,9 +861,10 @@ private fun SevenDaySleepPatternChart(
                     val blockR = CornerRadius(4.dp.toPx(), 4.dp.toPx())
 
                     row.completedSpans.forEach { span ->
-                        val sx = xOf(span.startHour)
+                        val rawSx = xOf(span.startHour)
                         val ex = xOf(span.endHour)
-                        val sw = max(ex - sx, 3.dp.toPx())
+                        val sw = max(ex - rawSx, 3.dp.toPx()).coerceAtMost(w)
+                        val sx = rawSx.coerceIn(0f, (w - sw).coerceAtLeast(0f))
                         drawRoundRect(
                             color = completedFill,
                             topLeft = Offset(sx, padV),
@@ -862,9 +874,10 @@ private fun SevenDaySleepPatternChart(
                     }
                     val dash = PathEffect.dashPathEffect(floatArrayOf(6f, 4f), 0f)
                     row.activeSpans.forEach { span ->
-                        val sx = xOf(span.startHour)
+                        val rawSx = xOf(span.startHour)
                         val ex = xOf(span.endHour)
-                        val sw = max(ex - sx, 4.dp.toPx())
+                        val sw = max(ex - rawSx, 4.dp.toPx()).coerceAtMost(w)
+                        val sx = rawSx.coerceIn(0f, (w - sw).coerceAtLeast(0f))
                         drawRoundRect(
                             color = activeFill,
                             topLeft = Offset(sx, padV),

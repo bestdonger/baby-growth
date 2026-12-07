@@ -849,17 +849,26 @@ class BackupManager(
 
             // 独立补齐本机缺失的云端附件（先写 .part 再原子重命名，防空间不足留下残缺文件）
             if (remoteStagedPhotosDir != null && remoteStagedPhotosDir.exists()) {
+                val stagingRoot = remoteStagedPhotosDir.parentFile
                 for (relPath in mergedNeeded) {
                     val localFile = photoStore.fileOfOrNull(relPath) ?: continue
-                    if (!localFile.exists()) {
-                        val fileName = relPath.removePrefix("photos/")
-                        val remoteFile = File(remoteStagedPhotosDir, fileName)
-                        if (remoteFile.exists()) {
+                    val localValid = localFile.exists() && localFile.isFile && localFile.length() > 0L
+                    if (!localValid) {
+                        val candidateFromRoot = stagingRoot?.let { File(it, relPath) }
+                        val candidateFromPhotos = if (relPath.startsWith("photos/")) {
+                            File(remoteStagedPhotosDir, relPath.removePrefix("photos/"))
+                        } else {
+                            null
+                        }
+                        val remoteFile = listOfNotNull(candidateFromRoot, candidateFromPhotos)
+                            .firstOrNull { it.exists() && it.isFile && it.length() > 0L }
+                        if (remoteFile != null) {
+                            localFile.parentFile?.mkdirs()
                             val tmpFile = File(localFile.parentFile, "${localFile.name}.part")
                             try {
                                 remoteFile.copyTo(tmpFile, overwrite = true)
                                 if (!tmpFile.renameTo(localFile)) {
-                                    throw IllegalStateException("无法原子落盘恢复照片：${localFile.name}")
+                                    throw IllegalStateException("无法原子落盘恢复媒体：${localFile.name}")
                                 }
                                 copiedAnyMedia = true
                             } catch (t: Throwable) {
@@ -1643,7 +1652,7 @@ class BackupManager(
                 "${((report.totalBytesWritten + 1023L) / 1024L).coerceAtLeast(1L)} KB"
             }
             val missingNote = if (report.missingPhotos > 0) "（本机缺失 ${report.missingPhotos} 张照片）" else ""
-            "已导出永久可读档案（$sizeText）：6 份 CSV 表格（共 ${report.totalRecords} 条记录）、${report.writtenPhotos} 张按月归档照片$missingNote"
+            "已导出永久可读档案（$sizeText）：7 份 CSV 表格（共 ${report.totalRecords} 条记录）、${report.writtenPhotos} 张按月归档照片$missingNote"
         }
     }
 }

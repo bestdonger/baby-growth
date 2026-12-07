@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.lifecycle.repeatOnLifecycle
 import com.family.babygrowth.data.CheckupGrowthLinkMode
 import com.family.babygrowth.data.db.GrowthRecord
 import androidx.compose.material.icons.Icons
@@ -116,8 +117,8 @@ fun MedicalScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
-    val records by container.repo.medicalWithPhotos(child.id).collectAsState(initial = emptyList())
-    val growthRecords by container.repo.growth(child.id).collectAsState(initial = emptyList())
+    val records by remember(child.id) { container.repo.medicalWithPhotos(child.id) }.collectAsState(initial = emptyList())
+    val growthRecords by remember(child.id) { container.repo.growth(child.id) }.collectAsState(initial = emptyList())
     val familyMembers by container.repo.familyMembers.collectAsState(initial = emptyList())
     val membersBySyncId = remember(familyMembers) { familyMembers.associateBy { it.syncId } }
 
@@ -136,11 +137,14 @@ fun MedicalScreen(
     var deletingRecord by remember(child.id) { mutableStateOf<Pair<MedicalRecord, List<Photo>>?>(null) }
     var previewDoctorSummary by remember(child.id) { mutableStateOf<String?>(null) }
 
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            nowMillis = System.currentTimeMillis()
-            delay(30_000L)
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            while (true) {
+                nowMillis = System.currentTimeMillis()
+                delay(30_000L)
+            }
         }
     }
 
@@ -220,11 +224,11 @@ fun MedicalScreen(
         )
     }
 
-    val dockPadding = if (embeddedInHub) com.family.babygrowth.ui.components.LocalFloatingDockPadding.current else 0.dp
+    val dockPadding = com.family.babygrowth.ui.components.LocalFloatingDockPadding.current
 
     Scaffold(
         containerColor = if (embeddedInHub) Color.Transparent else MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = { SnackbarHost(snackbarHostState, modifier = Modifier.padding(bottom = dockPadding)) },
         contentWindowInsets = if (embeddedInHub) {
             androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0)
         } else {
@@ -896,7 +900,7 @@ private fun MedicalEditorSheet(
                 photoStore = photoStore,
                 onRemove = { p ->
                     photoPaths = photoPaths - p
-                    if (draftAdded.remove(p)) photoStore.delete(p)
+                    if (draftAdded.remove(p)) onCleanupDraftPhotos(listOf(p))
                 },
                 onAddClick = {
                     if (!importingPhotos) {
@@ -958,6 +962,11 @@ private fun MedicalEditorSheet(
                     editorScope.launch {
                         val ok = try {
                             onSave(record, pathsSnapshot, submitWeight, submitHeight, submitHead, linkMode)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (t: Throwable) {
+                            saveError = "保存失败，请重试：${t.message ?: "未知错误"}"
+                            return@launch
                         } finally {
                             isSaving = false
                         }

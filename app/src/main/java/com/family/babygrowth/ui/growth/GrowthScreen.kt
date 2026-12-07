@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -26,8 +27,10 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
@@ -255,7 +258,7 @@ fun GrowthScreen(
             snackbarHost = {
                 SnackbarHost(
                     hostState = snackbarHostState,
-                    modifier = if (activeTab == GrowthTab.TEETH) Modifier.padding(bottom = dockPadding) else Modifier,
+                    modifier = Modifier.padding(bottom = dockPadding),
                 )
             },
             topBar = {
@@ -561,14 +564,22 @@ fun GrowthScreen(
     }
 
     if (showAddSheet) {
+        var isSavingGrowth by remember(editingRecord?.id) { mutableStateOf(false) }
         GrowthEditSheet(
             childId = child.id,
             initial = editingRecord,
-            onDismiss = { showAddSheet = false },
+            isSaving = isSavingGrowth,
+            onDismiss = { if (!isSavingGrowth) showAddSheet = false },
             onSave = { rec ->
+                if (isSavingGrowth) return@GrowthEditSheet
+                isSavingGrowth = true
                 scope.launch {
-                    container.repo.saveGrowth(rec)
-                    showAddSheet = false
+                    try {
+                        container.repo.saveGrowth(rec)
+                        showAddSheet = false
+                    } finally {
+                        isSavingGrowth = false
+                    }
                 }
             },
         )
@@ -854,6 +865,7 @@ private fun parsePositiveMetric(raw: String): MetricParseResult {
 private fun GrowthEditSheet(
     childId: Long,
     initial: GrowthRecord?,
+    isSaving: Boolean = false,
     onDismiss: () -> Unit,
     onSave: (GrowthRecord) -> Unit,
 ) {
@@ -874,7 +886,11 @@ private fun GrowthEditSheet(
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(if (initial == null) "记录生长数据" else "编辑生长数据", style = MaterialTheme.typography.titleLarge)
@@ -951,7 +967,7 @@ private fun GrowthEditSheet(
                         )
                     )
                 },
-                enabled = !hasError && (w != null || h != null || hc != null),
+                enabled = !isSaving && !hasError && (w != null || h != null || hc != null),
                 modifier = Modifier.fillMaxWidth().height(48.dp),
                 shape = RoundedCornerShape(14.dp),
             ) {

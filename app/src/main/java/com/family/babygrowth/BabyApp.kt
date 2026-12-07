@@ -77,11 +77,15 @@ class BabyApp : Application() {
             runCatching { container.vaccineCatalog }
             runCatching { container.whoLms.table(com.family.babygrowth.data.growth.GrowthMetric.WEIGHT) }
             runCatching { container.whoLms.table(com.family.babygrowth.data.growth.GrowthMetric.HEIGHT) }
+            runCatching { container.whoLms.table(com.family.babygrowth.data.growth.GrowthMetric.HEAD) }
             runCatching {
                 VaccineNotifications.ensureChannel(this@BabyApp)
                 FamilyUpdateNotifications.ensureChannel(this@BabyApp)
                 if (container.prefs.reminderEnabled.value) {
-                    VaccineNotifications.scheduleDaily(this@BabyApp)
+                    VaccineNotifications.scheduleDaily(
+                        this@BabyApp,
+                        policy = androidx.work.ExistingPeriodicWorkPolicy.KEEP,
+                    )
                 } else {
                     VaccineNotifications.cancelDaily(this@BabyApp)
                 }

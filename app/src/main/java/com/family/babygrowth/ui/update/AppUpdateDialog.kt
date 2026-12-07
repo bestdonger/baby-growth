@@ -43,7 +43,7 @@ fun AppUpdateDialogHost(manager: AppUpdateManager) {
     val state by manager.state.collectAsState()
 
     var waitingInstallPermission by rememberSaveable { mutableStateOf(false) }
-    var autoLaunchedApkPath by remember { mutableStateOf<String?>(null) }
+    var autoLaunchedApkPath by rememberSaveable { mutableStateOf<String?>(null) }
     var launchError by remember(state) { mutableStateOf<String?>(null) }
 
     fun launchInstaller(apkPath: java.io.File): Boolean {
@@ -56,12 +56,13 @@ fun AppUpdateDialogHost(manager: AppUpdateManager) {
     }
 
     // 下载校验完毕后，如果已拥有「安装未知应用」权限，自动调起系统安装器一次
-    LaunchedEffect(state) {
+    LaunchedEffect(state, waitingInstallPermission) {
         val ready = state as? AppUpdateState.ReadyToInstall ?: run {
             autoLaunchedApkPath = null
             waitingInstallPermission = false
             return@LaunchedEffect
         }
+        if (waitingInstallPermission) return@LaunchedEffect
         val path = ready.apkFile.absolutePath
         if (autoLaunchedApkPath != path && AppUpdateManager.canInstallPackages(context)) {
             autoLaunchedApkPath = path
@@ -80,14 +81,18 @@ fun AppUpdateDialogHost(manager: AppUpdateManager) {
                 val ready = state as? AppUpdateState.ReadyToInstall
                 if (ready != null && AppUpdateManager.canInstallPackages(context)) {
                     waitingInstallPermission = false
-                    scope.launch {
-                        val verified = manager.prepareReadyInstall(
-                            ready = ReadyAppUpdate(ready.manifest, ready.apkFile),
-                            showDialogIfReady = true,
-                        )
-                        if (verified != null) {
-                            autoLaunchedApkPath = verified.absolutePath
-                            launchInstaller(verified)
+                    val targetPath = ready.apkFile.absolutePath
+                    if (autoLaunchedApkPath != targetPath) {
+                        autoLaunchedApkPath = targetPath
+                        scope.launch {
+                            val verified = manager.prepareReadyInstall(
+                                ready = ReadyAppUpdate(ready.manifest, ready.apkFile),
+                                showDialogIfReady = true,
+                            )
+                            if (verified != null) {
+                                autoLaunchedApkPath = verified.absolutePath
+                                launchInstaller(verified)
+                            }
                         }
                     }
                 }

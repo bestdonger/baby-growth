@@ -306,7 +306,9 @@ internal fun WebDavSyncManager.uploadWebDavSplitSnapshot(
         .put(metaBytes.toRequestBody("application/json; charset=utf-8".toMediaType()))
     when {
         previousV2Snap == null -> metaBuilder.header("If-None-Match", "*")
-        !previousV2Snap.etag.isNullOrBlank() -> metaBuilder.header("If-Match", previousV2Snap.etag)
+        !previousV2Snap.etag.isNullOrBlank() &&
+            !previousV2Snap.etag.trimStart().startsWith("W/", ignoreCase = true) ->
+            metaBuilder.header("If-Match", previousV2Snap.etag)
     }
     val committed = executeSafe(metaBuilder.build(), cfg.allowLanHttp).use { resp ->
         if (resp.code == 412) false

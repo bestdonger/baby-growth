@@ -162,6 +162,29 @@ object DiaryGalleryHelper {
         }
     }
 
+    /** 与月龄章节（birth.plusMonths(m)）严格对齐的精确月龄文本，消除月末生日/闰日跨界与章节标题冲突 */
+    fun formatAgeConsistentWithChapter(
+        birthDayEpoch: Long,
+        date: LocalDate,
+        birthDayText: String = "今天出生",
+    ): String {
+        val birth = LocalDate.ofEpochDay(birthDayEpoch)
+        if (date.isBefore(birth)) return "即将到来"
+        val totalDays = java.time.temporal.ChronoUnit.DAYS.between(birth, date)
+        if (totalDays == 0L) return birthDayText
+        val months = resolveAgeMonthIndex(birth, date)
+        if (months <= 0) return "出生第${totalDays}天"
+        val monthAnchor = birth.plusMonths(months.toLong())
+        val remDays = java.time.temporal.ChronoUnit.DAYS.between(monthAnchor, date).coerceAtLeast(0L)
+        val years = months / 12
+        val remMonths = months % 12
+        return when {
+            years == 0 -> "${remMonths}个月${if (remDays > 0L) "${remDays}天" else ""}"
+            remMonths == 0 -> "${years}岁${if (remDays > 0L) "${remDays}天" else ""}"
+            else -> "${years}岁${remMonths}个月"
+        }
+    }
+
     /** 格式化月龄章节主标题（例如「即将到来」「出生首月」「4个月」「1岁」「1岁3个月」） */
     fun formatAgeChapterLabel(
         childBirthDay: Long,
@@ -335,11 +358,11 @@ object DiaryGalleryHelper {
             java.time.DayOfWeek.SATURDAY -> "周六"
             java.time.DayOfWeek.SUNDAY -> "周日"
         }
-        val ageLabel = if (date.toEpochDay() == childBirthDay) {
-            "出生当天"
-        } else {
-            Formatters.ageText(childBirthDay, date)
-        }
+        val ageLabel = formatAgeConsistentWithChapter(
+            birthDayEpoch = childBirthDay,
+            date = date,
+            birthDayText = "出生当天",
+        )
         return weekday to ageLabel
     }
 
@@ -351,7 +374,7 @@ object DiaryGalleryHelper {
     ): String = buildString {
         append(Formatters.dateTimeWithSeconds(entry.effectiveCreatedAt(), zone))
             .append(" · ")
-            .append(Formatters.ageText(birthDayEpoch, date))
+            .append(formatAgeConsistentWithChapter(birthDayEpoch, date))
         if (!entry.milestone.isNullOrBlank()) {
             append(" · ★ ").append(entry.milestone)
         } else if (entry.title.isNotBlank()) {
