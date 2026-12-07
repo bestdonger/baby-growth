@@ -263,18 +263,15 @@ object DiaryGalleryHelper {
 
     /**
      * 格式化时间轴卡片右上角时间标签：
-     * - 同日第 1 条（紧贴大号日期头下方）：仅展示 `HH:mm:ss`，避免与日期头重复；
-     * - 同日第 2 条及以后：补轻量日期（同年 `12月7日 09:12:04`，跨年 `2025-12-07 09:12:04`），
-     *   下滑浏览长日列表或单卡截屏分享都能一眼看清发布日期。
+     * 每张卡片统一展示轻量日期 + 精确时分秒（同年 `12月7日 09:12:04`，跨年 `2025-12-07 09:12:04`），
+     * 保证同日首条与后续卡片视觉整齐协调，且下滑浏览或单卡截屏都自带完整日期。
      */
     fun formatTimelineCardTimestamp(
         epochMillis: Long,
-        isFirstInDay: Boolean,
         todayYear: Int,
         zone: ZoneId = ZoneId.systemDefault(),
     ): String {
         val timePart = Formatters.timeWithSeconds(epochMillis, zone)
-        if (isFirstInDay) return timePart
         val date = Instant.ofEpochMilli(epochMillis).atZone(zone).toLocalDate()
         val datePrefix = if (date.year != todayYear) {
             Formatters.date(date)

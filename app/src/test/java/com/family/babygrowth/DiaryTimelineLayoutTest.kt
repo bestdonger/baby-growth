@@ -242,41 +242,31 @@ class DiaryTimelineLayoutTest {
     }
 
     @Test
-    fun formatTimelineCardTimestamp_showsTimeOnlyOnFirstAndDatePrefixOnFollowup() {
+    fun formatTimelineCardTimestamp_showsConsistentDateAndTimeAcrossAllEntries() {
         val dec7 = epochMs(2026, 12, 7, 9, 12, 4, shanghai)
         val prevYear = epochMs(2025, 12, 7, 20, 41, 33, shanghai)
         val crossMidnight = epochMs(2026, 12, 7, 0, 5, 9, shanghai) // 2026-12-06 16:05:09 UTC
 
-        // 1. First entry of the day: time-only HH:mm:ss (date is already shown right above)
-        assertEquals(
-            "09:12:04",
-            DiaryGalleryHelper.formatTimelineCardTimestamp(dec7, isFirstInDay = true, todayYear = 2026, zone = shanghai),
-        )
-        assertEquals(
-            "20:41:33",
-            DiaryGalleryHelper.formatTimelineCardTimestamp(prevYear, isFirstInDay = true, todayYear = 2026, zone = shanghai),
-        )
-
-        // 2. Follow-up entry in same year: compact "M月d日 HH:mm:ss"
+        // 1. Same year: compact "M月d日 HH:mm:ss"
         assertEquals(
             "12月7日 09:12:04",
-            DiaryGalleryHelper.formatTimelineCardTimestamp(dec7, isFirstInDay = false, todayYear = 2026, zone = shanghai),
+            DiaryGalleryHelper.formatTimelineCardTimestamp(dec7, todayYear = 2026, zone = shanghai),
         )
 
-        // 3. Follow-up entry in a different year: full "yyyy-MM-dd HH:mm:ss"
+        // 2. Different year: full "yyyy-MM-dd HH:mm:ss"
         assertEquals(
             "2025-12-07 20:41:33",
-            DiaryGalleryHelper.formatTimelineCardTimestamp(prevYear, isFirstInDay = false, todayYear = 2026, zone = shanghai),
+            DiaryGalleryHelper.formatTimelineCardTimestamp(prevYear, todayYear = 2026, zone = shanghai),
         )
 
-        // 4. Timezone consistency across midnight
+        // 3. Timezone consistency across midnight
         assertEquals(
             "12月7日 00:05:09",
-            DiaryGalleryHelper.formatTimelineCardTimestamp(crossMidnight, isFirstInDay = false, todayYear = 2026, zone = shanghai),
+            DiaryGalleryHelper.formatTimelineCardTimestamp(crossMidnight, todayYear = 2026, zone = shanghai),
         )
         assertEquals(
             "12月6日 16:05:09",
-            DiaryGalleryHelper.formatTimelineCardTimestamp(crossMidnight, isFirstInDay = false, todayYear = 2026, zone = ZoneId.of("UTC")),
+            DiaryGalleryHelper.formatTimelineCardTimestamp(crossMidnight, todayYear = 2026, zone = ZoneId.of("UTC")),
         )
     }
 }

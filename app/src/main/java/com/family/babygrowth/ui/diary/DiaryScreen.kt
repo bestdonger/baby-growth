@@ -1801,10 +1801,9 @@ private fun DiaryTimelineEntryRow(
         label = "card_highlight_progress",
     )
     val cardFontScale = LocalConfiguration.current.fontScale
-    val entryTimestampText = remember(entry.time, item.isFirstInDay, todayYear, zone) {
+    val entryTimestampText = remember(entry.time, todayYear, zone) {
         DiaryGalleryHelper.formatTimelineCardTimestamp(
             epochMillis = entry.time,
-            isFirstInDay = item.isFirstInDay,
             todayYear = todayYear,
             zone = zone,
         )
@@ -2003,7 +2002,7 @@ private fun DiaryTimelineEntryRow(
                 accentWash = if (isMilestone) sem.brandContainer else null,
             ) {
                 BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                val stackFollowupTimestamp = !item.isFirstInDay && (cardFontScale >= 1.35f || maxWidth < 250.dp)
+                val stackCardTimestamp = cardFontScale >= 1.35f || maxWidth < 250.dp
                 Column(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
@@ -2041,7 +2040,7 @@ private fun DiaryTimelineEntryRow(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                if (!stackFollowupTimestamp) {
+                                if (!stackCardTimestamp) {
                                     Text(
                                         text = entryTimestampText,
                                         style = MaterialTheme.typography.labelSmall.copy(
@@ -2101,7 +2100,7 @@ private fun DiaryTimelineEntryRow(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                if (!stackFollowupTimestamp) {
+                                if (!stackCardTimestamp) {
                                     Text(
                                         text = entryTimestampText,
                                         style = MaterialTheme.typography.labelSmall.copy(
@@ -2122,7 +2121,7 @@ private fun DiaryTimelineEntryRow(
                             }
                         }
                     }
-                    if (stackFollowupTimestamp) {
+                    if (stackCardTimestamp) {
                         Text(
                             text = entryTimestampText,
                             style = MaterialTheme.typography.labelSmall.copy(
