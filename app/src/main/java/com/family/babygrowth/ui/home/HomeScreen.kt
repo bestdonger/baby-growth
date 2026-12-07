@@ -1117,7 +1117,7 @@ fun HomeScreen(
                                             itemVerticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Text(
-                                                text = Formatters.dateTimeWithSeconds(entry.time),
+                                                text = Formatters.dateTimeWithSeconds(entry.effectiveCreatedAt()),
                                                 style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,

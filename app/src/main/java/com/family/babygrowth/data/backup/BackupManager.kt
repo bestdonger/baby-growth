@@ -87,7 +87,7 @@ data class BackupPayload(
     fun hasV51FamilyData(): Boolean =
         familyMembers.isNotEmpty() ||
             diaryComments.isNotEmpty() ||
-            diary.any { it.authorUpdatedAt > 0L || !it.authorMemberSyncId.isNullOrBlank() || it.authorLabelSnapshot.isNotBlank() } ||
+            diary.any { it.authorUpdatedAt > 0L || !it.authorMemberSyncId.isNullOrBlank() || it.authorLabelSnapshot.isNotBlank() || it.createdAtUpdatedAt > 0L } ||
             medical.any { it.recordedByUpdatedAt > 0L || !it.recordedBySyncId.isNullOrBlank() || it.recordedBySnapshot.isNotBlank() } ||
             checkupQuestions.any { it.askedByUpdatedAt > 0L || !it.askedBySyncId.isNullOrBlank() || it.askedBySnapshot.isNotBlank() } ||
             tombstones.any { it.entityType == SyncTombstone.FAMILY_MEMBER || it.entityType == SyncTombstone.DIARY_COMMENT }
@@ -698,8 +698,14 @@ class BackupManager(
             } else v
         }
         val diary = dao.allDiary().map { d ->
-            if (d.syncId.isBlank()) {
-                val fixed = d.copy(syncId = UUID.randomUUID().toString(), updatedAt = d.updatedAt.takeIf { it > 0 } ?: now)
+            val resolvedCreatedAt = d.effectiveCreatedAt()
+            if (d.syncId.isBlank() || d.createdAt <= 0L) {
+                val fixed = d.copy(
+                    syncId = d.syncId.ifBlank { UUID.randomUUID().toString() },
+                    time = resolvedCreatedAt,
+                    createdAt = resolvedCreatedAt,
+                    updatedAt = d.updatedAt.takeIf { it > 0 } ?: now,
+                )
                 dao.upsertDiary(fixed)
                 fixed
             } else d
@@ -1306,13 +1312,17 @@ class BackupManager(
                             }
                         } else emptyMap()
 
-                        val txFinalDiary = if (localDiaryAttrBySyncId.isEmpty()) p.diary else p.diary.map { d ->
-                            val prevAttr = if (d.authorUpdatedAt == 0L && d.authorMemberSyncId.isNullOrBlank() && d.authorLabelSnapshot.isBlank()) {
-                                localDiaryAttrBySyncId[d.syncId]
+                        val txFinalDiary = p.diary.map { d ->
+                            val resolvedCreatedAt = d.effectiveCreatedAt()
+                            val withCreated = if (d.createdAt <= 0L || d.time != resolvedCreatedAt) {
+                                d.copy(time = resolvedCreatedAt, createdAt = resolvedCreatedAt)
+                            } else d
+                            val prevAttr = if (localDiaryAttrBySyncId.isNotEmpty() && withCreated.authorUpdatedAt == 0L && withCreated.authorMemberSyncId.isNullOrBlank() && withCreated.authorLabelSnapshot.isBlank()) {
+                                localDiaryAttrBySyncId[withCreated.syncId]
                             } else null
                             if (prevAttr != null && (prevAttr.first != null || prevAttr.second.isNotBlank() || prevAttr.third > 0L)) {
-                                d.copy(authorMemberSyncId = prevAttr.first, authorLabelSnapshot = prevAttr.second, authorUpdatedAt = prevAttr.third)
-                            } else d
+                                withCreated.copy(authorMemberSyncId = prevAttr.first, authorLabelSnapshot = prevAttr.second, authorUpdatedAt = prevAttr.third)
+                            } else withCreated
                         }
                         val txFinalMedical = if (localMedicalAttrBySyncId.isEmpty()) p.medical else p.medical.map { m ->
                             val prevAttr = if (m.recordedByUpdatedAt == 0L && m.recordedBySyncId.isNullOrBlank() && m.recordedBySnapshot.isBlank()) {

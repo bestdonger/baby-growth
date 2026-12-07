@@ -228,12 +228,12 @@ object FamilySyncMerger {
         val diaryMap = linkedMapOf<String, Pair<Pair<Long, DiaryEntry>?, Pair<Long, DiaryEntry>?>>()
         for (d in local.diary) {
             val (cid, ck) = localChildIdToResolved[d.childId] ?: continue
-            val k = effectiveSyncId(d.syncId, "$ck|${d.time}|${d.title}")
+            val k = effectiveSyncId(d.syncId, "$ck|${d.effectiveCreatedAt()}|${d.title}")
             diaryMap[k] = (cid to d) to diaryMap[k]?.second
         }
         for (d in remote.diary) {
             val (cid, ck) = remoteChildIdToResolved[d.childId] ?: continue
-            val k = effectiveSyncId(d.syncId, "$ck|${d.time}|${d.title}")
+            val k = effectiveSyncId(d.syncId, "$ck|${d.effectiveCreatedAt()}|${d.title}")
             diaryMap[k] = diaryMap[k]?.first to (cid to d)
         }
         val diaryIdAlloc = IdAllocator(local.diary.map { it.id })
@@ -252,10 +252,18 @@ object FamilySyncMerger {
                 rTs = rp?.second?.authorUpdatedAt ?: 0L,
             )
             val newId = diaryIdAlloc.keepOrAllocate(lp?.second?.id)
+            val (resolvedCreatedAt, resolvedCreatedAtUpdatedAt) = mergeDiaryCreatedAt(
+                local = lp?.second,
+                remote = rp?.second,
+                chosen = chosen.second,
+            )
             mergedDiary.add(
                 chosen.second.copy(
                     id = newId,
                     childId = chosen.first,
+                    time = resolvedCreatedAt,
+                    createdAt = resolvedCreatedAt,
+                    createdAtUpdatedAt = resolvedCreatedAtUpdatedAt,
                     syncId = k,
                     authorMemberSyncId = authSid,
                     authorLabelSnapshot = authLabel,
@@ -806,6 +814,36 @@ object FamilySyncMerger {
         return cTs > curTs || (cTs == curTs && tieBreakerOf(candidate) > tieBreakerOf(current))
     }
 
+    /**
+     * 日记 createdAt 字段级 LWW 合并（严格满足幂等性、交换律与 N 路 WebDAV 结合律）：
+     * - 序关系严格定义为 `(createdAtUpdatedAt, if (createdAtUpdatedAt == 0L) updatedAt else 0L, effectiveCreatedAt())`；
+     * - 任一 v5.28+ 端显式改期后（`createdAtUpdatedAt > 0`），仅改文字（含 v5.28 或旧版 v5.27 端）绝不会回滚该日期；
+     * - 两端均未记录显式改期时（含旧版 v5.27 改期与未改期 v5.28 同步），按 `updatedAt` 更大者胜出且不产生伪 `createdAtUpdatedAt`；
+     * - 已知混版本边界（与 `authorUpdatedAt` 相同）：旧版 v5.27 协议不携带改期时钟，无法区分「改期」与「仅改正文」，
+     *   因此在某日记已被 v5.28 显式改期后，需升级至 v5.28+ 才能再次覆盖其日期。
+     */
+    private fun mergeDiaryCreatedAt(
+        local: DiaryEntry?,
+        remote: DiaryEntry?,
+        chosen: DiaryEntry,
+    ): Pair<Long, Long> {
+        if (local == null || remote == null) {
+            return chosen.effectiveCreatedAt() to chosen.createdAtUpdatedAt.coerceAtLeast(0L)
+        }
+        val lVal = local.effectiveCreatedAt()
+        val rVal = remote.effectiveCreatedAt()
+        val lTs = local.createdAtUpdatedAt.coerceAtLeast(0L)
+        val rTs = remote.createdAtUpdatedAt.coerceAtLeast(0L)
+        return when {
+            rTs > lTs -> rVal to rTs
+            lTs > rTs -> lVal to lTs
+            lTs > 0L -> maxOf(lVal, rVal) to lTs
+            remote.updatedAt > local.updatedAt -> rVal to 0L
+            local.updatedAt > remote.updatedAt -> lVal to 0L
+            else -> maxOf(lVal, rVal) to 0L
+        }
+    }
+
     /** 忽略本地自增 id 与 exportedAt，计算稳定的业务语义指纹（同时供同步无变更快速跳过使用） */
     fun semanticSignature(p: BackupPayload): String {
         val childMap = p.children.associate { it.id to effectiveSyncId(it.syncId, childFingerprint(it)) }
@@ -823,10 +861,11 @@ object FamilySyncMerger {
             p.vaccineOptions.map { "${ck(it.childId)}|${it.optionKey}|${it.updatedAt}" }
                 .sorted().forEach { append("O:").append(it).append('\n') }
             p.diary.map {
+                val createdTsSuffix = if (it.createdAtUpdatedAt > 0L) "|CT=${it.createdAtUpdatedAt}" else ""
                 val authSuffix = if (it.authorUpdatedAt > 0L || !it.authorMemberSyncId.isNullOrBlank() || it.authorLabelSnapshot.isNotBlank()) {
                     "|A=${it.authorMemberSyncId.orEmpty()}:${it.authorLabelSnapshot}:${it.authorUpdatedAt}"
                 } else ""
-                "${ck(it.childId)}|${it.syncId}|${it.time}|${it.title}|${it.content}|${it.milestone}$authSuffix|${it.updatedAt}|${photoMap[Photo.DIARY to it.id]}"
+                "${ck(it.childId)}|${it.syncId}|${it.effectiveCreatedAt()}$createdTsSuffix|${it.title}|${it.content}|${it.milestone}$authSuffix|${it.updatedAt}|${photoMap[Photo.DIARY to it.id]}"
             }.sorted().forEach { append("D:").append(it).append('\n') }
             p.careLogs.map { "${ck(it.childId)}|${it.syncId}|${it.kind}|${it.start}|${it.end}|${it.amountMl}|${it.side}|${it.diaper}|${it.note}|${SolidFoodCodec.canonicalSignature(it.solidDetails)}|${it.updatedAt}" }
                 .sorted().forEach { append("K:").append(it).append('\n') }
@@ -872,7 +911,7 @@ object FamilySyncMerger {
                 .sorted().forEach { append("V:").append(it).append('\n') }
             p.vaccineOptions.map { "${ck(it.childId)}|${it.optionKey}|${it.updatedAt}" }
                 .sorted().forEach { append("O:").append(it).append('\n') }
-            p.diary.map { "${ck(it.childId)}|${it.syncId}|${it.time}|${it.title}|${it.content}|${it.milestone}|${it.updatedAt}|${photoMap[Photo.DIARY to it.id]}" }
+            p.diary.map { "${ck(it.childId)}|${it.syncId}|${it.effectiveCreatedAt()}|${it.title}|${it.content}|${it.milestone}|${it.updatedAt}|${photoMap[Photo.DIARY to it.id]}" }
                 .sorted().forEach { append("D:").append(it).append('\n') }
             p.careLogs.map { "${ck(it.childId)}|${it.syncId}|${it.kind}|${it.start}|${it.end}|${it.amountMl}|${it.side}|${it.diaper}|${it.note}|${SolidFoodCodec.canonicalSignature(it.solidDetails)}|${it.updatedAt}" }
                 .sorted().forEach { append("K:").append(it).append('\n') }

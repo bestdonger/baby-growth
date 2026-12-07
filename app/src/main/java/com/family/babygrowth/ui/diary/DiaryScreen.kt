@@ -1071,7 +1071,7 @@ fun DiaryScreen(
 
     // 删除日记二次确认弹窗
     deletingEntry?.let { (entry, photos) ->
-        val dateStr = Formatters.dateTimeWithSeconds(entry.time)
+        val dateStr = Formatters.dateTimeWithSeconds(entry.effectiveCreatedAt())
         val entryVideoCount = if (entry.syncId.isNotBlank()) videosByDiarySyncId[entry.syncId].orEmpty().size else 0
         val summaryParts = buildList {
             add(dateStr)
@@ -1180,7 +1180,7 @@ fun DiaryScreen(
                 editing = null
                 prefillMilestone = ""
             },
-            onSave = { entry, paths, addedPhotoPaths, removedPhotoPaths, addedVideos, removedVideoSyncIds, overrideAuthorSyncId, authorChanged ->
+            onSave = { entry, paths, addedPhotoPaths, removedPhotoPaths, addedVideos, removedVideoSyncIds, overrideAuthorSyncId, authorChanged, createdAtChanged ->
                 val ok = container.repo.saveDiary(
                     entry = entry,
                     photoPaths = paths,
@@ -1190,6 +1190,7 @@ fun DiaryScreen(
                     removedVideoSyncIds = removedVideoSyncIds,
                     overrideAuthorMemberSyncId = overrideAuthorSyncId,
                     authorExplicitlyChanged = authorChanged,
+                    createdAtExplicitlyChanged = createdAtChanged,
                 )
                 if (ok) {
                     val savedNow = buildSet {
@@ -1801,9 +1802,10 @@ private fun DiaryTimelineEntryRow(
         label = "card_highlight_progress",
     )
     val cardFontScale = LocalConfiguration.current.fontScale
-    val entryTimestampText = remember(entry.time, todayYear, zone) {
+    val entryCreatedAt = entry.effectiveCreatedAt()
+    val entryTimestampText = remember(entryCreatedAt, todayYear, zone) {
         DiaryGalleryHelper.formatTimelineCardTimestamp(
-            epochMillis = entry.time,
+            epochMillis = entryCreatedAt,
             todayYear = todayYear,
             zone = zone,
         )

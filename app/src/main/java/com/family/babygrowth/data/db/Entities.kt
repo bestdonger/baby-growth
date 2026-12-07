@@ -83,12 +83,14 @@ data class ChildVaccineOption(
 @Entity(
     tableName = "diary",
     foreignKeys = [ForeignKey(Child::class, ["id"], ["childId"], onDelete = ForeignKey.CASCADE)],
-    indices = [Index(value = ["childId", "time", "id"])],
+    indices = [Index(value = ["childId", "createdAt", "syncId", "id"])],
 )
 data class DiaryEntry(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val childId: Long,
     val time: Long,
+    val createdAt: Long = 0L,
+    val createdAtUpdatedAt: Long = 0L,
     val title: String = "",
     val content: String = "",
     val milestone: String? = null,
@@ -97,7 +99,14 @@ data class DiaryEntry(
     val authorMemberSyncId: String? = null,
     val authorLabelSnapshot: String = "",
     val authorUpdatedAt: Long = 0L,
-)
+) {
+    /**
+     * 有效创建时间（排序与展示的唯一时间源）：
+     * 允许用户主动在编辑页改日期，但任何编辑/同步/评论绝不自动修改；兼容旧数据 createdAt=0 时回退至 time。
+     * updatedAt 保留仅供云同步 LWW 冲突裁决，绝不参与排序与展示。
+     */
+    fun effectiveCreatedAt(): Long = if (createdAt > 0L) createdAt else time
+}
 
 @Serializable
 @Entity(

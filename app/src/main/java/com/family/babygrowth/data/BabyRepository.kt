@@ -588,7 +588,13 @@ class BabyRepository(
                 diary.syncId
             } else {
                 val sid = UUID.randomUUID().toString()
-                dao.upsertDiary(diary.copy(syncId = sid, updatedAt = maxOf(now, diary.updatedAt + 1L)))
+                dao.upsertDiary(
+                    diary.copy(
+                        syncId = sid,
+                        createdAt = diary.effectiveCreatedAt(),
+                        updatedAt = maxOf(now, diary.updatedAt + 1L),
+                    )
+                )
                 sid
             }
             val diaryTomb = dao.tombstone(SyncTombstone.DIARY, ensuredDiarySyncId)
@@ -661,6 +667,7 @@ class BabyRepository(
         removedVideoSyncIds: Set<String> = emptySet(),
         overrideAuthorMemberSyncId: String? = null,
         authorExplicitlyChanged: Boolean = false,
+        createdAtExplicitlyChanged: Boolean = false,
     ): Boolean {
         val now = System.currentTimeMillis()
         val isEdit = entry.id != 0L
@@ -701,7 +708,19 @@ class BabyRepository(
                     existing?.authorUpdatedAt ?: 0L,
                 )
             }
+            val (resolvedCreatedAt, resolvedCreatedAtUpdatedAt) = resolveDiaryCreatedAtOnSave(
+                isEdit = isEdit,
+                submittedCreatedAt = entry.createdAt,
+                submittedTime = entry.time,
+                existingCreatedAt = existing?.effectiveCreatedAt(),
+                existingCreatedAtUpdatedAt = existing?.createdAtUpdatedAt ?: 0L,
+                createdAtExplicitlyChanged = createdAtExplicitlyChanged,
+                now = now,
+            )
             val stamped = entry.copy(
+                time = resolvedCreatedAt,
+                createdAt = resolvedCreatedAt,
+                createdAtUpdatedAt = resolvedCreatedAtUpdatedAt,
                 syncId = newSyncId(targetSyncId),
                 updatedAt = maxOf(now, (existing?.updatedAt ?: 0L) + 1L),
                 authorMemberSyncId = authorSid,
@@ -1386,6 +1405,7 @@ class BabyRepository(
                     DiaryEntry(
                         childId = childId,
                         time = diaryTime,
+                        createdAt = diaryTime,
                         title = if (isFirstTooth) "长出第一颗小乳牙啦" else "又长出一颗新乳牙（${def.shortName}）",
                         content = diaryContent,
                         milestone = if (isFirstTooth) "第一颗乳牙" else "萌出新乳牙",
@@ -1577,6 +1597,31 @@ class BabyRepository(
                 if (p.isNotBlank() && p !in removedPhotoPaths) result.add(p)
             }
             return result.toList()
+        }
+
+        /**
+         * 解析日记保存时的 (createdAt, createdAtUpdatedAt)：
+         * - 新建日记：采用提交的正值时间（兜底 now），createdAtUpdatedAt = 0；
+         * - 编辑日记且未主动改日期：始终以事务内数据库最新 createdAt 与 createdAtUpdatedAt 为准，
+         *   避免编辑正文期间并发同步过来的日期修改被旧编辑器快照覆写；
+         * - 编辑日记且用户主动改日期：采纳新 createdAt 并推进 createdAtUpdatedAt（用于双机字段级 LWW 合并）。
+         */
+        fun resolveDiaryCreatedAtOnSave(
+            isEdit: Boolean,
+            submittedCreatedAt: Long,
+            submittedTime: Long,
+            existingCreatedAt: Long?,
+            existingCreatedAtUpdatedAt: Long,
+            createdAtExplicitlyChanged: Boolean,
+            now: Long,
+        ): Pair<Long, Long> {
+            val submitted = submittedCreatedAt.takeIf { it > 0L } ?: submittedTime.takeIf { it > 0L }
+            return when {
+                !isEdit -> (submitted ?: now) to 0L
+                createdAtExplicitlyChanged -> (submitted ?: existingCreatedAt ?: now) to maxOf(now, existingCreatedAtUpdatedAt + 1L)
+                existingCreatedAt != null -> existingCreatedAt to existingCreatedAtUpdatedAt
+                else -> (submitted ?: now) to existingCreatedAtUpdatedAt
+            }
         }
     }
 }

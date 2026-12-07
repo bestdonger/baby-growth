@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDefaults
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -35,6 +36,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -290,17 +292,32 @@ fun AppDatePickerDialog(
     initialDate: LocalDate,
     onDismiss: () -> Unit,
     onConfirm: (LocalDate) -> Unit,
+    minDate: LocalDate? = null,
 ) {
-    val initialMillis = initialDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
-    val state = rememberDatePickerState(initialSelectedDateMillis = initialMillis)
+    val safeInitialDate = if (minDate != null && initialDate.isBefore(minDate)) minDate else initialDate
+    val initialMillis = safeInitialDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+    val minUtcMillis = minDate?.atStartOfDay(ZoneOffset.UTC)?.toInstant()?.toEpochMilli()
+    val selectableDates = if (minDate != null && minUtcMillis != null) {
+        object : SelectableDates {
+            override fun isSelectableDate(utcTimeMillis: Long): Boolean = utcTimeMillis >= minUtcMillis
+            override fun isSelectableYear(year: Int): Boolean = year >= minDate.year
+        }
+    } else {
+        DatePickerDefaults.AllDates
+    }
+    val state = rememberDatePickerState(
+        initialSelectedDateMillis = initialMillis,
+        selectableDates = selectableDates,
+    )
     DatePickerDialog(
         onDismissRequest = onDismiss,
         confirmButton = {
             TextButton(onClick = {
                 val selected = state.selectedDateMillis?.let {
                     Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate()
-                } ?: initialDate
-                onConfirm(selected)
+                } ?: safeInitialDate
+                val clamped = if (minDate != null && selected.isBefore(minDate)) minDate else selected
+                onConfirm(clamped)
             }) { Text("确定") }
         },
         dismissButton = {

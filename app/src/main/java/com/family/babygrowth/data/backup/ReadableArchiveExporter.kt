@@ -5,6 +5,7 @@ import com.family.babygrowth.data.Formatters
 import com.family.babygrowth.data.PhotoStore
 import com.family.babygrowth.data.SolidReaction
 import com.family.babygrowth.data.ToothCatalog
+import com.family.babygrowth.data.db.DiaryEntry
 import com.family.babygrowth.data.db.MedicalRecord
 import com.family.babygrowth.data.db.Photo
 import com.family.babygrowth.data.vaccine.VaccineCatalog
@@ -67,7 +68,7 @@ object ReadableArchiveExporter {
         val vaccineNameById = vaccineCatalog?.vaccines?.associate { it.id to it.name }.orEmpty()
 
         val diaryDateById = payload.diary.associate { entry ->
-            entry.id to Instant.ofEpochMilli(entry.time).atZone(zoneId).toLocalDate()
+            entry.id to Instant.ofEpochMilli(entry.effectiveCreatedAt()).atZone(zoneId).toLocalDate()
         }
         val medicalDateById = payload.medical.associate { rec ->
             rec.id to LocalDate.ofEpochDay(rec.day)
@@ -140,7 +141,7 @@ object ReadableArchiveExporter {
 
         val diaryDateBySyncId = payload.diary
             .filter { it.syncId.isNotBlank() }
-            .associate { entry -> entry.syncId to Instant.ofEpochMilli(entry.time).atZone(zoneId).toLocalDate() }
+            .associate { entry -> entry.syncId to Instant.ofEpochMilli(entry.effectiveCreatedAt()).atZone(zoneId).toLocalDate() }
         payload.diaryVideos.sortedWith(compareBy({ it.diarySyncId }, { it.sort }, { it.id })).forEach { vid ->
             cancellationCheck()
             val ownerDate = diaryDateBySyncId[vid.diarySyncId]
@@ -346,9 +347,11 @@ object ReadableArchiveExporter {
         w.newLine()
         val membersBySyncId = payload.familyMembers.associateBy { it.syncId }
         val videosByDiarySyncId = payload.diaryVideos.groupBy { it.diarySyncId }
-        payload.diary.sortedBy { it.time }.forEach { entry ->
-            cancellationCheck()
-            val timeText = com.family.babygrowth.data.Formatters.dateTimeWithSeconds(entry.time, zoneId)
+        payload.diary
+            .sortedWith(compareBy<DiaryEntry>({ it.effectiveCreatedAt() }, { it.syncId }, { it.id }))
+            .forEach { entry ->
+                cancellationCheck()
+                val timeText = com.family.babygrowth.data.Formatters.dateTimeWithSeconds(entry.effectiveCreatedAt(), zoneId)
             val authorName = com.family.babygrowth.data.FamilyRole.resolveDisplayName(
                 member = entry.authorMemberSyncId?.let { membersBySyncId[it] },
                 snapshotLabel = entry.authorLabelSnapshot,

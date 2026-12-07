@@ -95,7 +95,7 @@ object YearbookMonthSlotPicker {
 
         val entriesWithDate = diaryWithPhotos.mapNotNull { (entry, photos) ->
             val firstPhoto = photos.sortedBy { it.sort }.firstOrNull()?.path ?: return@mapNotNull null
-            val date = Instant.ofEpochMilli(entry.time).atZone(zoneId).toLocalDate()
+            val date = Instant.ofEpochMilli(entry.effectiveCreatedAt()).atZone(zoneId).toLocalDate()
             Triple(date, entry, firstPhoto)
         }
 
@@ -110,7 +110,9 @@ object YearbookMonthSlotPicker {
                 .filter { (d, _, _) -> !d.isBefore(start) && d.isBefore(endExclusive) }
                 .sortedWith(
                     compareByDescending<Triple<LocalDate, DiaryEntry, String>> { !it.second.milestone.isNullOrBlank() }
-                        .thenBy { it.second.time }
+                        .thenBy { it.second.effectiveCreatedAt() }
+                        .thenBy { it.second.syncId }
+                        .thenBy { it.second.id }
                 )
             val chosen = inMonth.firstOrNull()
             YearbookMonthSlot(

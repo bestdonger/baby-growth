@@ -242,7 +242,8 @@ internal fun DiaryDetailAndCommentSheet(
     val commentFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
 
-    val entryDate = Instant.ofEpochMilli(entry.time).atZone(ZoneId.systemDefault()).toLocalDate()
+    val entryCreatedAt = entry.effectiveCreatedAt()
+    val entryDate = Instant.ofEpochMilli(entryCreatedAt).atZone(ZoneId.systemDefault()).toLocalDate()
     val authorMember = entry.authorMemberSyncId?.let(membersBySyncId::get)
     val authorName = FamilyRole.resolveDisplayName(authorMember, entry.authorLabelSnapshot)
     val commentsBySyncId = remember(comments) { comments.associateBy { it.syncId } }
@@ -353,7 +354,7 @@ internal fun DiaryDetailAndCommentSheet(
                     }
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = if (authorName.isNotBlank()) authorName else Formatters.dateTimeWithSeconds(entry.time),
+                            text = if (authorName.isNotBlank()) authorName else Formatters.dateTimeWithSeconds(entryCreatedAt),
                             style = if (authorName.isNotBlank()) {
                                 MaterialTheme.typography.titleMedium
                             } else {
@@ -365,7 +366,7 @@ internal fun DiaryDetailAndCommentSheet(
                         )
                         Text(
                             text = if (authorName.isNotBlank()) {
-                                "${Formatters.dateTimeWithSeconds(entry.time)} · ${Formatters.ageText(child.birthDay, entryDate)}"
+                                "${Formatters.dateTimeWithSeconds(entryCreatedAt)} · ${Formatters.ageText(child.birthDay, entryDate)}"
                             } else {
                                 Formatters.ageText(child.birthDay, entryDate)
                             },

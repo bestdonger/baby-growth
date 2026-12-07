@@ -581,7 +581,7 @@ object DevelopmentalMilestoneCatalog {
                 if (NEGATION_PREFIXES.any { raw.contains(it) }) return@filter false
                 raw == tagLower || raw.contains(tagLower) || keywords.any { raw.contains(it) }
             }
-            .minByOrNull { it.time }
+            .minWithOrNull(compareBy<DiaryEntry>({ it.effectiveCreatedAt() }, { it.syncId }, { it.id }))
     }
 
     fun formatAchievedAge(

@@ -171,6 +171,16 @@ val MIGRATION_7_8 = object : Migration(7, 8) {
     }
 }
 
+val MIGRATION_8_9 = object : Migration(8, 9) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `diary` ADD COLUMN `createdAt` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE `diary` ADD COLUMN `createdAtUpdatedAt` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("UPDATE `diary` SET `createdAt` = `time` WHERE `createdAt` <= 0")
+        db.execSQL("DROP INDEX IF EXISTS `index_diary_childId_time_id`")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_diary_childId_createdAt_syncId_id` ON `diary` (`childId`, `createdAt`, `syncId`, `id`)")
+    }
+}
+
 class BabyTypeConverters {
     @TypeConverter
     fun fromSolidDetails(value: SolidDetails?): String? = SolidFoodCodec.encodeToJson(value)
@@ -192,7 +202,7 @@ class BabyTypeConverters {
         CheckupQuestionEntity::class, DiaryVideo::class, FamilyMember::class, DiaryComment::class,
         Photo::class, SyncTombstone::class,
     ],
-    version = 8,
+    version = 9,
     exportSchema = true,
 )
 @TypeConverters(BabyTypeConverters::class)
@@ -294,11 +304,11 @@ interface BabyDao {
     @Delete
     suspend fun removeOption(o: ChildVaccineOption)
 
-    // ---- 日记 ----
-    @Query("SELECT * FROM diary WHERE childId = :childId ORDER BY time DESC, id DESC")
+    // ---- 日记（严格按 createdAt 倒序排列，跨设备以 syncId 稳态兜底，绝不看 updatedAt） ----
+    @Query("SELECT * FROM diary WHERE childId = :childId ORDER BY createdAt DESC, syncId DESC, id DESC")
     fun diary(childId: Long): Flow<List<DiaryEntry>>
 
-    @Query("SELECT * FROM diary WHERE childId = :childId ORDER BY time DESC, id DESC LIMIT 1")
+    @Query("SELECT * FROM diary WHERE childId = :childId ORDER BY createdAt DESC, syncId DESC, id DESC LIMIT 1")
     fun latestDiaryOfChild(childId: Long): Flow<DiaryEntry?>
 
     @Query("SELECT * FROM diary WHERE id = :id")

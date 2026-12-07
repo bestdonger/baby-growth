@@ -737,8 +737,9 @@ private fun MilestoneTimelineRow(
                             }
                         }
                         achievedEntry != null -> {
-                            val compactAge = remember(childBirthDay, achievedEntry.time) {
-                                DevelopmentalMilestoneCatalog.formatCompactAchievedAge(childBirthDay, achievedEntry.time)
+                            val achievedCreatedAt = achievedEntry.effectiveCreatedAt()
+                            val compactAge = remember(childBirthDay, achievedCreatedAt) {
+                                DevelopmentalMilestoneCatalog.formatCompactAchievedAge(childBirthDay, achievedCreatedAt)
                             }
                             Surface(
                                 onClick = { onOpenAchieved(achievedEntry) },

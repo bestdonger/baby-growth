@@ -237,11 +237,11 @@ internal fun DiaryEditorSheet(
     savedMediaLoaded: Boolean = true,
     onCleanupDraftPhotos: (List<String>) -> Unit,
     onDismiss: () -> Unit,
-    onSave: suspend (DiaryEntry, List<String>, List<String>, Set<String>, List<DiaryVideo>, Set<String>, String?, Boolean) -> Boolean,
+    onSave: suspend (DiaryEntry, List<String>, List<String>, Set<String>, List<DiaryVideo>, Set<String>, String?, Boolean, Boolean) -> Boolean,
     onSaveSucceeded: () -> Unit,
 ) {
     val initialDate = remember(initial) {
-        initial?.first?.time?.let {
+        initial?.first?.effectiveCreatedAt()?.let {
             Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate()
         } ?: LocalDate.now()
     }
@@ -625,13 +625,16 @@ internal fun DiaryEditorSheet(
         isSaving = true
         saveError = null
         val draftSnapshot = draftAdded.toList()
+        val dateExplicitlyChanged = initial != null && date != initialDate
+        val resolvedCreatedAt = Formatters.resolveDiaryTimeMillis(
+            originalTimeMillis = initial?.first?.effectiveCreatedAt(),
+            selectedDate = date,
+        )
         val entry = DiaryEntry(
             id = initial?.first?.id ?: 0,
             childId = childId,
-            time = Formatters.resolveDiaryTimeMillis(
-                originalTimeMillis = initial?.first?.time,
-                selectedDate = date,
-            ),
+            time = resolvedCreatedAt,
+            createdAt = resolvedCreatedAt,
             title = title.trim(),
             content = content.trim(),
             milestone = milestone.trim().ifEmpty { null },
@@ -663,6 +666,7 @@ internal fun DiaryEditorSheet(
                         removedVideoSyncIdsSnapshot,
                         selectedAuthorSyncId,
                         authorExplicitlyChanged,
+                        dateExplicitlyChanged,
                     )
                 }.getOrDefault(false)
                 if (saved && committedSourcesSnapshot.isNotEmpty()) {
@@ -813,8 +817,9 @@ internal fun DiaryEditorSheet(
                                             modifier = Modifier.alignByBaseline(),
                                         )
                                     }
-                                    val editorPreviewTimeStr = remember(initial?.first?.time, date) {
-                                        initial?.first?.time?.let { origMs ->
+                                    val initialCreatedAt = initial?.first?.effectiveCreatedAt()
+                                    val editorPreviewTimeStr = remember(initialCreatedAt, date) {
+                                        initialCreatedAt?.let { origMs ->
                                             val previewMs = Formatters.resolveDiaryTimeMillis(origMs, date)
                                             Formatters.timeWithSeconds(previewMs)
                                         }
@@ -1393,6 +1398,7 @@ internal fun DiaryEditorSheet(
     if (showDatePicker) {
         AppDatePickerDialog(
             initialDate = date,
+            minDate = LocalDate.of(1970, 1, 2),
             onDismiss = { showDatePicker = false },
             onConfirm = { picked ->
                 date = picked

@@ -169,7 +169,7 @@ object DiaryGalleryHelper {
 
         val byMonth = LinkedHashMap<YearMonth, MutableList<DatedEntry>>()
         for ((entry, photos) in entries) {
-            val date = Instant.ofEpochMilli(entry.time).atZone(zone).toLocalDate()
+            val date = Instant.ofEpochMilli(entry.effectiveCreatedAt()).atZone(zone).toLocalDate()
             val ym = YearMonth.from(date)
             val videoCount = if (entry.syncId.isNotBlank()) videosByDiarySyncId[entry.syncId].orEmpty().size else 0
             byMonth.getOrPut(ym) { mutableListOf() }.add(
@@ -317,7 +317,7 @@ object DiaryGalleryHelper {
         birthDayEpoch: Long,
         zone: ZoneId = ZoneId.systemDefault(),
     ): String = buildString {
-        append(Formatters.dateTimeWithSeconds(entry.time, zone))
+        append(Formatters.dateTimeWithSeconds(entry.effectiveCreatedAt(), zone))
             .append(" · ")
             .append(Formatters.ageText(birthDayEpoch, date))
         if (!entry.milestone.isNullOrBlank()) {
@@ -335,7 +335,7 @@ object DiaryGalleryHelper {
         videos: List<DiaryVideo> = emptyList(),
     ): List<DiaryGalleryPhoto> {
         if (photos.isEmpty() && videos.isEmpty()) return emptyList()
-        val date = Instant.ofEpochMilli(entry.time).atZone(zone).toLocalDate()
+        val date = Instant.ofEpochMilli(entry.effectiveCreatedAt()).atZone(zone).toLocalDate()
         val monthKey = "${date.year}年${date.monthValue}月"
         val caption = buildCaption(entry, date, birthDayEpoch, zone)
         val seenCount = mutableMapOf<String, Int>()
@@ -544,7 +544,7 @@ object DiarySearchHelper {
             .filter { it.isNotEmpty() }
         if (tokens.isEmpty()) return entries
         return entries.filter { (entry, _) ->
-            val date = Instant.ofEpochMilli(entry.time).atZone(zone).toLocalDate()
+            val date = Instant.ofEpochMilli(entry.effectiveCreatedAt()).atZone(zone).toLocalDate()
             val authorName = FamilyRole.resolveDisplayName(
                 member = entry.authorMemberSyncId?.let { membersBySyncId[it] },
                 snapshotLabel = entry.authorLabelSnapshot,
@@ -600,12 +600,16 @@ object DiaryMemoryHelper {
         val results = mutableListOf<DiaryMemoryItem>()
         val seenIds = HashSet<Long>()
         for ((entry, photos) in entries) {
-            val date = Instant.ofEpochMilli(entry.time).atZone(zone).toLocalDate()
+            val date = Instant.ofEpochMilli(entry.effectiveCreatedAt()).atZone(zone).toLocalDate()
             val label = labelByDate[date] ?: continue
             if (seenIds.add(entry.id)) {
                 results.add(DiaryMemoryItem(label = label, entry = entry, photos = photos, date = date))
             }
         }
-        return results.sortedByDescending { it.entry.time }
+        return results.sortedWith(
+            compareByDescending<DiaryMemoryItem> { it.entry.effectiveCreatedAt() }
+                .thenByDescending { it.entry.syncId }
+                .thenByDescending { it.entry.id },
+        )
     }
 }
