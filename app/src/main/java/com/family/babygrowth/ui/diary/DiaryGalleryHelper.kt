@@ -100,19 +100,10 @@ sealed interface DiaryTimelineRow {
         val isLastInMonth: Boolean,
         val isLastOverall: Boolean,
         val dayHasMilestone: Boolean,
-        val dayEntryCount: Int = 1,
-        val dayFirstRowIndex: Int = 0,
     ) : DiaryTimelineRow {
         override val key: String = "entry_${entry.id}"
     }
 }
-
-data class StickyTimelineDate(
-    val date: LocalDate,
-    val dayHasMilestone: Boolean,
-    val dayEntryCount: Int,
-    val dayFirstRowIndex: Int,
-)
 
 data class DiaryTimelineLayout(
     val rows: List<DiaryTimelineRow>,
@@ -221,8 +212,6 @@ object DiaryGalleryHelper {
             dayGroups.forEachIndexed { dayIdx, (dayDate, dayEntries) ->
                 val dayHasMilestone = dayEntries.any { !it.entry.milestone.isNullOrBlank() }
                 val isLastDayInMonth = dayIdx == dayGroups.lastIndex
-                val dayFirstRowIndex = rows.size
-                val dayEntryCount = dayEntries.size
                 dayEntries.forEachIndexed { inDayIdx, dated ->
                     val isFirstInMonth = monthEntryCursor == 0
                     val isLastInMonth = monthEntryCursor == monthEntryTotal - 1
@@ -238,8 +227,6 @@ object DiaryGalleryHelper {
                             isLastInMonth = isLastInMonth,
                             isLastOverall = isLastMonth && isLastDayInMonth && inDayIdx == dayEntries.lastIndex,
                             dayHasMilestone = dayHasMilestone,
-                            dayEntryCount = dayEntryCount,
-                            dayFirstRowIndex = dayFirstRowIndex,
                         ),
                     )
                     entryIdToRowIndex[dated.entry.id] = rowIdx
@@ -275,31 +262,26 @@ object DiaryGalleryHelper {
     }
 
     /**
-     * 计算当前视口是否应展示顶部吸顶日期栏（O(1)）：
-     * - 位于回忆卡/里程碑引导卡或月龄章节头时隐藏，避免视觉堆叠；
-     * - 位于当天第一条且日期头仍在视口内时隐藏，避免与下方日期头重复；
-     * - 滚过当天日期头（长卡片中途或同日第 2+ 条）时返回当前日期信息，支持点击回到当天首条。
+     * 格式化时间轴卡片右上角时间标签：
+     * - 同日第 1 条（紧贴大号日期头下方）：仅展示 `HH:mm:ss`，避免与日期头重复；
+     * - 同日第 2 条及以后：补轻量日期（同年 `12月7日 09:12:04`，跨年 `2025-12-07 09:12:04`），
+     *   下滑浏览长日列表或单卡截屏分享都能一眼看清发布日期。
      */
-    fun resolveStickyTimelineDate(
-        layout: DiaryTimelineLayout,
-        headerOffset: Int,
-        firstVisibleItemIndex: Int,
-        firstVisibleItemScrollOffsetPx: Int,
-        dayHeaderThresholdPx: Int,
-    ): StickyTimelineDate? {
-        if (layout.rows.isEmpty()) return null
-        val rowIdx = firstVisibleItemIndex - headerOffset.coerceAtLeast(0)
-        if (rowIdx < 0) return null
-        val row = layout.rows.getOrNull(rowIdx) as? DiaryTimelineRow.EntryItem ?: return null
-        val dayHeaderScrolledOff = !row.isFirstInDay ||
-            firstVisibleItemScrollOffsetPx >= dayHeaderThresholdPx.coerceAtLeast(1)
-        if (!dayHeaderScrolledOff) return null
-        return StickyTimelineDate(
-            date = row.dayDate,
-            dayHasMilestone = row.dayHasMilestone,
-            dayEntryCount = row.dayEntryCount,
-            dayFirstRowIndex = row.dayFirstRowIndex,
-        )
+    fun formatTimelineCardTimestamp(
+        epochMillis: Long,
+        isFirstInDay: Boolean,
+        todayYear: Int,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): String {
+        val timePart = Formatters.timeWithSeconds(epochMillis, zone)
+        if (isFirstInDay) return timePart
+        val date = Instant.ofEpochMilli(epochMillis).atZone(zone).toLocalDate()
+        val datePrefix = if (date.year != todayYear) {
+            Formatters.date(date)
+        } else {
+            "${date.monthValue}月${date.dayOfMonth}日"
+        }
+        return "$datePrefix $timePart"
     }
 
     /** 格式化成长手记页头日期附注（星期 + 当天月龄，补录出生当天显示「出生当天」而非「今天出生」） */

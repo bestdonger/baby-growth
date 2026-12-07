@@ -24,8 +24,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -158,8 +156,6 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.boundsInWindow
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -923,30 +919,6 @@ fun DiaryScreen(
                         val showMilestoneGuideCard = isMilestoneTab && searchQuery.isBlank()
                         val activeTimeline = if (isMilestoneTab) milestoneTimelineLayout else diaryTimelineLayout
                         val activeListState = if (isMilestoneTab) milestoneListState else diaryListState
-                        val headerOffset = if ((!isMilestoneTab && showMemoriesCard) || showMilestoneGuideCard) 1 else 0
-                        val dayHeaderThresholdPx = with(diaryDensity) {
-                            (26f * diaryCfg.fontScale.coerceIn(1f, 2f)).dp.roundToPx()
-                        }
-                        val stickyDate by remember(activeTimeline, activeListState, headerOffset, dayHeaderThresholdPx) {
-                            derivedStateOf {
-                                DiaryGalleryHelper.resolveStickyTimelineDate(
-                                    layout = activeTimeline,
-                                    headerOffset = headerOffset,
-                                    firstVisibleItemIndex = activeListState.firstVisibleItemIndex,
-                                    firstVisibleItemScrollOffsetPx = activeListState.firstVisibleItemScrollOffset,
-                                    dayHeaderThresholdPx = dayHeaderThresholdPx,
-                                )
-                            }
-                        }
-                        var lastStickyDate by remember(child.id, isMilestoneTab) { mutableStateOf<StickyTimelineDate?>(null) }
-                        LaunchedEffect(stickyDate, activeTimeline.rows.isEmpty()) {
-                            if (stickyDate != null) {
-                                lastStickyDate = stickyDate
-                            } else if (activeTimeline.rows.isEmpty()) {
-                                lastStickyDate = null
-                            }
-                        }
-                Box(modifier = Modifier.fillMaxSize()) {
                 LazyColumn(
                     state = activeListState,
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 24.dp + dockPadding),
@@ -1018,6 +990,8 @@ fun DiaryScreen(
                                     DiaryTimelineEntryRow(
                                         child = child,
                                         item = row,
+                                        todayYear = today.year,
+                                        zone = zone,
                                         galleryItems = entryGallery,
                                         comments = entryComments,
                                         membersBySyncId = membersBySyncId,
@@ -1057,38 +1031,6 @@ fun DiaryScreen(
                             }
                         }
                     }
-                }
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = stickyDate != null,
-                    enter = fadeIn(tween(150)) + slideInVertically(tween(150)) { -it / 2 },
-                    exit = fadeOut(tween(130)) + slideOutVertically(tween(130)) { -it / 2 },
-                    modifier = Modifier.align(Alignment.TopCenter),
-                ) {
-                    val displayedSticky = stickyDate ?: lastStickyDate
-                    if (displayedSticky != null) {
-                        StickyTimelineDateBar(
-                            sticky = displayedSticky,
-                            childBirthDay = child.birthDay,
-                            todayYear = today.year,
-                            enabled = stickyDate != null,
-                            onJumpToDayStart = {
-                                val liveSticky = stickyDate ?: return@StickyTimelineDateBar
-                                scrollToTopJob?.cancel()
-                                val targetLazyIdx = (liveSticky.dayFirstRowIndex + headerOffset).coerceAtLeast(0)
-                                scrollToTopJob = scope.launch {
-                                    activeListState.animateScrollToItem(index = targetLazyIdx, scrollOffset = 0)
-                                }
-                            },
-                            onBottomWindowYChanged = { bottomY ->
-                                if (isMilestoneTab) {
-                                    anchorRegistry.milestoneTopOcclusionWindowY = bottomY
-                                } else {
-                                    anchorRegistry.diaryTopOcclusionWindowY = bottomY
-                                }
-                            },
-                        )
-                    }
-                }
                 }
                     }
                 }
@@ -1751,158 +1693,6 @@ private fun EditorialDiaryTabs(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun StickyTimelineDateBar(
-    sticky: StickyTimelineDate,
-    childBirthDay: Long,
-    todayYear: Int,
-    enabled: Boolean,
-    onJumpToDayStart: () -> Unit,
-    onBottomWindowYChanged: (Float) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val cs = MaterialTheme.colorScheme
-    val sem = AppTheme.colors
-    val primaryColor = cs.primary
-    val bgColor = cs.background
-    val (weekdayLabel, ageLabel) = remember(sticky.date, childBirthDay) {
-        DiaryGalleryHelper.formatEditorDateHeader(sticky.date, childBirthDay)
-    }
-    val dateText = if (sticky.date.year != todayYear) {
-        "${sticky.date.year}年${sticky.date.monthValue}月${sticky.date.dayOfMonth}日"
-    } else {
-        "${sticky.date.monthValue}月${sticky.date.dayOfMonth}日"
-    }
-    val accessibleDesc = buildString {
-        append(dateText).append("，").append(weekdayLabel).append("，").append(ageLabel)
-        if (sticky.dayEntryCount > 1) append("，当天共").append(sticky.dayEntryCount).append("篇")
-        append("，点击回到当天第一条")
-    }
-
-    DisposableEffect(Unit) {
-        onDispose { onBottomWindowYChanged(0f) }
-    }
-
-    Surface(
-        onClick = onJumpToDayStart,
-        enabled = enabled,
-        color = cs.background.copy(alpha = if (sem.isDark) 0.94f else 0.95f),
-        shadowElevation = if (sem.isDark) 3.dp else 1.5.dp,
-        modifier = modifier
-            .fillMaxWidth()
-            .onGloballyPositioned { coords ->
-                if (coords.isAttached) {
-                    onBottomWindowYChanged(coords.boundsInWindow().bottom)
-                }
-            }
-            .semantics(mergeDescendants = true) {
-                contentDescription = accessibleDesc
-            },
-    ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 38.dp)
-                    .padding(horizontal = 16.dp, vertical = 7.dp),
-            ) {
-                // 节点水平中线与下方时间轴 1.5dp 轨线（x = 7.dp）严格垂直对齐
-                Box(
-                    modifier = Modifier
-                        .size(14.dp)
-                        .drawBehind {
-                            val center = Offset(size.width / 2f, size.height / 2f)
-                            if (sticky.dayHasMilestone) {
-                                drawCircle(
-                                    color = primaryColor.copy(alpha = if (sem.isDark) 0.24f else 0.16f),
-                                    radius = 7.dp.toPx(),
-                                    center = center,
-                                )
-                                drawCircle(
-                                    color = primaryColor,
-                                    radius = 4.2.dp.toPx(),
-                                    center = center,
-                                )
-                            } else {
-                                drawCircle(
-                                    color = bgColor,
-                                    radius = 3.8.dp.toPx(),
-                                    center = center,
-                                )
-                                drawCircle(
-                                    color = primaryColor.copy(alpha = 0.82f),
-                                    radius = 3.8.dp.toPx(),
-                                    center = center,
-                                    style = Stroke(width = 2.dp.toPx()),
-                                )
-                            }
-                        },
-                )
-                Spacer(Modifier.width(10.dp))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text(
-                        text = dateText,
-                        style = MaterialTheme.typography.titleSmall.copy(
-                            fontSize = 14.sp,
-                            lineHeight = 18.sp,
-                            fontFeatureSettings = "tnum",
-                            platformStyle = PlatformTextStyle(includeFontPadding = false),
-                        ),
-                        fontWeight = FontWeight.Bold,
-                        color = cs.onBackground,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.alignByBaseline(),
-                    )
-                    Text(
-                        text = "$weekdayLabel · $ageLabel",
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontSize = 12.sp,
-                            lineHeight = 16.sp,
-                            platformStyle = PlatformTextStyle(includeFontPadding = false),
-                        ),
-                        color = cs.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.alignByBaseline(),
-                    )
-                }
-                if (sticky.dayEntryCount > 1) {
-                    Spacer(Modifier.width(8.dp))
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = sem.brandContainer,
-                    ) {
-                        Text(
-                            text = "当天 ${sticky.dayEntryCount} 篇",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 11.sp,
-                                fontFeatureSettings = "tnum",
-                                platformStyle = PlatformTextStyle(includeFontPadding = false),
-                            ),
-                            fontWeight = FontWeight.SemiBold,
-                            color = sem.brandText,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
-                    }
-                }
-            }
-            HorizontalDivider(
-                thickness = 0.6.dp,
-                color = cs.outlineVariant.copy(alpha = 0.50f),
-            )
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
 private fun DiaryMonthChapterHeader(
     chapter: DiaryTimelineRow.MonthChapter,
     modifier: Modifier = Modifier,
@@ -1978,6 +1768,8 @@ private fun DiaryMonthChapterHeader(
 private fun DiaryTimelineEntryRow(
     child: Child,
     item: DiaryTimelineRow.EntryItem,
+    todayYear: Int,
+    zone: ZoneId,
     galleryItems: List<DiaryGalleryPhoto>,
     comments: List<DiaryComment>,
     membersBySyncId: Map<String, FamilyMember>,
@@ -2008,7 +1800,15 @@ private fun DiaryTimelineEntryRow(
         animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
         label = "card_highlight_progress",
     )
-    val entryTimeSeconds = remember(entry.time) { Formatters.timeWithSeconds(entry.time) }
+    val cardFontScale = LocalConfiguration.current.fontScale
+    val entryTimestampText = remember(entry.time, item.isFirstInDay, todayYear, zone) {
+        DiaryGalleryHelper.formatTimelineCardTimestamp(
+            epochMillis = entry.time,
+            isFirstInDay = item.isFirstInDay,
+            todayYear = todayYear,
+            zone = zone,
+        )
+    }
     val cs = MaterialTheme.colorScheme
     val sem = AppTheme.colors
     val railColor = cs.outlineVariant.copy(alpha = if (sem.isDark) 0.52f else 0.72f)
@@ -2202,6 +2002,8 @@ private fun DiaryTimelineEntryRow(
                 borderWidth = cardBorderWidth,
                 accentWash = if (isMilestone) sem.brandContainer else null,
             ) {
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val stackFollowupTimestamp = !item.isFirstInDay && (cardFontScale >= 1.35f || maxWidth < 250.dp)
                 Column(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
@@ -2222,7 +2024,7 @@ private fun DiaryTimelineEntryRow(
                         .padding(13.dp),
                 ) {
                     if (isMilestone) {
-                        // 里程碑顶部：印章徽章 + 精确时分秒 + 更多菜单
+                        // 里程碑顶部：印章徽章 + 时间（同日第 2 条起补轻量日期）+ 更多菜单
                         Row(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
@@ -2239,16 +2041,18 @@ private fun DiaryTimelineEntryRow(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                Text(
-                                    text = entryTimeSeconds,
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFeatureSettings = "tnum",
-                                        platformStyle = PlatformTextStyle(includeFontPadding = false),
-                                    ),
-                                    color = cs.onSurfaceVariant,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
+                                if (!stackFollowupTimestamp) {
+                                    Text(
+                                        text = entryTimestampText,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFeatureSettings = "tnum",
+                                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                        ),
+                                        color = cs.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
                                 DiaryEntryMoreMenu(
                                     expanded = menuExpanded,
                                     onExpandedChange = { menuExpanded = it },
@@ -2258,7 +2062,7 @@ private fun DiaryTimelineEntryRow(
                             }
                         }
                     } else {
-                        // 普通手记顶部：发布人小头像 + 姓名 | 精确 HH:mm:ss + 更多菜单
+                        // 普通手记顶部：发布人小头像 + 姓名 | 时间（同日第 2 条起补轻量日期）+ 更多菜单
                         Row(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
@@ -2297,16 +2101,18 @@ private fun DiaryTimelineEntryRow(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                Text(
-                                    text = entryTimeSeconds,
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFeatureSettings = "tnum",
-                                        platformStyle = PlatformTextStyle(includeFontPadding = false),
-                                    ),
-                                    color = cs.onSurfaceVariant,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
+                                if (!stackFollowupTimestamp) {
+                                    Text(
+                                        text = entryTimestampText,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFeatureSettings = "tnum",
+                                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                        ),
+                                        color = cs.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
                                 DiaryEntryMoreMenu(
                                     expanded = menuExpanded,
                                     onExpandedChange = { menuExpanded = it },
@@ -2315,6 +2121,20 @@ private fun DiaryTimelineEntryRow(
                                 )
                             }
                         }
+                    }
+                    if (stackFollowupTimestamp) {
+                        Text(
+                            text = entryTimestampText,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFeatureSettings = "tnum",
+                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            ),
+                            color = cs.onSurfaceVariant,
+                            maxLines = 2,
+                            softWrap = true,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
 
                     // 宽幅自适应杂志拼图（与卡片 18dp 外圆角同心呼应）
@@ -2345,6 +2165,7 @@ private fun DiaryTimelineEntryRow(
                         photoStore = photoStore,
                         onCommentClick = onCommentClick,
                     )
+                }
                 }
             }
         }
