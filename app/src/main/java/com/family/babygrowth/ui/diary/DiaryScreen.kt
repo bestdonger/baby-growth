@@ -64,7 +64,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -151,6 +150,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -985,10 +985,6 @@ fun DiaryScreen(
                                         DiaryGalleryHelper.buildEntryGallery(entry, photos, child.birthDay, videos = entryVideos)
                                     }
                                     val isCardHighlighted = highlightedEntryId == entry.id
-                                    val cardBorder by animateColorAsState(
-                                        targetValue = if (isCardHighlighted) MaterialTheme.colorScheme.primary else Color.Transparent,
-                                        label = "card_highlight",
-                                    )
                                     val entryComments = if (entry.syncId.isNotBlank()) commentsByDiarySyncId[entry.syncId].orEmpty() else emptyList()
                                     val cardSource = if (isMilestoneTab) ViewerSource.MILESTONE_CARD else ViewerSource.DIARY_CARD
                                     DiaryTimelineEntryRow(
@@ -999,7 +995,7 @@ fun DiaryScreen(
                                         membersBySyncId = membersBySyncId,
                                         searchQuery = searchQuery,
                                         photoStore = container.photoStore,
-                                        highlightBorderColor = cardBorder,
+                                        isHighlighted = isCardHighlighted,
                                         anchorRegistry = anchorRegistry,
                                         anchorSource = cardSource,
                                         onClick = { openDetailSheet(entry.id, focusComment = false) },
@@ -1775,7 +1771,7 @@ private fun DiaryTimelineEntryRow(
     membersBySyncId: Map<String, FamilyMember>,
     searchQuery: String,
     photoStore: PhotoStore,
-    highlightBorderColor: Color,
+    isHighlighted: Boolean,
     onClick: () -> Unit,
     onCommentClick: () -> Unit,
     onEdit: () -> Unit,
@@ -1793,8 +1789,13 @@ private fun DiaryTimelineEntryRow(
     val authorMember = entry.authorMemberSyncId?.let(membersBySyncId::get)
     val authorName = FamilyRole.resolveDisplayName(authorMember, entry.authorLabelSnapshot)
     var menuExpanded by remember { mutableStateOf(false) }
+    var headerRowHeightPx by remember { mutableFloatStateOf(0f) }
     val isMilestone = !entry.milestone.isNullOrBlank()
-    val isHighlighted = highlightBorderColor.alpha > 0.001f
+    val highlightProgress by animateFloatAsState(
+        targetValue = if (isHighlighted) 1f else 0f,
+        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+        label = "card_highlight_progress",
+    )
     val entryTimeSeconds = remember(entry.time) { Formatters.timeWithSeconds(entry.time) }
     val cs = MaterialTheme.colorScheme
     val sem = AppTheme.colors
@@ -1805,8 +1806,8 @@ private fun DiaryTimelineEntryRow(
 
     val bottomGap = when {
         item.isLastInMonth -> 10.dp
-        item.isLastInDay -> 20.dp
-        else -> 14.dp
+        item.isLastInDay -> 18.dp
+        else -> 12.dp
     }
 
     // 极细 1.5dp 连续时间轴由 drawBehind 直接绘制，支持 RTL 镜像、零双重测量开销、同日/同月间无断点
@@ -1885,7 +1886,7 @@ private fun DiaryTimelineEntryRow(
                         )
                     }
                 } else {
-                    val subNodeY = 21.dp.toPx()
+                    val subNodeY = 13.dp.toPx() + if (headerRowHeightPx > 0f) headerRowHeightPx / 2f else 15.dp.toPx()
                     if (item.isLastInMonth) {
                         drawLine(
                             color = railColor,
@@ -1915,7 +1916,7 @@ private fun DiaryTimelineEntryRow(
                             strokeWidth = railStroke,
                         )
                     }
-                    // 同日次条轻量微节点
+                    // 同日次条轻量微节点（与卡片顶部信息行中线对齐）
                     drawCircle(
                         color = bgColor,
                         radius = 4.5.dp.toPx(),
@@ -1934,14 +1935,14 @@ private fun DiaryTimelineEntryRow(
                 .fillMaxWidth()
                 .padding(start = 24.dp, bottom = bottomGap),
         ) {
-            // 同日仅在第一条展示横排日期头（释放左侧 60dp 宽幅给照片和排版）
+            // 同日仅在第一条展示横排日期头（去掉卡片内左侧灰框日期块，把宽幅留给卡片和照片）
             if (item.isFirstInDay) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 10.dp),
+                        .padding(bottom = 8.dp),
                 ) {
                     Text(
                         text = "${entryDate.monthValue}月${entryDate.dayOfMonth}日",
@@ -1969,56 +1970,53 @@ private fun DiaryTimelineEntryRow(
                         modifier = Modifier.alignByBaseline(),
                     )
                 }
-            } else if (!isMilestone) {
-                HorizontalDivider(
-                    thickness = 0.6.dp,
-                    color = cs.outlineVariant.copy(alpha = 0.36f),
-                    modifier = Modifier.padding(bottom = 10.dp),
-                )
             }
 
-            if (isMilestone) {
-                val milestoneShape = RoundedCornerShape(18.dp)
-                val milestoneBg = Brush.verticalGradient(
-                    colors = if (sem.isDark) {
-                        listOf(
-                            sem.brandContainer.copy(alpha = 0.30f),
-                            cs.surfaceContainerLow,
-                        )
-                    } else {
-                        listOf(
-                            sem.brandContainer.copy(alpha = 0.44f),
-                            cs.surface,
-                        )
-                    },
-                )
-                val milestoneBorderColor = if (isHighlighted) {
-                    highlightBorderColor
-                } else {
-                    cs.primary.copy(alpha = if (sem.isDark) 0.28f else 0.18f)
-                }
-                Box(
+            // 精致纸感卡片与时间线融合：普通手记保留温柔纸感悬浮卡，里程碑叠主题微晕高光；回跳高亮平滑插值且零重排
+            val cardShape = RoundedCornerShape(18.dp)
+            val baseBorderColor = if (isMilestone) {
+                cs.primary.copy(alpha = if (sem.isDark) 0.30f else 0.22f)
+            } else {
+                cs.outlineVariant.copy(alpha = if (sem.isDark) 0.52f else 0.58f)
+            }
+            val cardBorderColor = lerp(baseBorderColor, cs.primary, highlightProgress)
+            val cardBorderWidth = (0.85f + (1.5f - 0.85f) * highlightProgress).dp
+            val highlightWashMaxAlpha = if (sem.isDark) 0.22f else 0.16f
+            val highlightWashColor = cs.primaryContainer
+            KeepsakeSurfaceCard(
+                onClick = onClick,
+                shape = cardShape,
+                borderColor = cardBorderColor,
+                borderWidth = cardBorderWidth,
+                accentWash = if (isMilestone) sem.brandContainer else null,
+            ) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(milestoneShape)
-                        .background(milestoneBg)
-                        .border(
-                            width = if (isHighlighted) 1.6.dp else 0.85.dp,
-                            color = milestoneBorderColor,
-                            shape = milestoneShape,
-                        )
-                        .clickable(onClick = onClick)
+                        .drawBehind {
+                            if (highlightProgress > 0.001f) {
+                                drawRect(
+                                    brush = Brush.verticalGradient(
+                                        colors = listOf(
+                                            highlightWashColor.copy(alpha = highlightProgress * highlightWashMaxAlpha),
+                                            Color.Transparent,
+                                        ),
+                                        endY = 180f,
+                                    ),
+                                )
+                            }
+                        }
                         .padding(13.dp),
                 ) {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
+                    if (isMilestone) {
                         // 里程碑顶部：印章徽章 + 精确时分秒 + 更多菜单
                         Row(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onSizeChanged { headerRowHeightPx = it.height.toFloat() },
                         ) {
                             DiaryMilestoneBadge(
                                 text = entry.milestone.orEmpty(),
@@ -2047,132 +2045,73 @@ private fun DiaryTimelineEntryRow(
                                 )
                             }
                         }
-
-                        if (galleryItems.isNotEmpty()) {
-                            DiaryMediaGrid(
-                                items = galleryItems,
-                                photoStore = photoStore,
-                                onMediaClick = onPhotoClick,
-                                outerCornerRadius = 14.dp,
-                                anchorRegistry = anchorRegistry,
-                                anchorSource = anchorSource,
-                                sourceInstanceId = 0L,
-                            )
-                        }
-
-                        DiaryEditorialCopy(
-                            title = entry.title,
-                            content = entry.content,
-                        )
-
-                        // 底部克制署名 + 评论区
-                        DiaryEntryFooter(
-                            authorMember = authorMember,
-                            authorName = authorName,
-                            showAuthor = authorName.isNotBlank(),
-                            comments = comments,
-                            membersBySyncId = membersBySyncId,
-                            searchQuery = searchQuery,
-                            photoStore = photoStore,
-                            onCommentClick = onCommentClick,
-                        )
-                    }
-                }
-            } else {
-                // 普通手记：去卡片汤的杂志画册流（全屏看图飞回高亮采用 drawBehind 外扩柔光框，零重排零抖动）
-                val editorialShape = RoundedCornerShape(16.dp)
-                val highlightWash = cs.primaryContainer.copy(alpha = 0.26f)
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(9.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .drawBehind {
-                            if (isHighlighted) {
-                                val padPx = 6.dp.toPx()
-                                val radiusPx = 16.dp.toPx()
-                                val rectTopLeft = Offset(-padPx, -padPx)
-                                val rectSize = Size(size.width + padPx * 2f, size.height + padPx * 2f)
-                                drawRoundRect(
-                                    color = highlightWash,
-                                    topLeft = rectTopLeft,
-                                    size = rectSize,
-                                    cornerRadius = CornerRadius(radiusPx, radiusPx),
-                                )
-                                drawRoundRect(
-                                    color = highlightBorderColor,
-                                    topLeft = rectTopLeft,
-                                    size = rectSize,
-                                    cornerRadius = CornerRadius(radiusPx, radiusPx),
-                                    style = Stroke(width = 1.5.dp.toPx()),
-                                )
-                            }
-                        }
-                        .clip(editorialShape)
-                        .clickable(onClick = onClick),
-                ) {
-                    // 轻量元信息行：发布人小头像 + 姓名 | 精确 HH:mm:ss + 更多菜单
-                    Row(
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
+                    } else {
+                        // 普通手记顶部：发布人小头像 + 姓名 | 精确 HH:mm:ss + 更多菜单
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f, fill = false),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onSizeChanged { headerRowHeightPx = it.height.toFloat() },
                         ) {
-                            if (authorName.isNotBlank()) {
-                                FamilyMemberAvatar(
-                                    member = authorMember,
-                                    fallbackLabel = authorName,
-                                    photoStore = photoStore,
-                                    size = 20.dp,
-                                    decorative = true,
-                                )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f, fill = false),
+                            ) {
+                                if (authorName.isNotBlank()) {
+                                    FamilyMemberAvatar(
+                                        member = authorMember,
+                                        fallbackLabel = authorName,
+                                        photoStore = photoStore,
+                                        size = 20.dp,
+                                        decorative = true,
+                                    )
+                                    Text(
+                                        text = authorName,
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontSize = 12.5.sp,
+                                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                        ),
+                                        fontWeight = FontWeight.Medium,
+                                        color = cs.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
                                 Text(
-                                    text = authorName,
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        fontSize = 12.5.sp,
+                                    text = entryTimeSeconds,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFeatureSettings = "tnum",
                                         platformStyle = PlatformTextStyle(includeFontPadding = false),
                                     ),
-                                    fontWeight = FontWeight.Medium,
-                                    color = cs.onSurface,
+                                    color = cs.onSurfaceVariant,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                    softWrap = false,
+                                )
+                                DiaryEntryMoreMenu(
+                                    expanded = menuExpanded,
+                                    onExpandedChange = { menuExpanded = it },
+                                    onEdit = onEdit,
+                                    onDelete = onDelete,
                                 )
                             }
                         }
-                        Spacer(Modifier.width(8.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                text = entryTimeSeconds,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFeatureSettings = "tnum",
-                                    platformStyle = PlatformTextStyle(includeFontPadding = false),
-                                ),
-                                color = cs.onSurfaceVariant.copy(alpha = 0.85f),
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                            DiaryEntryMoreMenu(
-                                expanded = menuExpanded,
-                                onExpandedChange = { menuExpanded = it },
-                                onEdit = onEdit,
-                                onDelete = onDelete,
-                            )
-                        }
                     }
 
-                    // 大画幅自适应杂志拼图（视觉重心直接给宝宝照片）
+                    // 宽幅自适应杂志拼图（与卡片 18dp 外圆角同心呼应）
                     if (galleryItems.isNotEmpty()) {
                         DiaryMediaGrid(
                             items = galleryItems,
                             photoStore = photoStore,
                             onMediaClick = onPhotoClick,
-                            outerCornerRadius = 16.dp,
+                            outerCornerRadius = 14.dp,
                             anchorRegistry = anchorRegistry,
                             anchorSource = anchorSource,
                             sourceInstanceId = 0L,
@@ -2187,7 +2126,7 @@ private fun DiaryTimelineEntryRow(
                     DiaryEntryFooter(
                         authorMember = authorMember,
                         authorName = authorName,
-                        showAuthor = false,
+                        showAuthor = isMilestone && authorName.isNotBlank(),
                         comments = comments,
                         membersBySyncId = membersBySyncId,
                         searchQuery = searchQuery,
