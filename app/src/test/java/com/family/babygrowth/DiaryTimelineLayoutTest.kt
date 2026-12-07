@@ -26,14 +26,31 @@ class DiaryTimelineLayoutTest {
         val birthDay = LocalDate.of(2026, 7, 25).toEpochDay()
 
         assertEquals("即将到来", DiaryGalleryHelper.formatAgeChapterLabel(birthDay, LocalDate.of(2026, 7, 20)))
-        assertEquals("出生月", DiaryGalleryHelper.formatAgeChapterLabel(birthDay, LocalDate.of(2026, 7, 25)))
-        assertEquals("出生月", DiaryGalleryHelper.formatAgeChapterLabel(birthDay, LocalDate.of(2026, 7, 31)))
-        // 跨到次月但未满 1 个月
-        assertEquals("第1个月", DiaryGalleryHelper.formatAgeChapterLabel(birthDay, LocalDate.of(2026, 8, 10)))
+        assertEquals("出生首月", DiaryGalleryHelper.formatAgeChapterLabel(birthDay, LocalDate.of(2026, 7, 25)))
+        assertEquals("出生首月", DiaryGalleryHelper.formatAgeChapterLabel(birthDay, LocalDate.of(2026, 7, 31)))
+        // 跨到次月但未满 1 个月，仍在出生首月周期（7.25–8.24）
+        assertEquals("出生首月", DiaryGalleryHelper.formatAgeChapterLabel(birthDay, LocalDate.of(2026, 8, 24)))
         assertEquals("1个月", DiaryGalleryHelper.formatAgeChapterLabel(birthDay, LocalDate.of(2026, 8, 25)))
+        assertEquals("3个月", DiaryGalleryHelper.formatAgeChapterLabel(birthDay, LocalDate.of(2026, 11, 24)))
+        assertEquals("4个月", DiaryGalleryHelper.formatAgeChapterLabel(birthDay, LocalDate.of(2026, 11, 25)))
         assertEquals("4个月", DiaryGalleryHelper.formatAgeChapterLabel(birthDay, LocalDate.of(2026, 12, 7)))
+        assertEquals("4个月", DiaryGalleryHelper.formatAgeChapterLabel(birthDay, LocalDate.of(2026, 12, 24)))
+        assertEquals("5个月", DiaryGalleryHelper.formatAgeChapterLabel(birthDay, LocalDate.of(2026, 12, 25)))
         assertEquals("1岁", DiaryGalleryHelper.formatAgeChapterLabel(birthDay, LocalDate.of(2027, 7, 30)))
         assertEquals("1岁3个月", DiaryGalleryHelper.formatAgeChapterLabel(birthDay, LocalDate.of(2027, 10, 28)))
+
+        // 校验跨年区间与月底生日（1月31日出生在2月28日进入1个月）无重叠无缝隙
+        val birth = LocalDate.of(2026, 7, 25)
+        assertEquals("出生前", DiaryGalleryHelper.formatAgeMonthPeriodRange(birth, -1))
+        assertEquals("2026.7.25–8.24", DiaryGalleryHelper.formatAgeMonthPeriodRange(birth, 0))
+        assertEquals("2026.11.25–12.24", DiaryGalleryHelper.formatAgeMonthPeriodRange(birth, 4))
+        assertEquals("2026.12.25–2027.1.24", DiaryGalleryHelper.formatAgeMonthPeriodRange(birth, 5))
+
+        val jan31 = LocalDate.of(2026, 1, 31)
+        assertEquals(0, DiaryGalleryHelper.resolveAgeMonthIndex(jan31, LocalDate.of(2026, 2, 27)))
+        assertEquals(1, DiaryGalleryHelper.resolveAgeMonthIndex(jan31, LocalDate.of(2026, 2, 28)))
+        assertEquals("2026.1.31–2.27", DiaryGalleryHelper.formatAgeMonthPeriodRange(jan31, 0))
+        assertEquals("2026.2.28–3.30", DiaryGalleryHelper.formatAgeMonthPeriodRange(jan31, 1))
     }
 
     @Test
@@ -77,8 +94,8 @@ class DiaryTimelineLayoutTest {
             id = 13L,
             syncId = "sync-13",
             childId = 1L,
-            time = epochMs(2026, 11, 28, 18, 0, 0),
-            title = "十一月记录",
+            time = epochMs(2026, 11, 20, 18, 0, 0),
+            title = "三个月记录",
         )
 
         val entries = listOf(
@@ -116,23 +133,23 @@ class DiaryTimelineLayoutTest {
         )
 
         // Expected rows:
-        // 0: MonthChapter(2026-12, 4个月, 3篇, 4张(3 photos + 1 video))
+        // 0: MonthChapter(age_4, 4个月, 2026.11.25–12.24, 3篇, 4张(3 photos + 1 video))
         // 1: EntryItem(e1, firstInDay=true, lastInDay=false, firstInMonth=true, lastInMonth=false, dayHasMilestone=true)
         // 2: EntryItem(e2, firstInDay=false, lastInDay=true, firstInMonth=false, lastInMonth=false, dayHasMilestone=true)
         // 3: EntryItem(e3, firstInDay=true, lastInDay=true, firstInMonth=false, lastInMonth=true, dayHasMilestone=false)
-        // 4: MonthChapter(2026-11, 4个月, 1篇, 1张)
+        // 4: MonthChapter(age_3, 3个月, 2026.10.25–11.24, 1篇, 1张)
         // 5: EntryItem(e4, firstInDay=true, lastInDay=true, firstInMonth=true, lastInMonth=true, isLastOverall=true)
         assertEquals(6, layout.rows.size)
 
-        val decChapter = layout.rows[0] as DiaryTimelineRow.MonthChapter
-        assertEquals("2026-12", decChapter.yearMonthKey)
-        assertEquals("4个月", decChapter.ageChapterLabel)
-        assertEquals("2026年12月", decChapter.yearMonthLabel)
-        assertEquals(3, decChapter.entryCount)
-        assertEquals(3, decChapter.photoCount)
-        assertEquals(1, decChapter.videoCount)
-        assertEquals(4, decChapter.mediaCount)
-        assertTrue(decChapter.isFirstChapter)
+        val age4Chapter = layout.rows[0] as DiaryTimelineRow.MonthChapter
+        assertEquals("age_4", age4Chapter.yearMonthKey)
+        assertEquals("4个月", age4Chapter.ageChapterLabel)
+        assertEquals("2026.11.25–12.24", age4Chapter.yearMonthLabel)
+        assertEquals(3, age4Chapter.entryCount)
+        assertEquals(3, age4Chapter.photoCount)
+        assertEquals(1, age4Chapter.videoCount)
+        assertEquals(4, age4Chapter.mediaCount)
+        assertTrue(age4Chapter.isFirstChapter)
 
         val row1 = layout.rows[1] as DiaryTimelineRow.EntryItem
         assertEquals(10L, row1.entry.id)
@@ -162,11 +179,13 @@ class DiaryTimelineLayoutTest {
         assertFalse(row3.dayHasMilestone)
         assertEquals(1, row3.dayEntryCount)
 
-        val novChapter = layout.rows[4] as DiaryTimelineRow.MonthChapter
-        assertEquals("2026-11", novChapter.yearMonthKey)
-        assertFalse(novChapter.isFirstChapter)
-        assertEquals(1, novChapter.entryCount)
-        assertEquals(1, novChapter.mediaCount)
+        val age3Chapter = layout.rows[4] as DiaryTimelineRow.MonthChapter
+        assertEquals("age_3", age3Chapter.yearMonthKey)
+        assertEquals("3个月", age3Chapter.ageChapterLabel)
+        assertEquals("2026.10.25–11.24", age3Chapter.yearMonthLabel)
+        assertFalse(age3Chapter.isFirstChapter)
+        assertEquals(1, age3Chapter.entryCount)
+        assertEquals(1, age3Chapter.mediaCount)
 
         val row5 = layout.rows[5] as DiaryTimelineRow.EntryItem
         assertEquals(13L, row5.entry.id)

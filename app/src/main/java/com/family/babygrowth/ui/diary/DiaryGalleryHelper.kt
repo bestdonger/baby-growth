@@ -121,27 +121,58 @@ data class TimelineEntryTarget(
 
 object DiaryGalleryHelper {
 
-    /** 格式化月龄章节主标题（例如「出生月」「第1个月」「4个月」「1岁」「1岁3个月」） */
+    /**
+     * 计算指定日期落入宝宝第几个完整月龄周期（与 birth.plusMonths(m) 边界严格对齐，零重叠零缝隙）：
+     * - 出生前返回 -1；
+     * - 出生当天起至满 1 个月前返回 0（出生首月），满 1 个月起返回 1，以此类推。
+     */
+    fun resolveAgeMonthIndex(
+        birth: LocalDate,
+        date: LocalDate,
+    ): Int {
+        if (date.isBefore(birth)) return -1
+        val p = Period.between(birth, date)
+        var m = (p.years * 12 + p.months).coerceAtLeast(0)
+        while (!date.isBefore(birth.plusMonths((m + 1).toLong()))) m++
+        while (m > 0 && date.isBefore(birth.plusMonths(m.toLong()))) m--
+        return m
+    }
+
+    /** 按完整月龄周期索引格式化章节主标题（例如「即将到来」「出生首月」「1个月」「4个月」「1岁」「1岁3个月」） */
+    fun formatAgeMonthIndexLabel(ageMonthIndex: Int): String = when {
+        ageMonthIndex < 0 -> "即将到来"
+        ageMonthIndex == 0 -> "出生首月"
+        ageMonthIndex < 12 -> "${ageMonthIndex}个月"
+        ageMonthIndex % 12 == 0 -> "${ageMonthIndex / 12}岁"
+        else -> "${ageMonthIndex / 12}岁${ageMonthIndex % 12}个月"
+    }
+
+    /** 格式化月龄周期对应的起止日期区间（同年 `2026.11.25–12.24`，跨年 `2026.12.25–2027.1.24`） */
+    fun formatAgeMonthPeriodRange(
+        birth: LocalDate,
+        ageMonthIndex: Int,
+    ): String {
+        if (ageMonthIndex < 0) return "出生前"
+        val start = birth.plusMonths(ageMonthIndex.toLong())
+        val endInclusive = birth.plusMonths((ageMonthIndex + 1).toLong()).minusDays(1)
+        return if (start.year == endInclusive.year) {
+            "${start.year}.${start.monthValue}.${start.dayOfMonth}–${endInclusive.monthValue}.${endInclusive.dayOfMonth}"
+        } else {
+            "${start.year}.${start.monthValue}.${start.dayOfMonth}–${endInclusive.year}.${endInclusive.monthValue}.${endInclusive.dayOfMonth}"
+        }
+    }
+
+    /** 格式化月龄章节主标题（例如「即将到来」「出生首月」「4个月」「1岁」「1岁3个月」） */
     fun formatAgeChapterLabel(
         childBirthDay: Long,
         referenceDate: LocalDate,
     ): String {
         val birth = LocalDate.ofEpochDay(childBirthDay)
-        if (referenceDate.isBefore(birth)) return "即将到来"
-        val period = Period.between(birth, referenceDate)
-        val totalMonths = period.years * 12 + period.months
-        if (totalMonths <= 0) {
-            return if (YearMonth.from(birth) == YearMonth.from(referenceDate)) "出生月" else "第1个月"
-        }
-        return when {
-            period.years == 0 -> "${period.months}个月"
-            period.months == 0 -> "${period.years}岁"
-            else -> "${period.years}岁${period.months}个月"
-        }
+        return formatAgeMonthIndexLabel(resolveAgeMonthIndex(birth, referenceDate))
     }
 
     /**
-     * 将已排序的手记列表构造成「月龄章节 + 同日归组时间轴」扁平行列表，
+     * 将已排序的手记列表构造成「按宝宝真实月龄周期归组 + 同日归组时间轴」扁平行列表，
      * 同时生成 entryId / entrySyncId -> rowIndex 映射，供全屏看图飞回与照片墙「看原日记」精准定位。
      */
     fun buildTimelineLayout(
@@ -158,60 +189,61 @@ object DiaryGalleryHelper {
             )
         }
 
+        val birth = LocalDate.ofEpochDay(childBirthDay)
+
         data class DatedEntry(
             val entry: DiaryEntry,
             val photos: List<Photo>,
             val date: LocalDate,
-            val yearMonth: YearMonth,
+            val ageMonthIndex: Int,
             val photoCount: Int,
             val videoCount: Int,
         )
 
-        val byMonth = LinkedHashMap<YearMonth, MutableList<DatedEntry>>()
+        val byAgeMonth = LinkedHashMap<Int, MutableList<DatedEntry>>()
         for ((entry, photos) in entries) {
             val date = Instant.ofEpochMilli(entry.effectiveCreatedAt()).atZone(zone).toLocalDate()
-            val ym = YearMonth.from(date)
+            val ageMonthIdx = resolveAgeMonthIndex(birth, date)
             val videoCount = if (entry.syncId.isNotBlank()) videosByDiarySyncId[entry.syncId].orEmpty().size else 0
-            byMonth.getOrPut(ym) { mutableListOf() }.add(
+            byAgeMonth.getOrPut(ageMonthIdx) { mutableListOf() }.add(
                 DatedEntry(
                     entry = entry,
                     photos = photos,
                     date = date,
-                    yearMonth = ym,
+                    ageMonthIndex = ageMonthIdx,
                     photoCount = photos.size,
                     videoCount = videoCount,
                 ),
             )
         }
 
-        val rows = ArrayList<DiaryTimelineRow>(entries.size + byMonth.size)
+        val rows = ArrayList<DiaryTimelineRow>(entries.size + byAgeMonth.size)
         val entryIdToRowIndex = HashMap<Long, Int>(entries.size)
         val entrySyncIdToRowIndex = HashMap<String, Int>(entries.size)
 
-        val monthList = byMonth.entries.toList()
-        monthList.forEachIndexed { monthIdx, (ym, monthEntries) ->
-            val latestDateInMonth = monthEntries.maxOf { it.date }
-            val yearMonthKey = "%04d-%02d".format(ym.year, ym.monthValue)
+        val chapterList = byAgeMonth.entries.toList()
+        chapterList.forEachIndexed { chapterIdx, (ageMonthIdx, monthEntries) ->
+            val chapterKey = if (ageMonthIdx < 0) "age_pre" else "age_$ageMonthIdx"
             rows.add(
                 DiaryTimelineRow.MonthChapter(
-                    yearMonthKey = yearMonthKey,
-                    ageChapterLabel = formatAgeChapterLabel(childBirthDay, latestDateInMonth),
-                    yearMonthLabel = "${ym.year}年${ym.monthValue}月",
+                    yearMonthKey = chapterKey,
+                    ageChapterLabel = formatAgeMonthIndexLabel(ageMonthIdx),
+                    yearMonthLabel = formatAgeMonthPeriodRange(birth, ageMonthIdx),
                     entryCount = monthEntries.size,
                     photoCount = monthEntries.sumOf { it.photoCount },
                     videoCount = monthEntries.sumOf { it.videoCount },
-                    isFirstChapter = monthIdx == 0,
+                    isFirstChapter = chapterIdx == 0,
                 ),
             )
 
-            // 同月内按自然日归组（保持同日内原始时间顺序，避免非严格单调数据把同日拆成两段）
+            // 同月龄周期内按自然日归组（保持同日内原始时间顺序，避免非严格单调数据把同日拆成两段）
             val byDay = LinkedHashMap<LocalDate, MutableList<DatedEntry>>()
             for (item in monthEntries) {
                 byDay.getOrPut(item.date) { mutableListOf() }.add(item)
             }
 
             val dayGroups = byDay.entries.toList()
-            val isLastMonth = monthIdx == monthList.lastIndex
+            val isLastMonth = chapterIdx == chapterList.lastIndex
             var monthEntryCursor = 0
             val monthEntryTotal = monthEntries.size
 

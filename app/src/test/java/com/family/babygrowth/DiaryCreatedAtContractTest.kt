@@ -166,11 +166,12 @@ class DiaryCreatedAtContractTest {
             eOlder to listOf(Photo(id = 10L, ownerType = Photo.DIARY, ownerId = 1L, path = "p1.webp", sort = 0)),
         )
 
-        // 1. Timeline groups by createdAt (2026-11), never by updatedAt (2026-12) or stale time (2025-01)
+        // 1. Timeline groups by createdAt age-month (age_3: 2026.10.25–11.24), never by updatedAt (age_4) or stale time (pre-birth)
         val timeline = DiaryGalleryHelper.buildTimelineLayout(entriesDescByCreatedAt, birthDay, zone = shanghai)
         val monthChapter = timeline.rows.first() as DiaryTimelineRow.MonthChapter
-        assertEquals("2026-11", monthChapter.yearMonthKey)
-        assertEquals("2026年11月", monthChapter.yearMonthLabel)
+        assertEquals("age_3", monthChapter.yearMonthKey)
+        assertEquals("3个月", monthChapter.ageChapterLabel)
+        assertEquals("2026.10.25–11.24", monthChapter.yearMonthLabel)
         val firstRow = timeline.rows[1] as DiaryTimelineRow.EntryItem
         assertEquals(LocalDate.of(2026, 11, 7), firstRow.dayDate)
         assertEquals(2L, firstRow.entry.id)

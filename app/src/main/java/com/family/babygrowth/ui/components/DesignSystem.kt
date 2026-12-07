@@ -497,9 +497,9 @@ data class DockTabItem(
 )
 
 /**
- * 半透明磨砂玻璃悬浮 Dock + 主题色流光渐变滑块（底 Tab）：
- * - 真正半透明玻璃底座（列表滚动穿过底栏柔和透视）+ 顶亮底淡玻璃描边 + 柔和悬浮外阴影
- * - 选中态采用纯净主题色流光渐变胶囊（primaryTop → primaryBottom）配反色图标文字，彻底告别生硬线框
+ * 贴底固定导航栏 + 主题色流光渐变滑块（底 Tab）：
+ * - 全宽贴底无缝衔接系统手势/导航栏（消除悬浮底栏下方悬空缝隙），顶部极细分隔线区分内容区
+ * - 选中态保留主题色流光渐变胶囊（primaryTop → primaryBottom）配反色图标文字
  * - 5 个中文标签常显，支持 RTL、大字号双行与窄屏 >= 48dp 滚动触控保底
  */
 @Composable
@@ -516,8 +516,7 @@ fun KeepsakeFloatingDock(
     val density = LocalDensity.current
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val windowWidthDp = with(density) { LocalWindowInfo.current.containerSize.width.toDp().value }
-    val outerHorizontalPad = if (windowWidthDp < 300f) 6.dp else 14.dp
-    val innerPad = if (windowWidthDp < 300f) 4.dp else 5.dp
+    val innerHorizontalPad = if (windowWidthDp < 300f) 4.dp else 10.dp
 
     val animatedIndex by animateFloatAsState(
         targetValue = selectedIndex.coerceIn(0, items.lastIndex).toFloat(),
@@ -525,8 +524,7 @@ fun KeepsakeFloatingDock(
         label = "floating_dock_slider",
     )
     var innerRowWidthPx by remember { mutableIntStateOf(0) }
-    val dockShape = RoundedCornerShape(28.dp)
-    val activePillShape = RoundedCornerShape(22.dp)
+    val activePillShape = RoundedCornerShape(16.dp)
     val labelStyle = MaterialTheme.typography.labelSmall.copy(
         fontSize = 11.sp,
         lineHeight = 13.sp,
@@ -537,29 +535,31 @@ fun KeepsakeFloatingDock(
         ),
     )
 
-    val dockBorderColor = sem.dockBorder.copy(alpha = if (sem.isDark) 0.36f else 0.26f)
+    val topDividerColor = sem.dockBorder.copy(alpha = if (sem.isDark) 0.42f else 0.30f)
     val activePillBrush = Brush.verticalGradient(listOf(sem.primaryTop, sem.primaryBottom))
 
-    Box(
+    Surface(
+        shape = androidx.compose.ui.graphics.RectangleShape,
+        color = sem.dockBg,
+        shadowElevation = if (sem.isDark) 8.dp else 4.dp,
         modifier = modifier
             .fillMaxWidth()
             .onSizeChanged { size ->
                 onHeightMeasured(with(density) { size.height.toDp() })
-            }
-            .navigationBarsPadding()
-            .padding(horizontal = outerHorizontalPad, vertical = 10.dp),
+            },
     ) {
-        Surface(
-            shape = dockShape,
-            color = sem.dockBg.copy(alpha = if (sem.isDark) 0.94f else 0.96f),
-            border = BorderStroke(0.8.dp, dockBorderColor),
-            shadowElevation = if (sem.isDark) 10.dp else 6.dp,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(innerPad),
+                    .height(0.6.dp)
+                    .background(topDividerColor),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = innerHorizontalPad, vertical = 6.dp),
             ) {
                 BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
                     val count = items.size
@@ -590,7 +590,7 @@ fun KeepsakeFloatingDock(
                                     modifier = Modifier
                                         .width(slotWidthDp)
                                         .fillMaxHeight()
-                                        .shadow(elevation = if (sem.isDark) 4.dp else 2.dp, shape = activePillShape, clip = false)
+                                        .shadow(elevation = if (sem.isDark) 3.dp else 1.5.dp, shape = activePillShape, clip = false)
                                         .clip(activePillShape)
                                         .background(activePillBrush),
                                 )
@@ -612,7 +612,7 @@ fun KeepsakeFloatingDock(
                                                 Modifier.weight(1f).defaultMinSize(minWidth = 48.dp)
                                             },
                                         )
-                                        .defaultMinSize(minHeight = 50.dp)
+                                        .defaultMinSize(minHeight = 48.dp)
                                         .clip(activePillShape)
                                         .selectable(
                                             selected = isSelected,
@@ -620,7 +620,7 @@ fun KeepsakeFloatingDock(
                                             onClick = { onSelect(idx) },
                                         )
                                         .semantics { contentDescription = item.contentDescription }
-                                        .padding(vertical = 6.dp, horizontal = 2.dp),
+                                        .padding(vertical = 5.dp, horizontal = 2.dp),
                                 ) {
                                     if (item.showBadge) {
                                         BadgedBox(
