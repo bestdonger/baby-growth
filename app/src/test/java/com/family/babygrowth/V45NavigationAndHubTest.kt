@@ -51,4 +51,20 @@ class V45NavigationAndHubTest {
         assertEquals(HealthSubTab.VACCINE, HealthSubTab.fromIndex(-1))
         assertEquals(HealthSubTab.VACCINE, HealthSubTab.fromIndex(99))
     }
+
+    @Test
+    fun careFilter_splitsMilkIntoFormulaAndBreast() {
+        assertEquals(
+            listOf("全部", "奶粉", "母乳", "睡眠", "尿布", "辅食"),
+            CareFilter.entries.map { it.label },
+        )
+        assertEquals(
+            listOf(CareKind.FORMULA, CareKind.BOTTLE),
+            CareFilter.FORMULA.kinds,
+        )
+        assertEquals(
+            listOf(CareKind.BREAST),
+            CareFilter.BREAST.kinds,
+        )
+    }
 }

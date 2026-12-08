@@ -122,7 +122,8 @@ import java.time.ZoneId
 
 enum class CareFilter(val label: String, val kinds: List<String>?) {
     ALL("全部", null),
-    MILK("喂奶", listOf(CareKind.BREAST, CareKind.BOTTLE, CareKind.FORMULA)),
+    FORMULA("奶粉", listOf(CareKind.FORMULA, CareKind.BOTTLE)),
+    BREAST("母乳", listOf(CareKind.BREAST)),
     SLEEP("睡眠", listOf(CareKind.SLEEP)),
     DIAPER("尿布", listOf(CareKind.DIAPER)),
     SOLID("辅食", listOf(CareKind.SOLID));
@@ -575,7 +576,7 @@ fun CareScreen(
 
                     // 单行稳定横向分类条：去掉会引起宽度抖动的动态勾选图标，点击时不强制滚动
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         CareFilter.entries.forEach { f ->
@@ -602,6 +603,7 @@ fun CareScreen(
                                     color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                                     textAlign = TextAlign.Center,
                                     maxLines = 1,
+                                    softWrap = false,
                                     modifier = Modifier.padding(vertical = 8.dp),
                                 )
                             }
