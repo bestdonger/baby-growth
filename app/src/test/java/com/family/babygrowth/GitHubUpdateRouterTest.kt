@@ -6,6 +6,7 @@ import com.family.babygrowth.data.update.DownloadSpeedEvaluator
 import com.family.babygrowth.data.update.ProxySpeedRanking
 import com.family.babygrowth.data.update.ProxySpeedStat
 import com.family.babygrowth.data.update.SustainedLowSpeedTracker
+import com.family.babygrowth.data.update.GitHubProbeOutcome
 import com.family.babygrowth.data.update.GitHubRoute
 import com.family.babygrowth.data.update.GitHubUpdatePolicy
 import com.family.babygrowth.data.update.GitHubUpdateProber
@@ -455,5 +456,47 @@ class GitHubUpdateRouterTest {
         assertNotNull(result)
         assertEquals(GitHubRoute.Proxy("https://fresh2.example.com/"), result!!.route)
         assertEquals(27, result.manifest.versionCode)
+    }
+
+    @Test
+    fun probeManifestDetailed_distinguishesBelowFloorSignatureMismatchAndUnreachable() = runBlocking {
+        // 1. Local pre-release (v68) probing remote v67 -> VerifiedBelowFloor (NOT Unreachable!)
+        val belowFloorProber = GitHubUpdateProber(
+            repo = "bestdonger/baby-growth",
+            builtInProxies = listOf("https://p1.example.com/"),
+            mirrorListUrls = emptyList(),
+            verifyManifest = { true },
+            fetchText = { url, _ ->
+                when {
+                    url.startsWith("https://p1.example.com/") -> validManifestJson(versionCode = 67, versionName = "5.31", tagName = "v5.31")
+                    url.startsWith("https://github.com/") -> validManifestJson(versionCode = 67, versionName = "5.31", tagName = "v5.31")
+                    else -> null
+                }
+            },
+        )
+        val belowOutcome = belowFloorProber.probeManifestDetailed(cachedProxy = null, minAllowedVersionCode = 68)
+        assertTrue(belowOutcome is GitHubProbeOutcome.VerifiedBelowFloor)
+        assertEquals(67, (belowOutcome as GitHubProbeOutcome.VerifiedBelowFloor).result.manifest.versionCode)
+
+        // 2. Signature mismatch (e.g. debug keystore vs official release) -> SignatureMismatch (NOT Unreachable!)
+        val sigMismatchProber = GitHubUpdateProber(
+            repo = "bestdonger/baby-growth",
+            builtInProxies = listOf("https://p1.example.com/"),
+            mirrorListUrls = emptyList(),
+            verifyManifest = { false },
+            fetchText = { _, _ -> validManifestJson(versionCode = 69, versionName = "5.33", tagName = "v5.33") },
+        )
+        val sigOutcome = sigMismatchProber.probeManifestDetailed(cachedProxy = null, minAllowedVersionCode = 68)
+        assertEquals(GitHubProbeOutcome.SignatureMismatch, sigOutcome)
+
+        // 3. Truly unreachable network -> Unreachable
+        val offlineProber = GitHubUpdateProber(
+            repo = "bestdonger/baby-growth",
+            builtInProxies = listOf("https://p1.example.com/"),
+            mirrorListUrls = emptyList(),
+            fetchText = { _, _ -> throw IOException("network down") },
+        )
+        val offlineOutcome = offlineProber.probeManifestDetailed(cachedProxy = null, minAllowedVersionCode = 68)
+        assertEquals(GitHubProbeOutcome.Unreachable, offlineOutcome)
     }
 }

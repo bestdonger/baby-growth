@@ -41,6 +41,13 @@ data class GitHubProbeResult(
     val discoveredProxies: List<String> = emptyList(),
 )
 
+sealed interface GitHubProbeOutcome {
+    data class Found(val result: GitHubProbeResult) : GitHubProbeOutcome
+    data class VerifiedBelowFloor(val result: GitHubProbeResult) : GitHubProbeOutcome
+    data object SignatureMismatch : GitHubProbeOutcome
+    data object Unreachable : GitHubProbeOutcome
+}
+
 @Serializable
 data class UpdateMirrorList(
     val version: Int = 1,
@@ -104,7 +111,7 @@ object GitHubUpdatePolicy {
     const val DEFAULT_REPO = "bestdonger/baby-growth"
     const val DIRECT_TIMEOUT_MS = 5_000L
     const val CACHED_PROXY_TIMEOUT_MS = 3_000L
-    const val PROXY_RACE_TIMEOUT_MS = 4_000L
+    const val PROXY_RACE_TIMEOUT_MS = 5_000L
     const val MIRROR_LIST_TIMEOUT_MS = 3_500L
     const val FAST_CONNECT_TIMEOUT_MS = 5_000L
     const val HEADER_DEADLINE_MS = 6_000L
@@ -119,11 +126,10 @@ object GitHubUpdatePolicy {
     const val MAX_APK_BYTES = 120L * 1024L * 1024L
 
     val BUILT_IN_PROXIES: List<String> = listOf(
-        "https://ghfast.top/",
         "https://gh-proxy.com/",
-        "https://ghproxy.net/",
         "https://hk.gh-proxy.com/",
         "https://cdn.gh-proxy.com/",
+        "https://ghfast.top/",
     )
 
     private val REPO_SLUG_REGEX = Regex("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
@@ -543,14 +549,73 @@ class GitHubUpdateProber(
     private val verifyManifest: (AppReleaseManifest) -> Boolean = { true },
     private val fetchText: suspend (url: String, timeoutMs: Long) -> String?,
 ) {
+    private sealed interface ManifestParseStatus {
+        data class Accepted(val manifest: AppReleaseManifest) : ManifestParseStatus
+        data class VerifiedBelowFloor(val manifest: AppReleaseManifest) : ManifestParseStatus
+        data object SignatureMismatch : ManifestParseStatus
+        data object Invalid : ManifestParseStatus
+    }
+
+    private class ProbeDiagnostics {
+        private val lock = Any()
+        private var bestBelowFloor: GitHubProbeResult? = null
+        private var sawSignatureMismatch: Boolean = false
+
+        fun recordBelowFloor(result: GitHubProbeResult) {
+            synchronized(lock) {
+                val prev = bestBelowFloor
+                if (prev == null || result.manifest.versionCode > prev.manifest.versionCode) {
+                    bestBelowFloor = result
+                }
+            }
+        }
+
+        fun recordSignatureMismatch() {
+            synchronized(lock) {
+                sawSignatureMismatch = true
+            }
+        }
+
+        fun fallbackOutcome(discoveredProxies: List<String>): GitHubProbeOutcome {
+            synchronized(lock) {
+                val below = bestBelowFloor
+                if (below != null) {
+                    return GitHubProbeOutcome.VerifiedBelowFloor(
+                        if (discoveredProxies.isNotEmpty() && below.discoveredProxies.isEmpty()) {
+                            below.copy(discoveredProxies = discoveredProxies)
+                        } else {
+                            below
+                        },
+                    )
+                }
+                return if (sawSignatureMismatch) {
+                    GitHubProbeOutcome.SignatureMismatch
+                } else {
+                    GitHubProbeOutcome.Unreachable
+                }
+            }
+        }
+    }
+
     suspend fun probeManifest(
         cachedProxy: String?,
         minAllowedVersionCode: Int = 1,
         onProxySelected: (String) -> Unit = {},
-    ): GitHubProbeResult? {
-        if (!GitHubUpdatePolicy.isValidRepoSlug(repo)) return null
+    ): GitHubProbeResult? = (probeManifestDetailed(
+        cachedProxy = cachedProxy,
+        minAllowedVersionCode = minAllowedVersionCode,
+        onProxySelected = onProxySelected,
+    ) as? GitHubProbeOutcome.Found)?.result
+
+    suspend fun probeManifestDetailed(
+        cachedProxy: String?,
+        minAllowedVersionCode: Int = 1,
+        onProxySelected: (String) -> Unit = {},
+    ): GitHubProbeOutcome {
+        if (!GitHubUpdatePolicy.isValidRepoSlug(repo)) return GitHubProbeOutcome.Unreachable
         val targetManifestUrl = GitHubUpdatePolicy.manifestUrl(repo)
         val triedProxies = LinkedHashSet<String>()
+        val diagnostics = ProbeDiagnostics()
 
         // 1. 上次命中的 Proxy 快速复用
         val normalizedCached = cachedProxy?.let(GitHubUpdatePolicy::normalizeSafeProxyPrefix)
@@ -562,8 +627,9 @@ class GitHubUpdateProber(
                 targetManifestUrl = targetManifestUrl,
                 timeoutMs = GitHubUpdatePolicy.CACHED_PROXY_TIMEOUT_MS,
                 minAllowedVersionCode = minAllowedVersionCode,
+                diagnostics = diagnostics,
             )?.let { manifest ->
-                return GitHubProbeResult(manifest = manifest, route = cachedRoute)
+                return GitHubProbeOutcome.Found(GitHubProbeResult(manifest = manifest, route = cachedRoute))
             }
         }
 
@@ -576,10 +642,11 @@ class GitHubUpdateProber(
             targetManifestUrl = targetManifestUrl,
             timeoutMs = GitHubUpdatePolicy.PROXY_RACE_TIMEOUT_MS,
             minAllowedVersionCode = minAllowedVersionCode,
+            diagnostics = diagnostics,
         )?.let { hit ->
             val proxy = hit.route as GitHubRoute.Proxy
             onProxySelected(proxy.prefix)
-            return hit
+            return GitHubProbeOutcome.Found(hit)
         }
 
         // 3. 从 jsDelivr CDN 动态拉取最新镜像表（排除已试过的）并二次竞速
@@ -590,24 +657,26 @@ class GitHubUpdateProber(
                 targetManifestUrl = targetManifestUrl,
                 timeoutMs = GitHubUpdatePolicy.PROXY_RACE_TIMEOUT_MS,
                 minAllowedVersionCode = minAllowedVersionCode,
+                diagnostics = diagnostics,
             )?.let { hit ->
                 val proxy = hit.route as GitHubRoute.Proxy
                 onProxySelected(proxy.prefix)
-                return hit.copy(discoveredProxies = remoteProxies)
+                return GitHubProbeOutcome.Found(hit.copy(discoveredProxies = remoteProxies))
             }
         }
 
-        // 4. 最终兜底：全部 Proxy 均不可达时回退 GitHub 直连
+        // 4. 最终兜底：全部 Proxy 均不可达或未命中更高版本时回退 GitHub 直连
         tryFetchManifest(
             route = GitHubRoute.Direct,
             targetManifestUrl = targetManifestUrl,
             timeoutMs = GitHubUpdatePolicy.DIRECT_TIMEOUT_MS,
             minAllowedVersionCode = minAllowedVersionCode,
+            diagnostics = diagnostics,
         )?.let { manifest ->
-            return GitHubProbeResult(manifest = manifest, route = GitHubRoute.Direct)
+            return GitHubProbeOutcome.Found(GitHubProbeResult(manifest = manifest, route = GitHubRoute.Direct))
         }
 
-        return null
+        return diagnostics.fallbackOutcome(remoteProxies)
     }
 
     /**
@@ -663,6 +732,7 @@ class GitHubUpdateProber(
         targetManifestUrl: String,
         timeoutMs: Long,
         minAllowedVersionCode: Int,
+        diagnostics: ProbeDiagnostics,
     ): AppReleaseManifest? {
         val raw = try {
             fetchText(route.buildUrl(targetManifestUrl), timeoutMs)
@@ -671,22 +741,37 @@ class GitHubUpdateProber(
         } catch (_: Throwable) {
             null
         } ?: return null
-        return parseValidManifest(raw, minAllowedVersionCode)
+        return when (val status = parseManifestOutcome(raw, minAllowedVersionCode)) {
+            is ManifestParseStatus.Accepted -> status.manifest
+            is ManifestParseStatus.VerifiedBelowFloor -> {
+                diagnostics.recordBelowFloor(GitHubProbeResult(manifest = status.manifest, route = route))
+                null
+            }
+            ManifestParseStatus.SignatureMismatch -> {
+                diagnostics.recordSignatureMismatch()
+                null
+            }
+            ManifestParseStatus.Invalid -> null
+        }
     }
 
-    private fun parseValidManifest(raw: String, minAllowedVersionCode: Int): AppReleaseManifest? {
-        if (raw.length > GitHubUpdatePolicy.MAX_MANIFEST_BYTES) return null
-        val decoded = runCatching { json.decodeFromString<AppReleaseManifest>(raw) }.getOrNull() ?: return null
-        if (decoded.versionCode <= 0 || decoded.versionCode < minAllowedVersionCode) return null
-        if (decoded.versionName.isBlank()) return null
+    private fun parseManifestOutcome(raw: String, minAllowedVersionCode: Int): ManifestParseStatus {
+        if (raw.length > GitHubUpdatePolicy.MAX_MANIFEST_BYTES) return ManifestParseStatus.Invalid
+        val decoded = runCatching { json.decodeFromString<AppReleaseManifest>(raw) }.getOrNull()
+            ?: return ManifestParseStatus.Invalid
+        if (decoded.versionCode <= 0 || decoded.versionName.isBlank()) return ManifestParseStatus.Invalid
         if (!AppUpdatePolicy.isSafeApkKey(decoded.apkKey) || !AppUpdatePolicy.isValidSha256(decoded.sha256)) {
-            return null
+            return ManifestParseStatus.Invalid
         }
         if (decoded.tagName.isNotBlank() && !GitHubUpdatePolicy.isSafeTagName(decoded.tagName)) {
-            return null
+            return ManifestParseStatus.Invalid
         }
-        if (!verifyManifest(decoded)) return null
-        return decoded
+        if (!verifyManifest(decoded)) return ManifestParseStatus.SignatureMismatch
+        return if (decoded.versionCode < minAllowedVersionCode) {
+            ManifestParseStatus.VerifiedBelowFloor(decoded)
+        } else {
+            ManifestParseStatus.Accepted(decoded)
+        }
     }
 
     private suspend fun raceProxies(
@@ -694,6 +779,7 @@ class GitHubUpdateProber(
         targetManifestUrl: String,
         timeoutMs: Long,
         minAllowedVersionCode: Int,
+        diagnostics: ProbeDiagnostics,
     ): GitHubProbeResult? {
         if (proxyPrefixes.isEmpty()) return null
         return coroutineScope {
@@ -705,7 +791,13 @@ class GitHubUpdateProber(
                 val route = GitHubRoute.Proxy(prefix)
                 val job = launch {
                     try {
-                        val manifest = tryFetchManifest(route, targetManifestUrl, timeoutMs, minAllowedVersionCode)
+                        val manifest = tryFetchManifest(
+                            route = route,
+                            targetManifestUrl = targetManifestUrl,
+                            timeoutMs = timeoutMs,
+                            minAllowedVersionCode = minAllowedVersionCode,
+                            diagnostics = diagnostics,
+                        )
                         if (manifest != null) {
                             winner.complete(GitHubProbeResult(manifest = manifest, route = route))
                         }

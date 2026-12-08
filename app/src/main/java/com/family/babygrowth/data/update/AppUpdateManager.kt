@@ -848,13 +848,34 @@ class AppUpdateManager(
             if (manual && !isDownloadOrInstallActive()) _state.value = AppUpdateState.Checking
 
             try {
-                val minAllowedVersion = maxOf(currentVersionCode, prefs.highestVerifiedUpdateVersionCode())
+                val highestVerified = prefs.highestVerifiedUpdateVersionCode()
+                val minAllowedVersion = maxOf(currentVersionCode, highestVerified)
                 val prober = createProber(githubRepo)
-                val probeResult = prober.probeManifest(
+                val probeOutcome = prober.probeManifestDetailed(
                     cachedProxy = prefs.lastWorkingUpdateProxy(),
                     minAllowedVersionCode = minAllowedVersion,
                     onProxySelected = { proxyPrefix -> prefs.setLastWorkingUpdateProxy(proxyPrefix) },
-                ) ?: throw IllegalStateException("无法连接 GitHub 及国内加速镜像，请检查网络后重试")
+                )
+                val probeResult = when (probeOutcome) {
+                    is GitHubProbeOutcome.Found -> probeOutcome.result
+                    is GitHubProbeOutcome.VerifiedBelowFloor -> {
+                        // 远端验签通过但版本低于本机（例如安装了尚未发 Release 的高版本测试包）：
+                        // 若此前未验证过高于本机的正式版本，按“已是最新”处理而非误报无法联网；
+                        // 若此前已验证过更高正式版本，说明当前可达镜像缓存陈旧，拒绝覆盖已缓存更新。
+                        if (highestVerified <= currentVersionCode && probeOutcome.result.manifest.versionCode <= currentVersionCode) {
+                            (probeOutcome.result.route as? GitHubRoute.Proxy)?.let { proxy ->
+                                prefs.setLastWorkingUpdateProxy(proxy.prefix)
+                            }
+                            probeOutcome.result
+                        } else {
+                            throw IllegalStateException("加速镜像缓存尚未同步最新版本，请稍后重试")
+                        }
+                    }
+                    GitHubProbeOutcome.SignatureMismatch ->
+                        throw IllegalStateException("已连接更新源，但当前安装包签名与官方发布源不一致，无法验证更新")
+                    GitHubProbeOutcome.Unreachable ->
+                        throw IllegalStateException("无法连接 GitHub 及国内加速镜像，请检查网络后重试")
+                }
 
                 val manifest = probeResult.manifest
                 lastAutoCheckFailedAtMs = 0L
