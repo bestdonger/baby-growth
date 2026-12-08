@@ -14,8 +14,10 @@ import com.family.babygrowth.BuildConfig
 import com.family.babygrowth.data.AppPrefs
 import com.family.babygrowth.data.sync.S3SigV4
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -563,6 +565,8 @@ class AppUpdateManager(
 
     private val checkMutex = Mutex()
     private val stateLock = Any()
+    private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeAutoUpdateJob = AtomicReference<Job?>(null)
     private val activeCall = AtomicReference<Call?>(null)
     @Volatile
     private var activeDownloadJob: Job? = null
@@ -677,7 +681,7 @@ class AppUpdateManager(
                     try {
                         response.use { resp ->
                             if (resp.code != 200) {
-                                if (cont.isActive) cont.resume(null)
+                                if (cont.isActive) cont.resumeWithException(GitHubHttpStatusException(resp.code))
                                 return
                             }
                             val text = readBoundedUtf8(resp.body.byteStream(), GitHubUpdatePolicy.MAX_MANIFEST_BYTES)
@@ -745,6 +749,37 @@ class AppUpdateManager(
                 _readyUpdate.value = null
                 null
             }
+        }
+    }
+
+    /**
+     * 在进程级作用域触发后台静默检查与预下载，避免 Activity 重建（旋屏、切深浅色、同步配置变更）打断下载。
+     * 已有后台检查/下载进行中时自动去重忽略。
+     */
+    fun triggerBackgroundAutoUpdate(
+        delayMs: Long = 0L,
+        currentVersionCode: Int = BuildConfig.VERSION_CODE,
+    ) {
+        val current = activeAutoUpdateJob.get()
+        if (current != null && current.isActive) return
+        val job = managerScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            if (delayMs > 0L) delay(delayMs)
+            runCatching { checkAndAutoDownloadInBackground(currentVersionCode) }
+                .onFailure { if (it is CancellationException) throw it }
+        }
+        if (!activeAutoUpdateJob.compareAndSet(current, job)) {
+            job.cancel()
+            return
+        }
+        job.invokeOnCompletion { activeAutoUpdateJob.compareAndSet(job, null) }
+        job.start()
+    }
+
+    /** 在进程级作用域发起交互式下载，确保旋转屏幕或切深浅色不中断正在进行的手动更新下载 */
+    fun startDownload(manifest: AppReleaseManifest) {
+        managerScope.launch {
+            runCatching { downloadAndVerify(manifest, silent = false) }
+                .onFailure { if (it is CancellationException) throw it }
         }
     }
 
@@ -873,8 +908,10 @@ class AppUpdateManager(
                     }
                     GitHubProbeOutcome.SignatureMismatch ->
                         throw IllegalStateException("已连接更新源，但当前安装包签名与官方发布源不一致，无法验证更新")
-                    GitHubProbeOutcome.Unreachable ->
-                        throw IllegalStateException("无法连接 GitHub 及国内加速镜像，请检查网络后重试")
+                    is GitHubProbeOutcome.Unreachable -> {
+                        val detail = probeOutcome.diagnosticSummary.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+                        throw IllegalStateException("无法连接 GitHub 及国内加速镜像，请检查网络后重试$detail")
+                    }
                 }
 
                 val manifest = probeResult.manifest

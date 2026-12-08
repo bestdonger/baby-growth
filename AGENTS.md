@@ -35,7 +35,7 @@
 ## 二、项目定位与核心技术栈
 
 - **应用**：`com.family.babygrowth`（「宝宝成长记」），纯本地离线优先 + 家庭私有云增量同步 Android 应用。
-- **技术栈**：Kotlin、Jetpack Compose + Material 3、Room SQLite（当前 Schema `v5`）、WorkManager、OkHttp、Coil 3、kotlinx.serialization。
+- **技术栈**：Kotlin、Jetpack Compose + Material 3、Room SQLite（当前 Schema `v9`）、WorkManager、OkHttp、Coil 3、kotlinx.serialization。
 - **产品红线（DO NOT BUILD）**：
   - 不做广告、社交动态、资讯流、打卡焦虑或商业推广；
   - 不做医疗诊断、过敏自动判定或退烧药自动剂量计算（仅忠实记录客观事实方便家人与医生核对）。
@@ -52,6 +52,18 @@
 3. **云同步与备份向后兼容**：
    - 云同步 `state.json.gz` 维持协议版本 `2`（旧端开启 `ignoreUnknownKeys` 可平滑读写）；新增字段须提供默认值并在必要时使用 `@EncodeDefault(EncodeDefault.Mode.NEVER)` 保持增量包轻量；
    - 本地完整 `.zip` 备份保留流式写入与照片 SHA-256 校验和，staging 阶段校验失败必须立即中止恢复以保护本机数据。
+4. **日记时间戳契约（Room v9）**：
+   - 日记排序与全站展示/检索/导出统一读取 `DiaryEntry.effectiveCreatedAt()`，**严禁使用 `updatedAt`**；
+   - 仅允许用户在编辑页通过日期选择器显式改期（保留原 `HH:mm:ss`）并推进 `createdAtUpdatedAt`，改文案/增删媒体/改署名/发评论绝不自动改动 `createdAt`，同时镜像 `time = createdAt` 兼容旧端；
+   - `FamilySyncMerger` 的字段级 LWW 合并必须严格满足幂等性、交换律与 N 路 WebDAV 结合律；带显式改期（`createdAtUpdatedAt > 0`）的 payload 必须触发 `BackupPayload.hasV51FamilyData()` 强制落盘设备独占 WebDAV 同步头。
+5. **云同步媒体响应式加载铁律**：
+   - S3/WebDAV 云同步采用「先写 Room 库、后下缺失媒体」顺序，**禁止在 UI 中直接把 `photoStore.fileOfOrNull(path)` 传给 Coil `AsyncImage`**（否则文件未落盘时 Coil 会永久停在空白 Error 态）；
+   - 所有本地媒体渲染入口必须使用 `rememberExistingMediaFile(photoStore, path)`（未落盘时展示柔和占位、落盘瞬间自动重载）；任何落盘/恢复/切目录路径必须调用 `photoStore.notifyMediaDownloaded(...)`。
+6. **已确认的 UI/UX 视觉约定（避免反复走回头路）**：
+   - **手记时间轴**：按宝宝真实月龄周期分组（`birth.plusMonths(m)`，如 `4个月 2026.11.25–12.24`、`出生首月`），不按自然月分组；同日多篇在日期头右侧显示 `共N篇`；每张卡片右上角统一显示轻量日期+时分秒（`12月7日 16:25:11`，跨年带年份）；不加顶部悬浮吸顶日期栏；
+   - **底 Tab 导航栏**：全宽贴底固定导航栏（无缝延伸覆盖 `navigationBarsPadding()`），不使用底部留缝的悬浮胶囊；
+   - **日记详情顶栏**：月龄以柔和胶囊置于作者名右侧（`FlowRow` 防孤字折行），第二行专显完整创建时间；
+   - **全屏看图放缩**：双击放缩与捏合回弹必须使用单进度无过冲 `spring` 驱动 `graphicsLayer`（零逐帧重组），动画落定后再升/降 4K 缓冲。
 
 ---
 
@@ -65,7 +77,10 @@
    ./gradlew testDebugUnitTest lintDebug --no-daemon
    ```
    - 门禁要求：**全部单元测试 100% 通过**、**Android Lint 0 Error / 0 Warning**。
+   - Lint 统计以 `app/build/reports/lint-results-debug.sarif` 为准，代码级问题必须为 `0`（不因外部依赖新版本提示 `NewerVersionAvailable` 在功能中途擅自升级 Kotlin/AGP）。
 2. **发版前必跑 Codex 只读审查**：
    - 每次功能升级发版前，必须使用 Codex 只读模式（`--sandbox read-only`，禁止读取 `local.properties` 等私密文件）审查全部未提交变更，清零 P0 / P1 / P2 问题后方可提交与发版。
 3. **发版校验**：
    - 通过 `apksigner + aapt2` 强校验（包名、版本号、家族签名指纹）后才允许上传发布产物。
+4. **GitHub Actions 发版防误触**：
+   - `.github/workflows/release.yml` 会对每个推送的 `v*` Tag 触发完整构建与发版；本地累积多个版本后仅推送 `master` 与目标发版 Tag（`git push origin master refs/tags/vX.Y`），**严禁 `git push --tags`**。

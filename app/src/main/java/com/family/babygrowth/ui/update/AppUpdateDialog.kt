@@ -138,7 +138,7 @@ fun AppUpdateDialogHost(manager: AppUpdateManager) {
                 },
                 confirmButton = {
                     com.family.babygrowth.ui.components.KeepsakePrimaryButton(
-                        onClick = { scope.launch { manager.downloadAndVerify(m) } },
+                        onClick = { manager.startDownload(m) },
                     ) { Text("立即下载更新") }
                 },
                 dismissButton = {
@@ -273,7 +273,7 @@ fun AppUpdateDialogHost(manager: AppUpdateManager) {
                 confirmButton = {
                     val m = s.manifest
                     if (m != null) {
-                        Button(onClick = { scope.launch { manager.downloadAndVerify(m) } }) {
+                        Button(onClick = { manager.startDownload(m) }) {
                             Text("重试下载")
                         }
                     } else {

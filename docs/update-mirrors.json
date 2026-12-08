@@ -1,9 +1,13 @@
 {
   "version": 1,
   "proxies": [
-    "https://gh-proxy.com/",
     "https://hk.gh-proxy.com/",
+    "https://gh-proxy.org/",
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+    "https://gh.catmak.name/",
     "https://cdn.gh-proxy.com/",
-    "https://ghfast.top/"
+    "https://gh.dpik.top/",
+    "https://ghproxy.vip/"
   ]
 }

@@ -7,11 +7,16 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.net.URI
+import java.net.UnknownHostException
 import java.security.PublicKey
 import java.security.Signature
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.SSLException
 
 sealed interface GitHubRoute {
     val label: String
@@ -41,11 +46,13 @@ data class GitHubProbeResult(
     val discoveredProxies: List<String> = emptyList(),
 )
 
+class GitHubHttpStatusException(val code: Int) : IOException("HTTP $code")
+
 sealed interface GitHubProbeOutcome {
     data class Found(val result: GitHubProbeResult) : GitHubProbeOutcome
     data class VerifiedBelowFloor(val result: GitHubProbeResult) : GitHubProbeOutcome
     data object SignatureMismatch : GitHubProbeOutcome
-    data object Unreachable : GitHubProbeOutcome
+    data class Unreachable(val diagnosticSummary: String = "") : GitHubProbeOutcome
 }
 
 @Serializable
@@ -126,10 +133,12 @@ object GitHubUpdatePolicy {
     const val MAX_APK_BYTES = 120L * 1024L * 1024L
 
     val BUILT_IN_PROXIES: List<String> = listOf(
-        "https://gh-proxy.com/",
         "https://hk.gh-proxy.com/",
-        "https://cdn.gh-proxy.com/",
+        "https://gh-proxy.org/",
+        "https://gh-proxy.com/",
         "https://ghfast.top/",
+        "https://gh.catmak.name/",
+        "https://cdn.gh-proxy.com/",
     )
 
     private val REPO_SLUG_REGEX = Regex("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
@@ -169,8 +178,11 @@ object GitHubUpdatePolicy {
         val cleanRepo = repo.trim()
         if (!isValidRepoSlug(cleanRepo)) return emptyList()
         return listOf(
-            "https://cdn.jsdelivr.net/gh/$cleanRepo@master/docs/update-mirrors.json",
             "https://fastly.jsdelivr.net/gh/$cleanRepo@master/docs/update-mirrors.json",
+            "https://cdn.jsdelivr.net/gh/$cleanRepo@master/docs/update-mirrors.json",
+            "https://testingcf.jsdelivr.net/gh/$cleanRepo@master/docs/update-mirrors.json",
+            "https://gcore.jsdelivr.net/gh/$cleanRepo@master/docs/update-mirrors.json",
+            "https://raw.githubusercontent.com/$cleanRepo/master/docs/update-mirrors.json",
         )
     }
 
@@ -560,6 +572,37 @@ class GitHubUpdateProber(
         private val lock = Any()
         private var bestBelowFloor: GitHubProbeResult? = null
         private var sawSignatureMismatch: Boolean = false
+        private var routesTried: Int = 0
+        private var timeouts: Int = 0
+        private var dnsErrors: Int = 0
+        private var tlsErrors: Int = 0
+        private val httpCodes = LinkedHashMap<Int, Int>()
+        private var invalidPayloads: Int = 0
+        private var otherIoErrors: Int = 0
+
+        fun recordAttempt() {
+            synchronized(lock) { routesTried++ }
+        }
+
+        fun recordFetchFailure(t: Throwable) {
+            synchronized(lock) {
+                when (t) {
+                    is GitHubHttpStatusException -> httpCodes[t.code] = (httpCodes[t.code] ?: 0) + 1
+                    is SocketTimeoutException, is InterruptedIOException -> timeouts++
+                    is UnknownHostException -> dnsErrors++
+                    is SSLException -> tlsErrors++
+                    else -> otherIoErrors++
+                }
+            }
+        }
+
+        fun recordNullResponse() {
+            synchronized(lock) { invalidPayloads++ }
+        }
+
+        fun recordInvalidPayload() {
+            synchronized(lock) { invalidPayloads++ }
+        }
 
         fun recordBelowFloor(result: GitHubProbeResult) {
             synchronized(lock) {
@@ -573,6 +616,28 @@ class GitHubUpdateProber(
         fun recordSignatureMismatch() {
             synchronized(lock) {
                 sawSignatureMismatch = true
+            }
+        }
+
+        private fun formatSummaryLocked(): String {
+            if (routesTried <= 0) return ""
+            val parts = mutableListOf<String>()
+            if (timeouts > 0) parts.add("超时×$timeouts")
+            if (dnsErrors > 0) parts.add("DNS失败×$dnsErrors")
+            if (tlsErrors > 0) parts.add("TLS异常×$tlsErrors")
+            if (httpCodes.isNotEmpty()) {
+                val topHttp = httpCodes.entries
+                    .sortedByDescending { it.value }
+                    .take(2)
+                    .joinToString("/") { (code, cnt) -> if (cnt > 1) "${code}×$cnt" else "$code" }
+                parts.add("HTTP $topHttp")
+            }
+            if (invalidPayloads > 0) parts.add("非清单响应×$invalidPayloads")
+            if (otherIoErrors > 0) parts.add("连接失败×$otherIoErrors")
+            return if (parts.isEmpty()) {
+                "已测 ${routesTried} 线路"
+            } else {
+                "已测 ${routesTried} 线路：${parts.joinToString("、")}"
             }
         }
 
@@ -591,7 +656,7 @@ class GitHubUpdateProber(
                 return if (sawSignatureMismatch) {
                     GitHubProbeOutcome.SignatureMismatch
                 } else {
-                    GitHubProbeOutcome.Unreachable
+                    GitHubProbeOutcome.Unreachable(formatSummaryLocked())
                 }
             }
         }
@@ -612,7 +677,7 @@ class GitHubUpdateProber(
         minAllowedVersionCode: Int = 1,
         onProxySelected: (String) -> Unit = {},
     ): GitHubProbeOutcome {
-        if (!GitHubUpdatePolicy.isValidRepoSlug(repo)) return GitHubProbeOutcome.Unreachable
+        if (!GitHubUpdatePolicy.isValidRepoSlug(repo)) return GitHubProbeOutcome.Unreachable()
         val targetManifestUrl = GitHubUpdatePolicy.manifestUrl(repo)
         val triedProxies = LinkedHashSet<String>()
         val diagnostics = ProbeDiagnostics()
@@ -734,13 +799,19 @@ class GitHubUpdateProber(
         minAllowedVersionCode: Int,
         diagnostics: ProbeDiagnostics,
     ): AppReleaseManifest? {
+        diagnostics.recordAttempt()
         val raw = try {
             fetchText(route.buildUrl(targetManifestUrl), timeoutMs)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Throwable) {
-            null
-        } ?: return null
+        } catch (t: Throwable) {
+            diagnostics.recordFetchFailure(t)
+            return null
+        }
+        if (raw == null) {
+            diagnostics.recordNullResponse()
+            return null
+        }
         return when (val status = parseManifestOutcome(raw, minAllowedVersionCode)) {
             is ManifestParseStatus.Accepted -> status.manifest
             is ManifestParseStatus.VerifiedBelowFloor -> {
@@ -751,7 +822,10 @@ class GitHubUpdateProber(
                 diagnostics.recordSignatureMismatch()
                 null
             }
-            ManifestParseStatus.Invalid -> null
+            ManifestParseStatus.Invalid -> {
+                diagnostics.recordInvalidPayload()
+                null
+            }
         }
     }
 

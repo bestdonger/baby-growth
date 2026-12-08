@@ -6,6 +6,7 @@ import com.family.babygrowth.data.update.DownloadSpeedEvaluator
 import com.family.babygrowth.data.update.ProxySpeedRanking
 import com.family.babygrowth.data.update.ProxySpeedStat
 import com.family.babygrowth.data.update.SustainedLowSpeedTracker
+import com.family.babygrowth.data.update.GitHubHttpStatusException
 import com.family.babygrowth.data.update.GitHubProbeOutcome
 import com.family.babygrowth.data.update.GitHubRoute
 import com.family.babygrowth.data.update.GitHubUpdatePolicy
@@ -489,14 +490,25 @@ class GitHubUpdateRouterTest {
         val sigOutcome = sigMismatchProber.probeManifestDetailed(cachedProxy = null, minAllowedVersionCode = 68)
         assertEquals(GitHubProbeOutcome.SignatureMismatch, sigOutcome)
 
-        // 3. Truly unreachable network -> Unreachable
+        // 3. Truly unreachable network -> Unreachable with concise diagnostic breakdown
         val offlineProber = GitHubUpdateProber(
             repo = "bestdonger/baby-growth",
-            builtInProxies = listOf("https://p1.example.com/"),
+            builtInProxies = listOf("https://p1.example.com/", "https://p2.example.com/"),
             mirrorListUrls = emptyList(),
-            fetchText = { _, _ -> throw IOException("network down") },
+            fetchText = { url, _ ->
+                when {
+                    url.startsWith("https://p1.example.com/") -> throw java.net.SocketTimeoutException("read timed out")
+                    url.startsWith("https://p2.example.com/") -> throw GitHubHttpStatusException(502)
+                    else -> throw java.net.UnknownHostException("github.com")
+                }
+            },
         )
         val offlineOutcome = offlineProber.probeManifestDetailed(cachedProxy = null, minAllowedVersionCode = 68)
-        assertEquals(GitHubProbeOutcome.Unreachable, offlineOutcome)
+        assertTrue(offlineOutcome is GitHubProbeOutcome.Unreachable)
+        val diag = (offlineOutcome as GitHubProbeOutcome.Unreachable).diagnosticSummary
+        assertTrue("Expected route count in diagnosticSummary: $diag", diag.contains("已测 3 线路"))
+        assertTrue("Expected timeout in diagnosticSummary: $diag", diag.contains("超时×1"))
+        assertTrue("Expected DNS error in diagnosticSummary: $diag", diag.contains("DNS失败×1"))
+        assertTrue("Expected HTTP 502 in diagnosticSummary: $diag", diag.contains("HTTP 502"))
     }
 }

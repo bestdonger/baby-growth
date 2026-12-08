@@ -283,7 +283,7 @@ private fun BabyGrowthAppRoot(
                     ) {
                         scope.launch { container.webDavSync.syncNow(isBackgroundAuto = true) }
                     }
-                    scope.launch { container.appUpdateManager.checkAndAutoDownloadInBackground() }
+                    container.appUpdateManager.triggerBackgroundAutoUpdate()
                 }
                 Lifecycle.Event.ON_STOP -> {
                     container.webDavSync.flushPendingUploadToBackground()
@@ -304,13 +304,10 @@ private fun BabyGrowthAppRoot(
         }
     }
 
-    // 启动时立即恢复已校验的本地安装包缓存；3 秒后静默检查并后台自动下载新版本（不弹窗打扰）
+    // 启动时立即恢复已校验的本地安装包缓存；3 秒后在进程级作用域静默检查并后台自动下载（不因旋屏/改同步配置中断）
     LaunchedEffect(Unit) {
         container.appUpdateManager.restoreReadyUpdateFromCache()
-    }
-    LaunchedEffect(syncConfig.isConfigured, syncConfig.provider, syncConfig.s3Bucket) {
-        delay(3_000L)
-        container.appUpdateManager.checkAndAutoDownloadInBackground()
+        container.appUpdateManager.triggerBackgroundAutoUpdate(delayMs = 3_000L)
     }
 
     val children by container.repo.children.collectAsState(initial = null)
