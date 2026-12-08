@@ -278,7 +278,8 @@ internal fun WebDavSyncManager.uploadWebDavSplitSnapshot(
             if (!resp.isSuccessful) throw IllegalStateException("上传设备独占同步头失败（HTTP ${resp.code}）")
         }
     }
-    if (cleanPayload.hasV51FamilyData()) {
+    val hasWeakPreviousEtag = previousV2Snap?.etag?.trimStart()?.startsWith("W/", ignoreCase = true) == true
+    if (cleanPayload.hasV51FamilyData() || hasWeakPreviousEtag) {
         writeOwnHead()
     } else {
         runCatching { writeOwnHead() }.onFailure { t ->
