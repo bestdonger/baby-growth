@@ -7,6 +7,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -76,6 +77,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -574,12 +576,18 @@ fun CareScreen(
                         }
                     }
 
-                    // 单行稳定横向分类条：去掉会引起宽度抖动的动态勾选图标，点击时不强制滚动
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        CareFilter.entries.forEach { f ->
+                    // 单行稳定横向分类条：宽屏/常规字号等宽平铺；窄屏或大字号自动折行防裁切
+                    val filterSpacing = 5.dp
+                    val filterLabelStyle = MaterialTheme.typography.labelMedium
+                    val maxFilterChars = remember { CareFilter.entries.maxOf { it.label.length } }
+                    val chipMinWidth = with(LocalDensity.current) {
+                        maxOf(48.dp, filterLabelStyle.fontSize.toDp() * maxFilterChars + 12.dp)
+                    }
+                    val singleRowMinWidth = chipMinWidth * CareFilter.entries.size +
+                        filterSpacing * (CareFilter.entries.size - 1)
+                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                        val useSingleRow = maxWidth >= singleRowMinWidth
+                        val renderFilterChip: @Composable (CareFilter, Modifier) -> Unit = { f, chipModifier ->
                             val isSelected = filter == f
                             Surface(
                                 onClick = {
@@ -594,18 +602,41 @@ fun CareScreen(
                                     width = if (isSelected) 1.2.dp else 0.8.dp,
                                     color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
                                 ),
-                                modifier = Modifier.weight(1f),
+                                modifier = chipModifier,
                             ) {
                                 Text(
                                     text = f.label,
-                                    style = MaterialTheme.typography.labelMedium,
+                                    style = filterLabelStyle,
                                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                                     color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                                     textAlign = TextAlign.Center,
                                     maxLines = 1,
                                     softWrap = false,
-                                    modifier = Modifier.padding(vertical = 8.dp),
+                                    modifier = Modifier.padding(
+                                        horizontal = if (useSingleRow) 4.dp else 10.dp,
+                                        vertical = 8.dp,
+                                    ),
                                 )
+                            }
+                        }
+                        if (useSingleRow) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(filterSpacing),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                CareFilter.entries.forEach { f ->
+                                    renderFilterChip(f, Modifier.weight(1f))
+                                }
+                            }
+                        } else {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(filterSpacing),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                CareFilter.entries.forEach { f ->
+                                    renderFilterChip(f, Modifier.sizeIn(minWidth = 48.dp))
+                                }
                             }
                         }
                     }
