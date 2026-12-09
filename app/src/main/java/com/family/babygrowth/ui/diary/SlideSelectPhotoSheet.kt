@@ -27,13 +27,13 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -920,23 +920,27 @@ fun SlideSelectPhotoSheet(
                                     )
                                 }
                             } else {
-                                // 右上角序号圆标
+                                // 右上角序号圆标（1~9 正圆，10+ 自动微展为胶囊避免两位数拥挤折行）
+                                val orderNumber = orderIdx + 1
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
                                         .padding(5.dp)
-                                        .size(22.dp)
+                                        .defaultMinSize(minWidth = 22.dp, minHeight = 22.dp)
                                         .clip(CircleShape)
                                         .background(if (isSelected) primaryColor else Color.Black.copy(alpha = 0.35f))
-                                        .border(1.5.dp, Color.White, CircleShape),
+                                        .border(1.5.dp, Color.White, CircleShape)
+                                        .padding(horizontal = if (isSelected && orderNumber >= 10) 5.dp else 0.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     if (isSelected) {
                                         Text(
-                                            text = "${orderIdx + 1}",
+                                            text = "$orderNumber",
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.Bold,
                                             color = onPrimaryColor,
+                                            maxLines = 1,
+                                            softWrap = false,
                                         )
                                     }
                                 }

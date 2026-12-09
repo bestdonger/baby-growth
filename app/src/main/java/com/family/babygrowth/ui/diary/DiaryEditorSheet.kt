@@ -218,6 +218,7 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
 
+internal const val DIARY_MEDIA_MAX_PICK_COUNT = 20
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -392,7 +393,7 @@ internal fun DiaryEditorSheet(
         importingPhotos = true
         importNotice = null
         saveError = null
-        val maxPerBatch = 9
+        val maxPerBatch = DIARY_MEDIA_MAX_PICK_COUNT
         editorScope.launch {
             val importedPhotos = mutableListOf<String>()
             val importedVideos = mutableListOf<DiaryVideo>()
@@ -433,7 +434,7 @@ internal fun DiaryEditorSheet(
                 var acceptedCount = 0
 
                 for (idx in rawItems.indices) {
-                    // 单次最多导入 9 项：填满 9 个名额后立刻中止，避免 ACTION_OPEN_DOCUMENT 多选上百项时继续探测阻塞编辑器
+                    // 单次最多导入 maxPerBatch 项：填满名额后立刻中止，避免 ACTION_OPEN_DOCUMENT 多选上百项时继续探测阻塞编辑器
                     if (acceptedCount >= maxPerBatch) {
                         skippedExtraCount += rawItems.size - idx
                         break
@@ -584,7 +585,7 @@ internal fun DiaryEditorSheet(
     }
 
     val picker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 9),
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = DIARY_MEDIA_MAX_PICK_COUNT),
     ) { uris ->
         importSelectedUris(uris)
     }
@@ -1540,7 +1541,7 @@ internal fun DiaryEditorSheet(
 
     if (showSlidePhotoSheet) {
         SlideSelectPhotoSheet(
-            maxSelection = 9,
+            maxSelection = DIARY_MEDIA_MAX_PICK_COUNT,
             allowVideos = true,
             usedMediaMatcher = usedMediaMatcher,
             isMatcherReady = isMatcherReady,

@@ -12,6 +12,7 @@ import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.db.DiaryComment
 import com.family.babygrowth.data.db.DiaryEntry
 import com.family.babygrowth.data.db.Photo
+import com.family.babygrowth.ui.diary.DIARY_MEDIA_MAX_PICK_COUNT
 import com.family.babygrowth.ui.diary.DiaryGalleryHelper
 import com.family.babygrowth.ui.diary.SlideSelectHelper
 import org.junit.Assert.assertEquals
@@ -333,5 +334,28 @@ class DiaryTimeAndPhotoDedupeTest {
             disabledIds = disabled,
         )
         assertEquals(listOf(3L, 4L), deselectRetracted)
+    }
+
+    @Test
+    fun diaryMediaMaxPickCountIsTwentyAndSlideSelectRespectsIt() {
+        assertEquals(20, DIARY_MEDIA_MAX_PICK_COUNT)
+
+        val allIds = (1L..25L).toList()
+        val picked = SlideSelectHelper.applyDragRange(
+            baseSelection = emptyList(),
+            allIds = allIds,
+            anchorIndex = 0,
+            currentIndex = 24,
+            selectMode = true,
+            maxSelection = DIARY_MEDIA_MAX_PICK_COUNT,
+        )
+        assertEquals((1L..20L).toList(), picked)
+
+        val extraAttempt = SlideSelectHelper.toggleSingle(
+            current = picked,
+            id = 21L,
+            maxSelection = DIARY_MEDIA_MAX_PICK_COUNT,
+        )
+        assertEquals(picked, extraAttempt)
     }
 }
