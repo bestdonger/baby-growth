@@ -21,6 +21,8 @@ object MediaCompressionPolicy {
     // ==================== 照片标准 ====================
     const val PHOTO_MAX_EDGE_PX = 4096
     const val PHOTO_MAX_PIXELS = 12_582_912L // 4096 * 3072 (12.6 MP)
+    const val PHOTO_HEIC_QUALITY = 88
+    const val PHOTO_HEIC_FALLBACK_QUALITY = 84
     const val PHOTO_WEBP_QUALITY = 88
     const val PHOTO_WEBP_FALLBACK_QUALITY = 85
     const val PHOTO_JPEG_FALLBACK_QUALITY = 88
@@ -93,6 +95,15 @@ object MediaCompressionPolicy {
         return raw.toLong().coerceIn(PHOTO_PASSTHROUGH_MIN_BYTES, PHOTO_PASSTHROUGH_MAX_BYTES)
     }
 
+    /** 判断 MIME 是否为支持智能无损直通的合规静态照片格式（JPEG / WebP / HEIC / HEIF） */
+    fun isPassthroughPhotoMime(mime: String): Boolean {
+        val normalized = mime.lowercase().trim()
+        return normalized == "image/jpeg" ||
+            normalized == "image/webp" ||
+            normalized == "image/heic" ||
+            normalized == "image/heif"
+    }
+
     /**
      * 判断静态照片是否满足「正向合规且体积已足够紧凑，可直接字节级无损直通」。
      */
@@ -105,8 +116,7 @@ object MediaCompressionPolicy {
     ): Boolean {
         if (!isUprightOrientation) return false
         if (width <= 0 || height <= 0 || sizeBytes !in 1..PHOTO_MAX_BYTES) return false
-        val normalizedMime = mime.lowercase().trim()
-        if (normalizedMime != "image/jpeg" && normalizedMime != "image/webp") return false
+        if (!isPassthroughPhotoMime(mime)) return false
         if (max(width, height) > PHOTO_MAX_EDGE_PX) return false
         if (width.toLong() * height.toLong() > PHOTO_MAX_PIXELS) return false
         return sizeBytes <= photoPassthroughMaxBytes(width, height)
@@ -312,4 +322,98 @@ object MediaCompressionPolicy {
      */
     fun posterExtractTimeUs(durationMs: Long): Long =
         if (durationMs >= 1_000L) VIDEO_POSTER_TIME_US else 0L
+
+    /**
+     * 计算视频转码过程中的归一化进度（0f..0.99f；完成后由调用方置 1f），避免非法/未知时长导致 NaN 或越界。
+     */
+    fun computeTranscodeProgress(presentationTimeUs: Long, durationMs: Long): Float {
+        if (durationMs <= 0L || presentationTimeUs <= 0L) return 0f
+        val durationUs = durationMs * 1_000.0
+        val ratio = presentationTimeUs.toDouble() / durationUs
+        if (!ratio.isFinite()) return 0f
+        return ratio.toFloat().coerceIn(0f, 0.99f)
+    }
+
+    /**
+     * 构造符合 JEITA CP-3451C 规范的极简 EXIF 数据块（`Exif\0\0` + Big-Endian TIFF 头 + IFD0 + 可选 ExifIFD），
+     * 仅保留拍摄日期（DateTimeOriginal / DateTime）并写入正向 Orientation=1，零 GPS 信息，供 HeifWriter.addExifData 使用。
+     */
+    fun buildMinimalExifBlock(dateTimeOriginal: String?, dateTime: String?): ByteArray? {
+        val dtBytes = dateTime?.trim()
+            ?.filter { ch -> ch.code in 0x20..0x7E }
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { "$it\u0000".toByteArray(Charsets.US_ASCII) }
+        val origBytes = dateTimeOriginal?.trim()
+            ?.filter { ch -> ch.code in 0x20..0x7E }
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { "$it\u0000".toByteArray(Charsets.US_ASCII) }
+        if (dtBytes == null && origBytes == null) return null
+
+        val ifd0Count = 1 + (if (dtBytes != null) 1 else 0) + (if (origBytes != null) 1 else 0)
+        val ifd0Offset = 8
+        val ifd0Size = 2 + ifd0Count * 12 + 4
+        val exifIfdOffset = ifd0Offset + ifd0Size
+        val exifIfdSize = if (origBytes != null) 2 + 12 + 4 else 0
+        var nextDataOffset = exifIfdOffset + exifIfdSize
+
+        val dtOffset = if (dtBytes != null && dtBytes.size > 4) {
+            val off = nextDataOffset
+            nextDataOffset += dtBytes.size
+            off
+        } else {
+            0
+        }
+        val origOffset = if (origBytes != null && origBytes.size > 4) {
+            val off = nextDataOffset
+            nextDataOffset += origBytes.size
+            off
+        } else {
+            0
+        }
+
+        val out = java.io.ByteArrayOutputStream(6 + nextDataOffset)
+        fun writeU16(v: Int) {
+            out.write((v ushr 8) and 0xFF)
+            out.write(v and 0xFF)
+        }
+        fun writeU32(v: Int) {
+            out.write((v ushr 24) and 0xFF)
+            out.write((v ushr 16) and 0xFF)
+            out.write((v ushr 8) and 0xFF)
+            out.write(v and 0xFF)
+        }
+        fun writeAsciiValueOrOffset(bytes: ByteArray, dataOffset: Int) {
+            if (bytes.size <= 4) {
+                out.write(bytes)
+                repeat(4 - bytes.size) { out.write(0) }
+            } else {
+                writeU32(dataOffset)
+            }
+        }
+
+        out.write(byteArrayOf('E'.code.toByte(), 'x'.code.toByte(), 'i'.code.toByte(), 'f'.code.toByte(), 0, 0))
+        out.write(byteArrayOf('M'.code.toByte(), 'M'.code.toByte(), 0x00, 0x2A))
+        writeU32(ifd0Offset)
+
+        writeU16(ifd0Count)
+        writeU16(0x0112); writeU16(3); writeU32(1); writeU16(1); writeU16(0)
+        if (dtBytes != null) {
+            writeU16(0x0132); writeU16(2); writeU32(dtBytes.size); writeAsciiValueOrOffset(dtBytes, dtOffset)
+        }
+        if (origBytes != null) {
+            writeU16(0x8769); writeU16(4); writeU32(1); writeU32(exifIfdOffset)
+        }
+        writeU32(0)
+
+        if (origBytes != null) {
+            writeU16(1)
+            writeU16(0x9003); writeU16(2); writeU32(origBytes.size); writeAsciiValueOrOffset(origBytes, origOffset)
+            writeU32(0)
+        }
+
+        if (dtBytes != null && dtBytes.size > 4) out.write(dtBytes)
+        if (origBytes != null && origBytes.size > 4) out.write(origBytes)
+
+        return out.toByteArray()
+    }
 }

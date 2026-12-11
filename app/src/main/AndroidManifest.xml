@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- 硬件 HEIC 编码（androidx.heifwriter 要求 API 29+），运行时严格仅在 Android 10+ 触发，低版本自动回退 WebP/JPEG -->
+    <uses-sdk tools:overrideLibrary="androidx.heifwriter" />
 
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

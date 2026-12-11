@@ -12,8 +12,8 @@ val localProps = Properties().apply {
     val f = rootProject.file("local.properties")
     if (f.exists()) f.inputStream().use { load(it) }
 }
-val appVersionCode = 70
-val appVersionName = "5.34"
+val appVersionCode = 71
+val appVersionName = "5.35"
 val expectedApplicationId = "com.family.babygrowth"
 val expectedSignerSha256 = (
     project.findProperty("signing.expectedSha256")?.toString()
@@ -93,7 +93,7 @@ android {
 
     defaultConfig {
         applicationId = expectedApplicationId
-        minSdk = 26
+        minSdk = 28
         targetSdk = 37
         versionCode = appVersionCode
         versionName = appVersionName
@@ -135,6 +135,7 @@ room { schemaDirectory("$projectDir/schemas") }
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.exifinterface)
+    implementation(libs.androidx.heifwriter)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)

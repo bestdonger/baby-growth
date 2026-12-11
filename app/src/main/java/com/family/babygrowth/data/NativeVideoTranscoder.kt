@@ -121,7 +121,11 @@ private data class TranscodedAudioStaging(
  */
 object NativeVideoTranscoder {
     private val transcodeMutex = Mutex()
-    private const val TIMEOUT_US = 10_000L
+    private const val POLL_NON_BLOCKING_US = 0L
+    private const val IDLE_WAIT_US = 2_000L
+    private const val MAX_INPUT_BATCH_PER_ITER = 4
+    private const val PROGRESS_EMIT_MIN_DELTA = 0.01f
+    private const val PROGRESS_EMIT_MIN_INTERVAL_MS = 80L
 
     /** 嗅探文件头是否为真实 ISO-BMFF MP4（排除 QuickTime qt 等非 MP4 容器，避免 provider 空 MIME 误判） */
     private fun sniffIsMp4Container(context: Context, uri: Uri): Boolean {
@@ -257,6 +261,7 @@ object NativeVideoTranscoder {
         sourceMime: String,
         sourceSizeBytes: Long,
         outputMp4: File,
+        onProgress: ((Float) -> Unit)? = null,
     ): VideoTranscodeOutcome = withContext(Dispatchers.Default) {
         transcodeMutex.withLock {
             currentCoroutineContext().ensureActive()
@@ -289,7 +294,7 @@ object NativeVideoTranscoder {
                         durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                         metaBitrate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toLongOrNull() ?: 0L
                         metaFps = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)?.toDoubleOrNull() ?: 0.0
-                        if (metaFps <= 0.0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && durationMs > 0L) {
+                        if (metaFps <= 0.0 && durationMs > 0L) {
                             val frameCount = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toLongOrNull() ?: 0L
                             if (frameCount > 0L) {
                                 metaFps = frameCount.toDouble() / (durationMs / 1000.0)
@@ -435,6 +440,7 @@ object NativeVideoTranscoder {
                     // 4. 非 AAC 音轨先行流式转为独立 AAC-LC 临时轨：读取真实解码器输出采样率/声道/PCM 位深，
                     //    由 AAC 编码器产出真实 outputFormat(csd-0) 封装，杜绝静默声道错位或无声
                     if (needsAudioTranscode) {
+                        onProgress?.invoke(0.02f)
                         val stagingAudioFile = File(outputMp4.parentFile, "${outputMp4.name}.audio.m4a")
                         val staged = transcodeAudioTrackToTempM4a(
                             fd = fd,
@@ -451,6 +457,7 @@ object NativeVideoTranscoder {
                         }
                         tempAudioStaging = staged
                         audioBitrate = staged.bitrateBps
+                        onProgress?.invoke(0.12f)
                         if (!MediaCompressionPolicy.isVideoBudgetFeasible(durationMs, audioBitrate)) {
                             return@withLock if (sourceSizeBytes in 1..MediaCompressionPolicy.VIDEO_HARD_MAX_BYTES) {
                                 VideoTranscodeOutcome.PassthroughRecommended
@@ -516,12 +523,18 @@ object NativeVideoTranscoder {
 
                         for (pass in 0..1) {
                             val passStaging = File(outputMp4.parentFile, "${outputMp4.name}.p${encIdx}_${pass}.tmp")
+                            val progressBase = if (needsAudioTranscode) 0.12f else 0f
+                            val progressSpan = 0.99f - progressBase
+                            if (encIdx > 0 || pass > 0) {
+                                onProgress?.invoke(progressBase)
+                            }
                             val passResult = runSingleTranscodePass(
                                 fd = fd,
                                 videoTrackIndex = videoTrackIndex,
                                 audioTrackIndex = audioTrackIndex,
                                 vMime = vMime,
                                 isHdr = isHdr,
+                                durationMs = durationMs,
                                 targetW = targetW,
                                 targetH = targetH,
                                 targetFps = targetFps,
@@ -531,6 +544,11 @@ object NativeVideoTranscoder {
                                 stagedAudioFile = tempAudioStaging?.file,
                                 stagedAudioStartPtsUs = tempAudioStaging?.startPtsUs ?: 0L,
                                 outputStagingMp4 = passStaging,
+                                onProgress = onProgress?.let { cb ->
+                                    { raw ->
+                                        cb((progressBase + raw * progressSpan).coerceIn(0f, 0.99f))
+                                    }
+                                },
                             )
                             when (passResult) {
                                 is PassResult.Success -> {
@@ -593,7 +611,7 @@ object NativeVideoTranscoder {
         targetFps: Int,
         requestedBitrate: Int,
     ): MediaCodec {
-        fun buildFormat(includeProfile: Boolean, includeLevel: Boolean): MediaFormat =
+        fun buildFormat(includeProfile: Boolean, includeLevel: Boolean, fastOfflineMode: Boolean): MediaFormat =
             MediaFormat.createVideoFormat(encoderChoice.mime, targetW, targetH).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, requestedBitrate)
@@ -608,6 +626,10 @@ object NativeVideoTranscoder {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                 }
+                if (fastOfflineMode) {
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                    setInteger(MediaFormat.KEY_PRIORITY, 1)
+                }
                 if (includeProfile && encoderChoice.profile > 0) {
                     setInteger(MediaFormat.KEY_PROFILE, encoderChoice.profile)
                     if (includeLevel && encoderChoice.level > 0) {
@@ -616,7 +638,7 @@ object NativeVideoTranscoder {
                 }
             }
 
-        val attempts = buildList {
+        val profileAttempts = buildList {
             if (encoderChoice.profile > 0 && encoderChoice.level > 0) {
                 add(true to true)
                 add(true to false)
@@ -628,15 +650,20 @@ object NativeVideoTranscoder {
                 add(false to false)
             }
         }
+        // 优先启用离线高速模式（KEY_OPERATING_RATE=Short.MAX_VALUE），部分 OEM 拒绝时自动剥离重配
+        val attempts = buildList {
+            for ((p, l) in profileAttempts) add(Triple(p, l, true))
+            for ((p, l) in profileAttempts) add(Triple(p, l, false))
+        }
         var lastError: Throwable? = null
-        for ((useProfile, useLevel) in attempts) {
+        for ((useProfile, useLevel, fastOfflineMode) in attempts) {
             val codec = if (encoderChoice.codecName != null) {
                 MediaCodec.createByCodecName(encoderChoice.codecName)
             } else {
                 MediaCodec.createEncoderByType(encoderChoice.mime)
             }
             try {
-                codec.configure(buildFormat(useProfile, useLevel), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                codec.configure(buildFormat(useProfile, useLevel, fastOfflineMode), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 return codec
             } catch (t: Throwable) {
                 lastError = t
@@ -646,12 +673,42 @@ object NativeVideoTranscoder {
         throw lastError ?: IllegalStateException("无法配置视频编码器 ${encoderChoice.mime}")
     }
 
+    private fun configureVideoDecoder(
+        vMime: String,
+        formatProvider: () -> MediaFormat,
+        decoderSurface: Surface,
+        isHdr: Boolean,
+    ): MediaCodec {
+        val fastModes = booleanArrayOf(true, false)
+        var lastError: Throwable? = null
+        for (fastOfflineMode in fastModes) {
+            val fmt = formatProvider()
+            if (isHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+            }
+            if (fastOfflineMode) {
+                fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                fmt.setInteger(MediaFormat.KEY_PRIORITY, 1)
+            }
+            val codec = MediaCodec.createDecoderByType(vMime)
+            try {
+                codec.configure(fmt, decoderSurface, null, 0)
+                return codec
+            } catch (t: Throwable) {
+                lastError = t
+                runCatching { codec.release() }
+            }
+        }
+        throw lastError ?: IllegalStateException("无法配置视频解码器 $vMime")
+    }
+
     private suspend fun runSingleTranscodePass(
         fd: java.io.FileDescriptor,
         videoTrackIndex: Int,
         audioTrackIndex: Int,
         vMime: String,
         isHdr: Boolean,
+        durationMs: Long,
         targetW: Int,
         targetH: Int,
         targetFps: Int,
@@ -661,6 +718,7 @@ object NativeVideoTranscoder {
         stagedAudioFile: File?,
         stagedAudioStartPtsUs: Long,
         outputStagingMp4: File,
+        onProgress: ((Float) -> Unit)? = null,
     ): PassResult {
         val extractor = MediaExtractor()
         var stagedAudioExtractor: MediaExtractor? = null
@@ -678,10 +736,6 @@ object NativeVideoTranscoder {
 
         try {
             extractor.setDataSource(fd)
-            val vFmt = extractor.getTrackFormat(videoTrackIndex)
-            if (isHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                vFmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-            }
 
             // 若有先行转码好的 AAC-LC 音频 staging 文件，提前打开并读取其真实封装格式
             var stagedAudioTrackIdx = -1
@@ -720,8 +774,12 @@ object NativeVideoTranscoder {
             val frameWaiter = SurfaceTextureFrameWaiter(surfaceTexture)
             decoderSurface = Surface(surfaceTexture)
 
-            decoder = MediaCodec.createDecoderByType(vMime)
-            decoder.configure(vFmt, decoderSurface, null, 0)
+            decoder = configureVideoDecoder(
+                vMime = vMime,
+                formatProvider = { extractor.getTrackFormat(videoTrackIndex) },
+                decoderSurface = decoderSurface,
+                isHdr = isHdr,
+            )
             // API 31+ 按 Android 官方契约在 configure 后立即检查 inputFormat 是否接受了 HDR->SDR 请求
             if (isHdr) {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
@@ -757,8 +815,25 @@ object NativeVideoTranscoder {
             var encoderDone = false
             var videoSamplesWritten = 0
             var lastProgressMs = android.os.SystemClock.elapsedRealtime()
+            var lastReportedProgress = -1f
+            var lastReportedTimeMs = 0L
             val frameLimiter = MediaCompressionPolicy.FrameRateLimiter(MediaCompressionPolicy.VIDEO_MAX_FPS)
             var sdrOutputConfirmed = !isHdr
+
+            fun maybeEmitProgress(ptsUs: Long) {
+                val cb = onProgress ?: return
+                val raw = MediaCompressionPolicy.computeTranscodeProgress(ptsUs, durationMs)
+                // 预留尾部 3% 给音轨封装与落盘收尾
+                val scaled = (raw * 0.96f).coerceIn(0f, 0.96f)
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (scaled > lastReportedProgress &&
+                    (scaled - lastReportedProgress >= PROGRESS_EMIT_MIN_DELTA || now - lastReportedTimeMs >= PROGRESS_EMIT_MIN_INTERVAL_MS)
+                ) {
+                    lastReportedProgress = scaled
+                    lastReportedTimeMs = now
+                    cb(scaled)
+                }
+            }
 
             fun verifyDecoderOutputColor(outFmt: MediaFormat) {
                 val outTransfer = if (outFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
@@ -779,12 +854,14 @@ object NativeVideoTranscoder {
                 sdrOutputConfirmed = true
             }
 
-            suspend fun drainEncoderOutput(): Boolean {
+            suspend fun drainEncoderOutput(initialWaitUs: Long = POLL_NON_BLOCKING_US): Boolean {
                 var progressed = false
+                var waitUs = initialWaitUs
                 var draining = true
                 while (draining) {
                     currentCoroutineContext().ensureActive()
-                    val encStatus = encoder.dequeueOutputBuffer(encBufInfo, TIMEOUT_US)
+                    val encStatus = encoder.dequeueOutputBuffer(encBufInfo, waitUs)
+                    waitUs = POLL_NON_BLOCKING_US
                     when {
                         encStatus == MediaCodec.INFO_TRY_AGAIN_LATER -> draining = false
                         encStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
@@ -818,6 +895,7 @@ object NativeVideoTranscoder {
                                 encodedBuf.limit(encBufInfo.offset + encBufInfo.size)
                                 activeMuxer.writeSampleData(muxerVideoTrack, encodedBuf, encBufInfo)
                                 videoSamplesWritten++
+                                maybeEmitProgress(encBufInfo.presentationTimeUs)
                             }
                             val isEos = (encBufInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                             encoder.releaseOutputBuffer(encStatus, false)
@@ -835,13 +913,18 @@ object NativeVideoTranscoder {
                 currentCoroutineContext().ensureActive()
                 var madeProgress = false
 
-                if (drainEncoderOutput()) madeProgress = true
+                // 1. 先非阻塞排空编码器输出，杜绝表面背压
+                if (drainEncoderOutput(POLL_NON_BLOCKING_US)) madeProgress = true
                 if (encoderDone) break
 
+                // 2. 批量喂满解码器输入队列（非阻塞），保持硬件解码满载
                 if (!inputDone) {
-                    val inIdx = decoder.dequeueInputBuffer(TIMEOUT_US)
-                    if (inIdx >= 0) {
+                    var fed = 0
+                    while (!inputDone && fed < MAX_INPUT_BATCH_PER_ITER) {
+                        val inIdx = decoder.dequeueInputBuffer(POLL_NON_BLOCKING_US)
+                        if (inIdx < 0) break
                         madeProgress = true
+                        fed++
                         val buf = decoder.getInputBuffer(inIdx)!!
                         val sampleSize = extractor.readSampleData(buf, 0)
                         if (sampleSize < 0) {
@@ -854,8 +937,10 @@ object NativeVideoTranscoder {
                     }
                 }
 
+                // 3. 取出已解码帧渲染到编码器 Surface（优先非阻塞；整轮无进展时再短等 2ms 避免空转或 20ms 睡眠）
                 if (!decoderDone) {
-                    val decStatus = decoder.dequeueOutputBuffer(decBufInfo, TIMEOUT_US)
+                    val decWaitUs = if (madeProgress) POLL_NON_BLOCKING_US else IDLE_WAIT_US
+                    val decStatus = decoder.dequeueOutputBuffer(decBufInfo, decWaitUs)
                     when {
                         decStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             madeProgress = true
@@ -886,7 +971,9 @@ object NativeVideoTranscoder {
                     }
                 }
 
-                if (drainEncoderOutput()) madeProgress = true
+                // 4. 仅在编码器收尾或本轮双端均无进展时短等 2ms，彻底消除每帧 20ms 固定超时空等
+                val postDrainWaitUs = if (decoderDone || !madeProgress) IDLE_WAIT_US else POLL_NON_BLOCKING_US
+                if (drainEncoderOutput(postDrainWaitUs)) madeProgress = true
 
                 val nowMs = android.os.SystemClock.elapsedRealtime()
                 if (madeProgress) {
@@ -895,6 +982,8 @@ object NativeVideoTranscoder {
                     throw IllegalStateException("视频转码长时间无进展，已中止")
                 }
             }
+
+            onProgress?.invoke(0.97f)
 
             // 音轨封装：标准 AAC-LC 直接拷贝原轨；非 AAC 音轨从已验证的 staging AAC-LC 文件拷贝并还原原始起始时间戳偏移
             if (muxerStarted && muxerAudioTrack >= 0) {
@@ -1146,9 +1235,9 @@ object NativeVideoTranscoder {
                 currentCoroutineContext().ensureActive()
                 var progressed = false
 
-                // 1. Feed extractor -> audio decoder
+                // 1. Feed extractor -> audio decoder (non-blocking)
                 if (!extDone) {
-                    val inIdx = audioDec.dequeueInputBuffer(TIMEOUT_US)
+                    val inIdx = audioDec.dequeueInputBuffer(POLL_NON_BLOCKING_US)
                     if (inIdx >= 0) {
                         progressed = true
                         val inBuf = audioDec.getInputBuffer(inIdx)!!
@@ -1165,7 +1254,8 @@ object NativeVideoTranscoder {
 
                 // 2. Drain audio decoder -> verify real output format -> prepare aligned PCM
                 if (!decDone && pendingPcm == null) {
-                    val outIdx = audioDec.dequeueOutputBuffer(decInfo, TIMEOUT_US)
+                    val decWaitUs = if (progressed) POLL_NON_BLOCKING_US else IDLE_WAIT_US
+                    val outIdx = audioDec.dequeueOutputBuffer(decInfo, decWaitUs)
                     when {
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             progressed = true
@@ -1218,7 +1308,7 @@ object NativeVideoTranscoder {
                 val enc = audioEnc
                 val pcm = pendingPcm
                 if (enc != null && pcm != null) {
-                    val encInIdx = enc.dequeueInputBuffer(TIMEOUT_US)
+                    val encInIdx = enc.dequeueInputBuffer(POLL_NON_BLOCKING_US)
                     if (encInIdx >= 0) {
                         progressed = true
                         val encInBuf = enc.getInputBuffer(encInIdx)!!
@@ -1259,9 +1349,11 @@ object NativeVideoTranscoder {
 
                 // 4. Drain AAC encoder -> real outputFormat -> MediaMuxer
                 if (enc != null) {
+                    var waitUs = if (!progressed || decDone) IDLE_WAIT_US else POLL_NON_BLOCKING_US
                     var draining = true
                     while (draining) {
-                        val encOutIdx = enc.dequeueOutputBuffer(encInfo, TIMEOUT_US)
+                        val encOutIdx = enc.dequeueOutputBuffer(encInfo, waitUs)
+                        waitUs = POLL_NON_BLOCKING_US
                         when {
                             encOutIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> draining = false
                             encOutIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
@@ -1520,7 +1612,7 @@ private class OesTextureRenderer {
         GLES20.glUniformMatrix4fv(uMvpMatrix, 1, false, mvpMatrix, 0)
         GLES20.glUniformMatrix4fv(uStMatrix, 1, false, stMatrix, 0)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-        GLES20.glFinish()
+        // 不调用 glFinish()：eglSwapBuffers 自带 GPU Fence 同步，避免每帧卡死 CPU-GPU-VPU 流水线
     }
 
     fun release() {

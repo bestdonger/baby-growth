@@ -147,13 +147,8 @@ class AndroidApkMetadataReader(private val context: Context) : ApkMetadataReader
 
     override fun readInstalled(): ApkIdentityMetadata? = runCatching {
         val pm = context.packageManager
-        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            @Suppress("DEPRECATION")
-            pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
-        } else {
-            @Suppress("DEPRECATION")
-            pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
-        }
+        @Suppress("DEPRECATION")
+        val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
         extractIdentity(info)
     }.getOrNull()
 
@@ -162,33 +157,17 @@ class AndroidApkMetadataReader(private val context: Context) : ApkMetadataReader
             return null
         }
         val pm = context.packageManager
-        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            PackageManager.GET_SIGNING_CERTIFICATES
-        } else {
-            @Suppress("DEPRECATION")
-            PackageManager.GET_SIGNATURES
-        }
         @Suppress("DEPRECATION")
-        val info = pm.getPackageArchiveInfo(apkFile.absolutePath, flags) ?: return null
+        val info = pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES) ?: return null
         extractIdentity(info)
     }.getOrNull()
 
     private fun extractIdentity(info: PackageInfo): ApkIdentityMetadata? {
         val pkg = info.packageName.trim()
         if (pkg.isEmpty()) return null
-        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            info.longVersionCode
-        } else {
-            @Suppress("DEPRECATION")
-            info.versionCode.toLong()
-        }
-        val signers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            // 仅校验当前 apkContentsSigners，不接受仅历史签名证书匹配
-            info.signingInfo?.apkContentsSigners
-        } else {
-            @Suppress("DEPRECATION")
-            info.signatures
-        }
+        val versionCode = info.longVersionCode
+        // 仅校验当前 apkContentsSigners，不接受仅历史签名证书匹配
+        val signers = info.signingInfo?.apkContentsSigners
         val digests = signers
             ?.map { S3SigV4.sha256Hex(it.toByteArray()).lowercase() }
             ?.toSet()
@@ -202,19 +181,9 @@ class AndroidApkMetadataReader(private val context: Context) : ApkMetadataReader
 
     fun readInstalledSigningPublicKeys(): List<PublicKey> = runCatching {
         val pm = context.packageManager
-        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            @Suppress("DEPRECATION")
-            pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
-        } else {
-            @Suppress("DEPRECATION")
-            pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
-        }
-        val signers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            info.signingInfo?.apkContentsSigners
-        } else {
-            @Suppress("DEPRECATION")
-            info.signatures
-        } ?: return emptyList()
+        @Suppress("DEPRECATION")
+        val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+        val signers = info.signingInfo?.apkContentsSigners ?: return emptyList()
         val cf = CertificateFactory.getInstance("X.509")
         signers.mapNotNull { sig ->
             runCatching {

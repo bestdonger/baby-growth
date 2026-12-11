@@ -273,4 +273,48 @@ class MediaCompressionPolicyTest {
         assertFalse("Backward PTS must be dropped", monoLimiter.shouldKeepFrame(99_000L))
         assertTrue(monoLimiter.shouldKeepFrame(133_333L))
     }
+
+    @Test
+    fun heicPassthroughAndTranscodeProgressAndMinimalExifBlock() {
+        // 1. 正向紧凑 HEIC/HEIF 允许无损直通，非正向或超阈拒绝直通
+        val cap12Mp = MediaCompressionPolicy.photoPassthroughMaxBytes(4096, 3072)
+        assertTrue(MediaCompressionPolicy.isPassthroughPhotoMime("image/heic"))
+        assertTrue(MediaCompressionPolicy.isPassthroughPhotoMime("IMAGE/HEIF"))
+        assertFalse(MediaCompressionPolicy.isPassthroughPhotoMime("image/png"))
+        assertTrue(MediaCompressionPolicy.shouldPassthroughPhoto(4096, 3072, cap12Mp, "image/heic", isUprightOrientation = true))
+        assertTrue(MediaCompressionPolicy.shouldPassthroughPhoto(4096, 3072, 420_000L, "image/heif", isUprightOrientation = true))
+        assertFalse(MediaCompressionPolicy.shouldPassthroughPhoto(4096, 3072, cap12Mp + 1L, "image/heic", isUprightOrientation = true))
+        assertFalse(MediaCompressionPolicy.shouldPassthroughPhoto(4096, 3072, 400_000L, "image/heic", isUprightOrientation = false))
+
+        // 2. 视频转码归一化进度边界（严格 0f..0.99f）
+        assertEquals(0f, MediaCompressionPolicy.computeTranscodeProgress(0L, 10_000L), 0.0001f)
+        assertEquals(0f, MediaCompressionPolicy.computeTranscodeProgress(-500L, 10_000L), 0.0001f)
+        assertEquals(0f, MediaCompressionPolicy.computeTranscodeProgress(5_000_000L, 0L), 0.0001f)
+        assertEquals(0.5f, MediaCompressionPolicy.computeTranscodeProgress(5_000_000L, 10_000L), 0.001f)
+        assertEquals(0.99f, MediaCompressionPolicy.computeTranscodeProgress(15_000_000L, 10_000L), 0.0001f)
+
+        // 3. 极简 EXIF 数据块校验：无日期返回 null；有日期产出合法 Exif\0\0 + MM\0* + Orientation=1 + 拍摄时间且无 GPS
+        assertEquals(null, MediaCompressionPolicy.buildMinimalExifBlock(null, null))
+        assertEquals(null, MediaCompressionPolicy.buildMinimalExifBlock("   ", ""))
+
+        val dtOrig = "2026:12:11 10:20:30"
+        val dtMod = "2026:12:11 10:21:00"
+        val block = MediaCompressionPolicy.buildMinimalExifBlock(dtOrig, dtMod)
+        assertTrue("EXIF block must be non-null", block != null && block.size > 40)
+        val bytes = block!!
+        // Exif\0\0 前缀 + Big-Endian TIFF 头 MM\x00\x2A + IFD0 偏移 8
+        assertEquals("Exif", String(bytes, 0, 4, Charsets.US_ASCII))
+        assertEquals(0.toByte(), bytes[4])
+        assertEquals(0.toByte(), bytes[5])
+        assertEquals('M'.code.toByte(), bytes[6])
+        assertEquals('M'.code.toByte(), bytes[7])
+        assertEquals(0x00.toByte(), bytes[8])
+        assertEquals(0x2A.toByte(), bytes[9])
+        val textContent = String(bytes, Charsets.US_ASCII)
+        assertTrue("Must contain DateTimeOriginal", textContent.contains(dtOrig))
+        assertTrue("Must contain DateTime", textContent.contains(dtMod))
+        // 仅含 DateTimeOriginal 时也能生成有效块
+        val origOnly = MediaCompressionPolicy.buildMinimalExifBlock(dtOrig, null)
+        assertTrue(origOnly != null && String(origOnly, Charsets.US_ASCII).contains(dtOrig))
+    }
 }

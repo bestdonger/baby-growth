@@ -8,6 +8,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.util.LruCache
 import android.util.Size
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -85,6 +86,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.scale
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -111,6 +113,7 @@ data class DevicePhotoItem(
     val dateAddedSec: Long,
     val isVideo: Boolean = false,
     val durationMs: Long = 0L,
+    val cacheVersionKey: String = "",
     val sourceMeta: MediaSourceMeta = MediaSourceMeta(),
 )
 
@@ -345,6 +348,7 @@ private suspend fun loadDevicePhotos(
             add(MediaStore.Video.Media.DURATION)
             add(MediaStore.Video.Media.DISPLAY_NAME)
             add(MediaStore.Video.Media.SIZE)
+            add(MediaStore.Video.Media.DATE_MODIFIED)
             add(videoDateTakenCol)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 add(MediaStore.MediaColumns.VOLUME_NAME)
@@ -372,6 +376,7 @@ private suspend fun loadDevicePhotos(
                 val durCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
                 val nameCol = cursor.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
                 val sizeCol = cursor.getColumnIndex(MediaStore.Video.Media.SIZE)
+                val modCol = cursor.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
                 val takenCol = cursor.getColumnIndex(videoDateTakenCol)
                 val volCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     cursor.getColumnIndex(MediaStore.MediaColumns.VOLUME_NAME)
@@ -391,6 +396,7 @@ private suspend fun loadDevicePhotos(
                     val rowVersion = volumeVersions[volume].orEmpty()
                     val displayName = if (nameCol >= 0 && !cursor.isNull(nameCol)) cursor.getString(nameCol).orEmpty() else ""
                     val sizeBytes = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else -1L
+                    val dateModSec = if (modCol >= 0 && !cursor.isNull(modCol)) cursor.getLong(modCol).coerceAtLeast(0L) else 0L
                     val dateTaken = if (takenCol >= 0 && !cursor.isNull(takenCol)) cursor.getLong(takenCol).coerceAtLeast(0L) else 0L
                     // 使用负值空间隔离视频 ID，避免与图片 MediaStore _ID 冲突
                     videos.add(
@@ -400,6 +406,7 @@ private suspend fun loadDevicePhotos(
                             dateAddedSec = dateAdded,
                             isVideo = true,
                             durationMs = durMs,
+                            cacheVersionKey = "${sizeBytes}_${dateModSec}",
                             sourceMeta = MediaSourceMeta(
                                 volumeName = volume,
                                 mediaKind = MediaSourceMeta.KIND_VIDEO,
@@ -850,6 +857,7 @@ fun SlideSelectPhotoSheet(
                             if (item.isVideo) {
                                 VideoUriThumbnail(
                                     uri = item.uri,
+                                    cacheVersionKey = item.cacheVersionKey,
                                     colorFilter = if (isDisabled) DisabledThumbColorFilter else null,
                                     modifier = Modifier.fillMaxSize(),
                                 )
@@ -1001,38 +1009,92 @@ fun SlideSelectPhotoSheet(
     }
 }
 
+private const val VIDEO_THUMB_TARGET_PX = 240
+private const val VIDEO_THUMB_CACHE_MAX_BYTES = 8 * 1024 * 1024 // 8 MiB 硬上限，按实际 Bitmap.allocationByteCount 精确计量
+
+private data class CachedVideoThumb(
+    val imageBitmap: ImageBitmap,
+    val allocationBytes: Int,
+)
+
+private val VideoThumbnailMemoryCache: LruCache<String, CachedVideoThumb> =
+    object : LruCache<String, CachedVideoThumb>(VIDEO_THUMB_CACHE_MAX_BYTES) {
+        override fun sizeOf(key: String, value: CachedVideoThumb): Int =
+            value.allocationBytes.coerceAtLeast(1)
+    }
+
 @Composable
-private fun VideoUriThumbnail(
+internal fun VideoUriThumbnail(
     uri: Uri,
     modifier: Modifier = Modifier,
+    cacheVersionKey: String = "",
     colorFilter: ColorFilter? = null,
 ) {
     val context = LocalContext.current
-    val thumb by produceState<ImageBitmap?>(initialValue = null, uri) {
-        value = withContext(Dispatchers.IO) {
-            runCatching {
-                val bmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    context.contentResolver.loadThumbnail(uri, Size(240, 240), null)
+    val cacheKey = if (cacheVersionKey.isNotBlank()) "${uri}|$cacheVersionKey" else uri.toString()
+    val cachedThumb = remember(cacheKey) { VideoThumbnailMemoryCache.get(cacheKey)?.imageBitmap }
+    val thumb by produceState<ImageBitmap?>(initialValue = cachedThumb, cacheKey) {
+        if (cachedThumb != null) {
+            value = cachedThumb
+            return@produceState
+        }
+        value = null
+        val loaded = withContext(Dispatchers.IO) {
+            val rawBmp = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    context.contentResolver.loadThumbnail(uri, Size(VIDEO_THUMB_TARGET_PX, VIDEO_THUMB_TARGET_PX), null)
                 } else {
-                    @Suppress("DEPRECATION")
-                    MediaStore.Video.Thumbnails.getThumbnail(
-                        context.contentResolver,
-                        ContentUris.parseId(uri),
-                        MediaStore.Video.Thumbnails.MINI_KIND,
-                        null,
-                    )
+                    // Android 9 仅对校验通过的 external 卷标准 MediaStore 视频 URI 走旧缩略图查询，避免 internal/Document URI 尾号撞库取错封面
+                    val parsed = ImportedMediaSourceStore.parseStandardMediaStoreRow(uri, isVideo = true)
+                    if (parsed != null && parsed.first.equals("external", ignoreCase = true)) {
+                        @Suppress("DEPRECATION")
+                        MediaStore.Video.Thumbnails.getThumbnail(
+                            context.contentResolver,
+                            parsed.second,
+                            MediaStore.Video.Thumbnails.MINI_KIND,
+                            null,
+                        )
+                    } else {
+                        null
+                    }
                 }
-                bmp?.asImageBitmap()
             }.getOrNull() ?: runCatching {
                 val retriever = MediaMetadataRetriever()
                 try {
                     retriever.setDataSource(context, uri)
-                    retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.asImageBitmap()
+                    retriever.getScaledFrameAtTime(
+                        0L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        VIDEO_THUMB_TARGET_PX,
+                        VIDEO_THUMB_TARGET_PX,
+                    )
                 } finally {
                     runCatching { retriever.release() }
                 }
             }.getOrNull()
+            rawBmp?.let { bmp ->
+                val maxEdge = maxOf(bmp.width, bmp.height)
+                val finalBmp = if (maxEdge > VIDEO_THUMB_TARGET_PX * 2) {
+                    val ratio = VIDEO_THUMB_TARGET_PX.toFloat() / maxEdge.toFloat()
+                    val tw = (bmp.width * ratio).toInt().coerceAtLeast(1)
+                    val th = (bmp.height * ratio).toInt().coerceAtLeast(1)
+                    val scaled = bmp.scale(tw, th, true)
+                    if (scaled !== bmp) bmp.recycle()
+                    scaled
+                } else {
+                    bmp
+                }
+                val bytes = finalBmp.allocationByteCount.coerceAtLeast(1)
+                CachedVideoThumb(
+                    imageBitmap = finalBmp.asImageBitmap(),
+                    allocationBytes = bytes,
+                )
+            }
         }
+        if (loaded != null) {
+            VideoThumbnailMemoryCache.put(cacheKey, loaded)
+        }
+        value = loaded?.imageBitmap
     }
     if (thumb != null) {
         Image(

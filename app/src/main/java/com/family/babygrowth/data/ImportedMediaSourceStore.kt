@@ -86,6 +86,7 @@ data class UsedMediaMatcher(
     val draftContentKeys: Set<String> = emptySet(),
     val savedContentKeys: Set<String> = emptySet(),
     val volumeVersions: Map<String, String> = emptyMap(),
+    val hasHashOnlyEntries: Boolean = false,
 ) {
     fun isEmpty(): Boolean =
         draftRowKeys.isEmpty() &&
@@ -116,15 +117,26 @@ data class UsedMediaMatcher(
         ): UsedMediaMatcher {
             val dRows = HashSet<String>()
             val dContents = HashSet<String>()
+            var hashOnly = false
             for (m in draftMetas) {
-                m.reliableRowKey(volumeVersions)?.let(dRows::add)
-                m.verifiedContentKey()?.let(dContents::add)
+                val rKey = m.reliableRowKey(volumeVersions)
+                val cKey = m.verifiedContentKey()
+                if (rKey != null) dRows.add(rKey)
+                if (cKey != null) {
+                    dContents.add(cKey)
+                    if (rKey == null) hashOnly = true
+                }
             }
             val sRows = HashSet<String>()
             val sContents = HashSet<String>()
             for (m in savedMetas) {
-                m.reliableRowKey(volumeVersions)?.let(sRows::add)
-                m.verifiedContentKey()?.let(sContents::add)
+                val rKey = m.reliableRowKey(volumeVersions)
+                val cKey = m.verifiedContentKey()
+                if (rKey != null) sRows.add(rKey)
+                if (cKey != null) {
+                    sContents.add(cKey)
+                    if (rKey == null) hashOnly = true
+                }
             }
             return UsedMediaMatcher(
                 draftRowKeys = dRows,
@@ -132,6 +144,7 @@ data class UsedMediaMatcher(
                 draftContentKeys = dContents,
                 savedContentKeys = sContents,
                 volumeVersions = volumeVersions,
+                hasHashOnlyEntries = hashOnly,
             )
         }
     }
@@ -147,6 +160,12 @@ data class MediaSourceIndexState(
     val loaded: Boolean = false,
     val revision: Long = 0L,
     val entries: Map<String, MediaSourceMeta> = emptyMap(),
+)
+
+data class MediaHashBackfillTarget(
+    val uri: Uri,
+    val expectedSizeBytes: Long,
+    val expectedDateModifiedSec: Long,
 )
 
 /**
@@ -237,6 +256,62 @@ class ImportedMediaSourceStore(
         val snapshot = paths.toList()
         ioScope.launch {
             runCatching { removePaths(snapshot) }
+        }
+    }
+
+    /**
+     * 日记保存后低优先级后台补算源文件 SHA-256 并写回本机去重索引：
+     * - 仅对当前仍在索引中且尚未有 contentSha256 的条目计算，计算完合并为单次原子落盘；
+     * - 计算前后双向核验源文件大小与 DATE_MODIFIED，防止导入后源文件被原地编辑导致哈希污染；
+     * - 绑定 applicationContext 与进程级 ioScope，编辑器关闭后仍可安全完成且不泄漏 Activity。
+     */
+    fun backfillContentHashesAsync(
+        context: Context,
+        targetsByPath: Map<String, MediaHashBackfillTarget>,
+    ) {
+        if (targetsByPath.isEmpty()) return
+        val appContext = context.applicationContext
+        val snapshot = targetsByPath.toMap()
+        ioScope.launch {
+            runCatching {
+                val cur = ensureLoaded()
+                val targets = snapshot.filter { (path, target) ->
+                    val existing = cur.entries[path]
+                    existing != null &&
+                        existing.verifiedContentKey() == null &&
+                        target.expectedSizeBytes > 0L &&
+                        target.expectedDateModifiedSec > 0L
+                }
+                if (targets.isEmpty()) return@runCatching
+
+                val computed = LinkedHashMap<String, String>(targets.size)
+                for ((path, target) in targets) {
+                    val (beforeSize, beforeMod) = queryUriSizeAndModified(appContext, target.uri)
+                    if (!matchesBackfillSnapshot(target, beforeSize, beforeMod)) continue
+                    val sha = computeUriSha256(appContext, target.uri)
+                    if (sha.isBlank()) continue
+                    val (afterSize, afterMod) = queryUriSizeAndModified(appContext, target.uri)
+                    if (!matchesBackfillSnapshot(target, afterSize, afterMod)) continue
+                    computed[path] = sha
+                }
+                if (computed.isEmpty()) return@runCatching
+
+                mutex.withLock {
+                    val latest = ensureLoadedLocked()
+                    var changed = false
+                    val updated = HashMap<String, MediaSourceMeta>(latest.entries)
+                    for ((path, sha) in computed) {
+                        val meta = updated[path] ?: continue
+                        if (meta.verifiedContentKey() == null) {
+                            updated[path] = meta.copy(contentSha256 = sha)
+                            changed = true
+                        }
+                    }
+                    if (changed) {
+                        publishAndPersistLocked(updated, latest.revision + 1L)
+                    }
+                }
+            }
         }
     }
 
@@ -370,6 +445,72 @@ class ImportedMediaSourceStore(
 
         private const val MAX_HASH_BYTES = 80L * 1024L * 1024L
 
+        internal fun matchesBackfillSnapshot(
+            expectedSizeBytes: Long,
+            expectedDateModifiedSec: Long,
+            actualSizeBytes: Long,
+            actualDateModifiedSec: Long,
+        ): Boolean {
+            if (expectedSizeBytes <= 0L || expectedDateModifiedSec <= 0L) return false
+            return actualSizeBytes == expectedSizeBytes && actualDateModifiedSec == expectedDateModifiedSec
+        }
+
+        private fun matchesBackfillSnapshot(
+            target: MediaHashBackfillTarget,
+            actualSizeBytes: Long,
+            actualDateModifiedSec: Long,
+        ): Boolean = matchesBackfillSnapshot(
+            expectedSizeBytes = target.expectedSizeBytes,
+            expectedDateModifiedSec = target.expectedDateModifiedSec,
+            actualSizeBytes = actualSizeBytes,
+            actualDateModifiedSec = actualDateModifiedSec,
+        )
+
+        /** 查询内容 URI 当前的文件字节数与 DATE_MODIFIED（秒），用于后台哈希补算前后的原地编辑守卫 */
+        fun queryUriSizeAndModified(context: Context, uri: Uri): Pair<Long, Long> {
+            var sizeBytes = -1L
+            var dateModifiedSec = -1L
+            val okRich = runCatching {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.SIZE, MediaStore.MediaColumns.DATE_MODIFIED),
+                    null,
+                    null,
+                    null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        val modIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) sizeBytes = cursor.getLong(sizeIdx)
+                        if (modIdx >= 0 && !cursor.isNull(modIdx)) dateModifiedSec = cursor.getLong(modIdx)
+                    }
+                }
+                true
+            }.getOrDefault(false)
+            if (!okRich) {
+                runCatching {
+                    context.contentResolver.query(
+                        uri,
+                        arrayOf(OpenableColumns.SIZE),
+                        null,
+                        null,
+                        null,
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) sizeBytes = cursor.getLong(sizeIdx)
+                        }
+                    }
+                }
+            }
+            if (sizeBytes <= 0L) {
+                sizeBytes = runCatching {
+                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                }.getOrDefault(-1L)
+            }
+            return sizeBytes to dateModifiedSec
+        }
+
         suspend fun computeUriSha256(
             context: Context,
             uri: Uri,
@@ -378,7 +519,7 @@ class ImportedMediaSourceStore(
             val ctx = currentCoroutineContext()
             return try {
                 val digest = MessageDigest.getInstance("SHA-256")
-                val buf = ByteArray(16 * 1024)
+                val buf = ByteArray(64 * 1024)
                 var total = 0L
                 context.contentResolver.openInputStream(uri)?.use { input ->
                     while (true) {

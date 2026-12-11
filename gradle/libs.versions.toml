@@ -5,6 +5,7 @@ ksp = "2.3.14"
 #noinspection GradleDependency
 composeBom = "2026.11.01"
 exifinterface = "1.4.2"
+heifwriter = "1.2.0"
 activity = "1.13.0"
 lifecycle = "2.11.1"
 navigation = "2.10.2"
@@ -19,6 +20,7 @@ junit = "4.13.2"
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
 androidx-exifinterface = { module = "androidx.exifinterface:exifinterface", version.ref = "exifinterface" }
+androidx-heifwriter = { module = "androidx.heifwriter:heifwriter", version.ref = "heifwriter" }
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activity" }
 androidx-lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycle" }
 androidx-lifecycle-viewmodel-compose = { module = "androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "lifecycle" }

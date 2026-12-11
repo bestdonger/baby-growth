@@ -668,3 +668,112 @@ object DiaryMemoryHelper {
         )
     }
 }
+
+/**
+ * 日记编辑器流式并发导入与“等待媒体就绪后自动保存”的纯逻辑辅助器（纯 JVM 可单测）。
+ */
+object DiaryMediaImportHelper {
+    fun formatImportingStatus(
+        pendingPhotoCount: Int,
+        pendingVideoCount: Int,
+        activeVideoProgress: Float = 0f,
+    ): String {
+        val pct = (activeVideoProgress * 100f).toInt().coerceIn(0, 99)
+        return when {
+            pendingPhotoCount > 0 && pendingVideoCount > 0 ->
+                "正在并发导入 $pendingPhotoCount 张照片与 $pendingVideoCount 段视频，可先继续写字"
+            pendingPhotoCount > 0 ->
+                "正在极速导入 $pendingPhotoCount 张照片，可先继续写字"
+            pendingVideoCount > 0 && pct > 0 ->
+                "正在硬件转码 $pendingVideoCount 段视频（$pct%），可先继续写字"
+            pendingVideoCount > 0 ->
+                "正在准备 $pendingVideoCount 段视频，可先继续写字"
+            else -> ""
+        }
+    }
+
+    fun formatImportNotice(
+        addedCount: Int,
+        failedPhotoCount: Int,
+        failedVideoCount: Int,
+        skippedDuplicateCount: Int,
+        skippedExtraCount: Int,
+        maxPerBatch: Int,
+        autoSavePausedByFailure: Boolean = false,
+    ): String? {
+        val extraNote = if (skippedExtraCount > 0) "（单次最多导入 $maxPerBatch 项，已忽略多余 $skippedExtraCount 项）" else ""
+        val dupNote = if (skippedDuplicateCount > 0) "已跳过 $skippedDuplicateCount 项已选过的照片或视频" else ""
+        val pauseNote = if (autoSavePausedByFailure && (failedPhotoCount > 0 || failedVideoCount > 0)) {
+            "已暂停自动保存，请检查后再点保存"
+        } else {
+            ""
+        }
+        val base = when {
+            failedVideoCount > 0 && failedPhotoCount > 0 ->
+                listOf(
+                    if (addedCount > 0) "已添加 $addedCount 项" else "",
+                    "$failedPhotoCount 张照片与 $failedVideoCount 段视频导入失败$extraNote",
+                    dupNote,
+                ).filter { it.isNotBlank() }.joinToString("；")
+            failedVideoCount > 0 && addedCount > 0 ->
+                listOf("已添加 $addedCount 项；$failedVideoCount 段视频超过 80MB 或无法读取$extraNote", dupNote)
+                    .filter { it.isNotBlank() }.joinToString("；")
+            failedVideoCount > 0 ->
+                listOf("视频超过 80MB 或无法读取，请裁剪后重试$extraNote", dupNote)
+                    .filter { it.isNotBlank() }.joinToString("；")
+            failedPhotoCount > 0 && addedCount > 0 ->
+                listOf("已添加 $addedCount 项，$failedPhotoCount 张照片导入失败$extraNote", dupNote)
+                    .filter { it.isNotBlank() }.joinToString("；")
+            failedPhotoCount > 0 ->
+                listOf("所选 $failedPhotoCount 张照片导入失败，请重试$extraNote", dupNote)
+                    .filter { it.isNotBlank() }.joinToString("；")
+            skippedDuplicateCount > 0 && addedCount > 0 ->
+                "已添加 $addedCount 项，$dupNote$extraNote"
+            skippedDuplicateCount > 0 ->
+                "$dupNote$extraNote"
+            skippedExtraCount > 0 ->
+                "已添加 $addedCount 项$extraNote"
+            else -> ""
+        }
+        val merged = listOf(base, pauseNote).filter { it.isNotBlank() }.joinToString("；")
+        return merged.ifBlank { null }
+    }
+
+    fun shouldTriggerAutoSave(
+        pendingAutoSave: Boolean,
+        activeImportCount: Int,
+        isSaving: Boolean,
+        isEnsuringAuthor: Boolean,
+        hasAnyCommittedContent: Boolean,
+    ): Boolean = pendingAutoSave &&
+        activeImportCount == 0 &&
+        !isSaving &&
+        !isEnsuringAuthor &&
+        hasAnyCommittedContent
+
+    /**
+     * 并发导入完成时按用户原始选择顺序插入新项，避免小图先完成把先选的大图挤到后面。
+     * 未记录选择序号的原有已保存项保持最前且相对顺序不变。
+     */
+    fun <T> insertPreservingSelectionOrder(
+        existing: List<T>,
+        orderByItem: Map<T, Long>,
+        newItem: T,
+        newOrder: Long,
+    ): List<T> {
+        if (existing.isEmpty()) return listOf(newItem)
+        val insertAt = existing.indexOfFirst { item ->
+            val ord = orderByItem[item]
+            ord != null && ord > newOrder
+        }
+        return if (insertAt < 0) {
+            existing + newItem
+        } else {
+            ArrayList<T>(existing.size + 1).apply {
+                addAll(existing.subList(0, insertAt))
+                add(newItem)
+                addAll(existing.subList(insertAt, existing.size))
+            }
+        }
+    }
+}

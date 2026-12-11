@@ -81,6 +81,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -88,6 +89,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -175,6 +177,7 @@ import com.family.babygrowth.AppContainer
 import com.family.babygrowth.data.FamilyRole
 import com.family.babygrowth.data.Formatters
 import com.family.babygrowth.data.ImportedMediaSourceStore
+import com.family.babygrowth.data.MediaHashBackfillTarget
 import com.family.babygrowth.data.MediaSourceIndexState
 import com.family.babygrowth.data.MediaSourceMeta
 import com.family.babygrowth.data.Milestones
@@ -204,6 +207,7 @@ import com.family.babygrowth.ui.components.JournalIcons
 import com.family.babygrowth.ui.components.StatusBadge
 import com.family.babygrowth.ui.components.rememberCurrentDate
 import com.family.babygrowth.ui.theme.AppTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
@@ -212,13 +216,63 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
+import java.util.UUID
+import kotlin.math.roundToInt
 
 internal const val DIARY_MEDIA_MAX_PICK_COUNT = 20
+private const val PHOTO_IMPORT_CONCURRENCY = 3
+
+private data class ActiveImportItem(
+    val taskId: String,
+    val uri: Uri,
+    val isVideo: Boolean,
+    val knownIsVideo: Boolean? = null,
+    val selectionOrder: Long = 0L,
+    val durationMs: Long = 0L,
+    val knownMeta: MediaSourceMeta? = null,
+    val progress: Float = 0f,
+)
+
+private sealed interface PhotoFilmstripEntry {
+    val sortOrder: Long
+    val key: String
+
+    data class Committed(
+        val path: String,
+        override val sortOrder: Long,
+        override val key: String,
+    ) : PhotoFilmstripEntry
+
+    data class Pending(
+        val item: ActiveImportItem,
+        override val sortOrder: Long,
+        override val key: String,
+    ) : PhotoFilmstripEntry
+}
+
+private sealed interface VideoFilmstripEntry {
+    val sortOrder: Long
+    val key: String
+
+    data class Committed(
+        val video: DiaryVideo,
+        override val sortOrder: Long,
+        override val key: String,
+    ) : VideoFilmstripEntry
+
+    data class Pending(
+        val item: ActiveImportItem,
+        override val sortOrder: Long,
+        override val key: String,
+    ) : VideoFilmstripEntry
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -285,6 +339,20 @@ internal fun DiaryEditorSheet(
 
     val draftAdded = remember(initial) { mutableSetOf<String>() }
     val draftSourceMetaByPath = remember(initial) { mutableStateMapOf<String, MediaSourceMeta>() }
+    val pendingHashBackfillByPath = remember(initial) { mutableMapOf<String, MediaHashBackfillTarget>() }
+    val photoSelectionOrder = remember(initial) { mutableMapOf<String, Long>() }
+    val videoSelectionOrder = remember(initial) { mutableMapOf<DiaryVideo, Long>() }
+    val selectionOrderCounter = remember(initial) { java.util.concurrent.atomic.AtomicLong(1L) }
+    var activeImports by remember(initial) { mutableStateOf<List<ActiveImportItem>>(emptyList()) }
+    var preparingPickBatchCount by remember(initial) { mutableIntStateOf(0) }
+    val activeImportJobs = remember(initial) { mutableMapOf<String, Job>() }
+    val prepImportJobs = remember(initial) { mutableSetOf<Job>() }
+    val inFlightContentKeys = remember(initial) {
+        java.util.Collections.synchronizedSet(HashSet<String>())
+    }
+    val photoImportSemaphore = remember(initial) { Semaphore(permits = PHOTO_IMPORT_CONCURRENCY) }
+    val videoImportSemaphore = remember(initial) { Semaphore(permits = 1) }
+
     val editorContext = LocalContext.current
     val volumeVersionsPair by produceState(initialValue = false to emptyMap<String, String>(), key1 = editorContext) {
         val loaded = withContext(Dispatchers.IO) {
@@ -303,6 +371,7 @@ internal fun DiaryEditorSheet(
     val usedMediaMatcher = remember(
         photoPaths,
         videoDrafts,
+        activeImports,
         otherSavedMediaPaths,
         mediaIndexState.revision,
         draftSourceMetaByPath.size,
@@ -315,6 +384,9 @@ internal fun DiaryEditorSheet(
             }
             for (v in videoDrafts) {
                 (draftSourceMetaByPath[v.videoPath] ?: indexEntries[v.videoPath])?.let(::add)
+            }
+            for (pending in activeImports) {
+                pending.knownMeta?.let(::add)
             }
         }
         val savedMetas = buildList {
@@ -330,13 +402,36 @@ internal fun DiaryEditorSheet(
     }
     val latestUsedMediaMatcher by rememberUpdatedState(usedMediaMatcher)
 
+    fun isAlreadyInCommittedOrSaved(meta: MediaSourceMeta, vols: Map<String, String>): Boolean {
+        val rowKey = meta.reliableRowKey(vols)
+        val contentKey = meta.verifiedContentKey()
+        if (rowKey == null && contentKey == null) return false
+        val indexEntries = mediaIndexState.entries
+        fun matchesAny(candidate: MediaSourceMeta?): Boolean {
+            if (candidate == null) return false
+            if (rowKey != null && candidate.reliableRowKey(vols) == rowKey) return true
+            if (contentKey != null && candidate.verifiedContentKey() == contentKey) return true
+            return false
+        }
+        for (p in photoPaths) if (matchesAny(draftSourceMetaByPath[p] ?: indexEntries[p])) return true
+        for (v in videoDrafts) if (matchesAny(draftSourceMetaByPath[v.videoPath] ?: indexEntries[v.videoPath])) return true
+        for (p in otherSavedMediaPaths) if (matchesAny(indexEntries[p])) return true
+        return false
+    }
+
     var savedSuccessfully by remember(initial) { mutableStateOf(false) }
-    var importingPhotos by remember(initial) { mutableStateOf(false) }
     var isSaving by remember(initial) { mutableStateOf(false) }
+    var pendingAutoSave by remember(initial) { mutableStateOf(false) }
     var importNotice by remember(initial) { mutableStateOf<String?>(null) }
     var saveError by remember(initial) { mutableStateOf<String?>(null) }
     var showDiscardConfirm by remember(initial) { mutableStateOf(false) }
     val editorScope = rememberCoroutineScope()
+    fun hasLiveImports(): Boolean =
+        activeImports.isNotEmpty() ||
+            preparingPickBatchCount > 0 ||
+            activeImportJobs.isNotEmpty() ||
+            prepImportJobs.isNotEmpty()
+    val isImportingMedia = activeImports.isNotEmpty() || preparingPickBatchCount > 0
 
     val hasUnsavedChanges = DiaryGalleryHelper.hasEditorUnsavedChanges(
         initialDate = initialDate,
@@ -349,30 +444,51 @@ internal fun DiaryEditorSheet(
         currentMilestone = milestone,
         initialPhotos = initialPhotos,
         currentPhotos = photoPaths,
-    ) || videoDrafts != initialVideoList || authorExplicitlyChanged
+    ) || videoDrafts != initialVideoList || authorExplicitlyChanged || isImportingMedia
 
     fun scheduleDraftCleanup() {
         val snapshot = draftAdded.toList()
         draftAdded.clear()
+        pendingHashBackfillByPath.clear()
         if (snapshot.isNotEmpty()) {
             onCleanupDraftPhotos(snapshot)
         }
     }
 
+    fun cancelImportItem(taskId: String) {
+        // 仅发出取消信号并从 UI 移除占位；各任务独享的 itemInstalled 由任务自身 finally 统一回收，杜绝竞态遗留孤儿文件
+        activeImports = activeImports.filterNot { it.taskId == taskId }
+        activeImportJobs.remove(taskId)?.cancel()
+    }
+
+    fun cancelAllActiveImports() {
+        pendingAutoSave = false
+        val prepSnapshot = prepImportJobs.toList()
+        prepImportJobs.clear()
+        prepSnapshot.forEach { it.cancel() }
+        val jobSnapshot = activeImportJobs.values.toList()
+        activeImportJobs.clear()
+        jobSnapshot.forEach { it.cancel() }
+        activeImports = emptyList()
+        inFlightContentKeys.clear()
+    }
+
     fun requestClose() {
-        if (isSaving || importingPhotos) return
+        if (isSaving) return
         if (hasUnsavedChanges) {
             showDiscardConfirm = true
         } else {
+            cancelAllActiveImports()
             scheduleDraftCleanup()
             onDismiss()
         }
     }
 
-    // 兜底：若编辑器在非保存中离开组合且未保存成功，交由仓库按数据库引用安全清理未引用临时文件；
+    // 兜底：若编辑器在非保存中离开组合且未保存成功，先中止所有未完导入并由仓库按数据库引用安全清理未引用临时文件；
     // 若正在保存中离开组合，则交由保存协程的 NonCancellable 分支在提交结果明确后再决定是否清理，绝不误删已提交照片。
     DisposableEffect(initial) {
         onDispose {
+            cancelAllActiveImports()
             if (!savedSuccessfully && !isSaving) {
                 scheduleDraftCleanup()
             }
@@ -388,22 +504,70 @@ internal fun DiaryEditorSheet(
     )
 
     fun importPendingMedia(rawItems: List<PendingMediaImport>) {
-        if (rawItems.isEmpty() || importingPhotos || isSaving) return
-        // 同步占位，防止连续回调或快速重复触发并发导入任务
-        importingPhotos = true
+        if (rawItems.isEmpty() || isSaving) return
+        // 用户主动追加新媒体时先取消之前的等待自动保存态，避免追加后意外立刻关闭
+        if (pendingAutoSave) pendingAutoSave = false
         importNotice = null
         saveError = null
         val maxPerBatch = DIARY_MEDIA_MAX_PICK_COUNT
-        editorScope.launch {
-            val importedPhotos = mutableListOf<String>()
-            val importedVideos = mutableListOf<DiaryVideo>()
-            val importedSources = LinkedHashMap<String, MediaSourceMeta>()
-            val importedDraftPaths = java.util.Collections.synchronizedList(mutableListOf<String>())
-            var failedPhotoCount = 0
-            var failedVideoCount = 0
-            var skippedDuplicateCount = 0
-            var skippedExtraCount = 0
-            var committedBatch = false
+
+        var batchAddedCount = 0
+        var batchFailedPhotoCount = 0
+        var batchFailedVideoCount = 0
+        var batchSkippedDuplicateCount = 0
+        var batchSkippedExtraCount = 0
+        var batchPausedAutoSave = false
+        fun refreshBatchNotice() {
+            importNotice = DiaryMediaImportHelper.formatImportNotice(
+                addedCount = batchAddedCount,
+                failedPhotoCount = batchFailedPhotoCount,
+                failedVideoCount = batchFailedVideoCount,
+                skippedDuplicateCount = batchSkippedDuplicateCount,
+                skippedExtraCount = batchSkippedExtraCount,
+                maxPerBatch = maxPerBatch,
+                autoSavePausedByFailure = batchPausedAutoSave,
+            )
+        }
+
+        // 先同步对 URI 去重并 0ms 立即发布占位，冷启动时绝不等待索引/卷版本预热才出图
+        val existingUris = activeImports.mapTo(HashSet()) { it.uri.toString() }
+        val initialQueued = ArrayList<ActiveImportItem>(minOf(rawItems.size, maxPerBatch))
+        for (idx in rawItems.indices) {
+            if (initialQueued.size >= maxPerBatch) {
+                batchSkippedExtraCount += rawItems.size - idx
+                break
+            }
+            val item = rawItems[idx]
+            val uriKey = item.uri.toString()
+            if (!existingUris.add(uriKey)) {
+                batchSkippedDuplicateCount++
+                continue
+            }
+            initialQueued.add(
+                ActiveImportItem(
+                    taskId = UUID.randomUUID().toString(),
+                    uri = item.uri,
+                    isVideo = item.knownIsVideo ?: false,
+                    knownIsVideo = item.knownIsVideo,
+                    selectionOrder = selectionOrderCounter.getAndIncrement(),
+                    durationMs = item.knownMeta?.durationMs ?: 0L,
+                    knownMeta = item.knownMeta,
+                    progress = 0f,
+                )
+            )
+        }
+        if (initialQueued.isEmpty()) {
+            refreshBatchNotice()
+            return
+        }
+        activeImports = activeImports + initialQueued
+        if (batchSkippedDuplicateCount > 0 || batchSkippedExtraCount > 0) {
+            refreshBatchNotice()
+        }
+
+        preparingPickBatchCount++
+        val prepJob = editorScope.launch {
+            val selfJob = coroutineContext[Job]
             try {
                 // 系统相册可能在索引或卷版本预热前返回：先在 IO 侧就绪，再基于最新快照构造 matcher
                 val effectiveVolumeVersions = if (volumeVersionsLoaded) {
@@ -416,155 +580,335 @@ internal fun DiaryEditorSheet(
                 val latestIndexEntries = runCatching { mediaSourceStore?.ensureLoaded()?.entries }
                     .getOrNull()
                     ?: mediaIndexState.entries
-                val matcherSnapshot = if (volumeVersionsLoaded && latestIndexEntries === mediaIndexState.entries) {
-                    latestUsedMediaMatcher
-                } else {
+                val queuedTaskIds = initialQueued.mapTo(HashSet()) { it.taskId }
+                val matcherSnapshot = run {
                     val draftMetas = buildList {
                         for (p in photoPaths) (draftSourceMetaByPath[p] ?: latestIndexEntries[p])?.let(::add)
                         for (v in videoDrafts) (draftSourceMetaByPath[v.videoPath] ?: latestIndexEntries[v.videoPath])?.let(::add)
+                        for (pending in activeImports) {
+                            if (pending.taskId !in queuedTaskIds) pending.knownMeta?.let(::add)
+                        }
                     }
                     val savedMetas = buildList {
                         for (p in otherSavedMediaPaths) latestIndexEntries[p]?.let(::add)
                     }
                     UsedMediaMatcher.build(draftMetas, savedMetas, effectiveVolumeVersions)
                 }
-                val seenUris = HashSet<String>()
-                val seenRowKeys = HashSet<String>()
-                val seenContentKeys = HashSet<String>()
-                var acceptedCount = 0
 
-                for (idx in rawItems.indices) {
-                    // 单次最多导入 maxPerBatch 项：填满名额后立刻中止，避免 ACTION_OPEN_DOCUMENT 多选上百项时继续探测阻塞编辑器
-                    if (acceptedCount >= maxPerBatch) {
-                        skippedExtraCount += rawItems.size - idx
-                        break
-                    }
-                    val item = rawItems[idx]
-                    val uriKey = item.uri.toString()
-                    if (!seenUris.add(uriKey)) {
-                        skippedDuplicateCount++
-                        continue
-                    }
-                    val (isVideo, sourceMeta) = withContext(Dispatchers.IO) {
-                        val v = item.knownIsVideo ?: photoStore.isVideoUri(item.uri)
-                        val meta = if (item.knownMeta != null) {
-                            if (item.knownMeta.contentSha256.isBlank()) {
-                                val sha = ImportedMediaSourceStore.computeUriSha256(editorContext, item.uri)
-                                item.knownMeta.copy(contentSha256 = sha)
-                            } else {
-                                item.knownMeta
-                            }
-                        } else {
-                            ImportedMediaSourceStore.readMediaSourceMeta(
-                                context = editorContext,
-                                uri = item.uri,
-                                isVideo = v,
-                                volumeVersions = effectiveVolumeVersions,
-                                computeContentHash = true,
-                            )
-                        }
-                        v to meta
-                    }
-                    val rowKey = sourceMeta.reliableRowKey(effectiveVolumeVersions)
-                    val contentKey = sourceMeta.verifiedContentKey()
-                    val duplicatedInBatch = (rowKey != null && rowKey in seenRowKeys) ||
-                        (contentKey != null && contentKey in seenContentKeys)
-                    val alreadyUsed = matcherSnapshot.match(sourceMeta) != null || duplicatedInBatch
-                    if (alreadyUsed) {
-                        skippedDuplicateCount++
-                        continue
-                    }
-                    if (isVideo) {
-                        val draft = photoStore.importVideoFromUri(item.uri) { vPath, pPath ->
-                            importedDraftPaths.add(vPath)
-                            if (pPath.isNotBlank()) importedDraftPaths.add(pPath)
-                        }
-                        if (draft == null) {
-                            failedVideoCount++
-                        } else {
-                            acceptedCount++
-                            val finalMeta = if (sourceMeta.durationMs <= 0L && draft.durationMs > 0L) {
-                                sourceMeta.copy(durationMs = draft.durationMs)
-                            } else {
-                                sourceMeta
-                            }
-                            if (rowKey != null) seenRowKeys.add(rowKey)
-                            if (contentKey != null) seenContentKeys.add(contentKey)
-                            if (finalMeta.hasReliableIdentity(effectiveVolumeVersions)) {
-                                importedSources[draft.videoPath] = finalMeta
-                            }
-                            importedVideos.add(
-                                DiaryVideo(
-                                    childId = childId,
-                                    diarySyncId = initial?.first?.syncId ?: "",
-                                    videoPath = draft.videoPath,
-                                    posterPath = draft.posterPath,
-                                    durationMs = draft.durationMs,
-                                    sizeBytes = draft.sizeBytes,
-                                    sha256 = draft.sha256,
-                                    mimeType = draft.mimeType,
-                                    syncId = draft.syncId,
-                                )
-                            )
-                        }
-                    } else {
-                        val path = photoStore.importFromUri(item.uri) { installedPath ->
-                            importedDraftPaths.add(installedPath)
-                        }
-                        if (path == null) {
-                            failedPhotoCount++
-                        } else {
-                            acceptedCount++
-                            if (rowKey != null) seenRowKeys.add(rowKey)
-                            if (contentKey != null) seenContentKeys.add(contentKey)
-                            if (sourceMeta.hasReliableIdentity(effectiveVolumeVersions)) {
-                                importedSources[path] = sourceMeta
-                            }
-                            importedPhotos.add(path)
+                val seenRowKeys = activeImports
+                    .asSequence()
+                    .filter { it.taskId !in queuedTaskIds }
+                    .mapNotNull { it.knownMeta?.reliableRowKey(effectiveVolumeVersions) }
+                    .toHashSet()
+                val survivingItems = ArrayList<ActiveImportItem>(initialQueued.size)
+                val duplicateTaskIds = HashSet<String>()
+                for (queued in initialQueued) {
+                    // 预热期间若已被用户手动点 ✕ 取消则直接跳过
+                    if (activeImports.none { it.taskId == queued.taskId }) continue
+                    val knownRowKey = queued.knownMeta?.reliableRowKey(effectiveVolumeVersions)
+                    if (queued.knownMeta != null) {
+                        val dupByRow = (knownRowKey != null && knownRowKey in seenRowKeys) ||
+                            matcherSnapshot.match(queued.knownMeta) != null
+                        if (dupByRow) {
+                            duplicateTaskIds.add(queued.taskId)
+                            batchSkippedDuplicateCount++
+                            continue
                         }
                     }
+                    if (knownRowKey != null) seenRowKeys.add(knownRowKey)
+                    survivingItems.add(queued)
                 }
-                if (isActive) {
-                    draftAdded.addAll(importedDraftPaths)
-                    draftSourceMetaByPath.putAll(importedSources)
-                    if (importedPhotos.isNotEmpty()) photoPaths = photoPaths + importedPhotos
-                    if (importedVideos.isNotEmpty()) videoDrafts = videoDrafts + importedVideos
-                    committedBatch = true
-                    val addedCount = importedPhotos.size + importedVideos.size
-                    val extraNote = if (skippedExtraCount > 0) "（单次最多导入 $maxPerBatch 项，已忽略多余 $skippedExtraCount 项）" else ""
-                    val dupNote = if (skippedDuplicateCount > 0) "已跳过 $skippedDuplicateCount 项已选过的照片或视频" else ""
-                    importNotice = when {
-                        failedVideoCount > 0 && addedCount > 0 ->
-                            listOf("已添加 $addedCount 项；$failedVideoCount 段视频超过 80MB 或无法读取$extraNote", dupNote)
-                                .filter { it.isNotBlank() }.joinToString("；")
-                        failedVideoCount > 0 ->
-                            listOf("视频超过 80MB 或无法读取，请裁剪后重试$extraNote", dupNote)
-                                .filter { it.isNotBlank() }.joinToString("；")
-                        failedPhotoCount > 0 && addedCount > 0 ->
-                            listOf("已添加 $addedCount 项，$failedPhotoCount 张照片导入失败$extraNote", dupNote)
-                                .filter { it.isNotBlank() }.joinToString("；")
-                        failedPhotoCount > 0 ->
-                            listOf("所选 $failedPhotoCount 张照片导入失败，请重试$extraNote", dupNote)
-                                .filter { it.isNotBlank() }.joinToString("；")
-                        skippedDuplicateCount > 0 && addedCount > 0 ->
-                            "已添加 $addedCount 项，$dupNote$extraNote"
-                        skippedDuplicateCount > 0 ->
-                            "$dupNote$extraNote"
-                        skippedExtraCount > 0 ->
-                            "已添加 $addedCount 项$extraNote"
-                        else -> null
+                if (duplicateTaskIds.isNotEmpty()) {
+                    activeImports = activeImports.filterNot { it.taskId in duplicateTaskIds }
+                    refreshBatchNotice()
+                }
+                if (survivingItems.isEmpty()) return@launch
+
+                // 双通道独立并发：照片 3 并发（硬件 HEIC 内部 2 槽信号量）+ 视频独立队列，视频绝不阻塞照片上屏
+                for (queued in survivingItems) {
+                    val taskId = queued.taskId
+                    val selectionOrder = queued.selectionOrder
+                    val itemInstalled = java.util.Collections.synchronizedList(mutableListOf<String>())
+                    var reservedContentKey: String? = null
+
+                    val itemJob = editorScope.launch {
+                        var committedItem = false
+                        try {
+                            val resolvedIsVideo = queued.knownIsVideo ?: withContext(Dispatchers.IO) {
+                                photoStore.isVideoUri(queued.uri)
+                            }
+                            if (!isActive || isSaving || activeImports.none { it.taskId == taskId }) return@launch
+                            if (resolvedIsVideo != queued.isVideo) {
+                                activeImports = activeImports.map { cur ->
+                                    if (cur.taskId == taskId) cur.copy(isVideo = resolvedIsVideo) else cur
+                                }
+                            }
+
+                            // 仅当无可靠 rowKey、已有仅靠内容哈希入库的跨入口记录、或存在并发无 rowKey 任务时才在 worker 内算 SHA-256
+                            val knownMeta = queued.knownMeta
+                            val hasReliableRow = knownMeta?.reliableRowKey(effectiveVolumeVersions) != null
+                            val hasConcurrentNonRowTask = activeImports.any { other ->
+                                other.taskId != taskId && other.knownMeta?.reliableRowKey(effectiveVolumeVersions) == null
+                            }
+                            val needsContentHashCheck = !hasReliableRow ||
+                                matcherSnapshot.hasHashOnlyEntries ||
+                                latestUsedMediaMatcher.hasHashOnlyEntries ||
+                                hasConcurrentNonRowTask ||
+                                inFlightContentKeys.isNotEmpty()
+                            var sourceMeta = if (knownMeta != null && !needsContentHashCheck) {
+                                knownMeta
+                            } else {
+                                withContext(Dispatchers.IO) {
+                                    if (knownMeta != null) {
+                                        val sha = if (knownMeta.contentSha256.isBlank()) {
+                                            ImportedMediaSourceStore.computeUriSha256(editorContext, queued.uri)
+                                        } else {
+                                            knownMeta.contentSha256
+                                        }
+                                        knownMeta.copy(contentSha256 = sha)
+                                    } else {
+                                        ImportedMediaSourceStore.readMediaSourceMeta(
+                                            context = editorContext,
+                                            uri = queued.uri,
+                                            isVideo = resolvedIsVideo,
+                                            volumeVersions = effectiveVolumeVersions,
+                                            computeContentHash = true,
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (needsContentHashCheck) {
+                                // 若本次走无 rowKey 的系统选择器，顺带为本篇此前跳过预哈希的已提交草稿/在途项补齐哈希，封堵「应用内先导、系统相册后选」的跨入口重复
+                                if (!hasReliableRow) {
+                                    val unhashedCommitted = pendingHashBackfillByPath.toMap()
+                                    val unhashedInFlight = activeImports.filter { other ->
+                                        other.taskId != taskId && other.knownMeta?.verifiedContentKey() == null
+                                    }
+                                    if (unhashedCommitted.isNotEmpty() || unhashedInFlight.isNotEmpty()) {
+                                        val resolvedCommitted = withContext(Dispatchers.IO) {
+                                            buildMap<String, String> {
+                                                for ((p, target) in unhashedCommitted) {
+                                                    val sha = ImportedMediaSourceStore.computeUriSha256(editorContext, target.uri)
+                                                    if (sha.isNotBlank()) put(p, sha)
+                                                }
+                                            }
+                                        }
+                                        for ((p, sha) in resolvedCommitted) {
+                                            draftSourceMetaByPath[p]?.let { curMeta ->
+                                                if (curMeta.verifiedContentKey() == null) {
+                                                    draftSourceMetaByPath[p] = curMeta.copy(contentSha256 = sha)
+                                                }
+                                            }
+                                            pendingHashBackfillByPath.remove(p)
+                                        }
+                                        val resolvedInFlightKeys = withContext(Dispatchers.IO) {
+                                            buildList {
+                                                for (other in unhashedInFlight) {
+                                                    val sha = ImportedMediaSourceStore.computeUriSha256(editorContext, other.uri)
+                                                    if (sha.isNotBlank()) {
+                                                        val kind = if (other.isVideo) MediaSourceMeta.KIND_VIDEO else MediaSourceMeta.KIND_IMAGE
+                                                        add("$kind|${sha.lowercase()}")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        val myContentKey = sourceMeta.verifiedContentKey()
+                                        if (myContentKey != null && myContentKey in resolvedInFlightKeys) {
+                                            if (activeImports.any { it.taskId == taskId }) {
+                                                activeImports = activeImports.filterNot { it.taskId == taskId }
+                                                batchSkippedDuplicateCount++
+                                                refreshBatchNotice()
+                                            }
+                                            return@launch
+                                        }
+                                    }
+                                }
+                                val contentKey = sourceMeta.verifiedContentKey()
+                                val duplicateContent = matcherSnapshot.match(sourceMeta) != null ||
+                                    isAlreadyInCommittedOrSaved(sourceMeta, effectiveVolumeVersions) ||
+                                    (contentKey != null && !inFlightContentKeys.add(contentKey))
+                                if (duplicateContent) {
+                                    if (activeImports.any { it.taskId == taskId }) {
+                                        activeImports = activeImports.filterNot { it.taskId == taskId }
+                                        batchSkippedDuplicateCount++
+                                        refreshBatchNotice()
+                                    }
+                                    return@launch
+                                }
+                                reservedContentKey = contentKey
+                            }
+
+                            // 导入前记录源文件字节数与有效修改时间戳，供保存后后台补算 SHA-256 时双向核验防原地编辑污染
+                            val backfillSnapshotTarget = if (sourceMeta.verifiedContentKey() == null) {
+                                withContext(Dispatchers.IO) {
+                                    val (sz, modSec) = ImportedMediaSourceStore.queryUriSizeAndModified(editorContext, queued.uri)
+                                    if (sz > 0L && modSec > 0L) MediaHashBackfillTarget(queued.uri, sz, modSec) else null
+                                }
+                            } else {
+                                null
+                            }
+
+                            if (resolvedIsVideo) {
+                                var passthroughSourceSha = ""
+                                val draft = videoImportSemaphore.withPermit {
+                                    photoStore.importVideoFromUri(
+                                        uri = queued.uri,
+                                        onProgress = { p ->
+                                            editorScope.launch {
+                                                activeImports = activeImports.map { cur ->
+                                                    if (cur.taskId == taskId) {
+                                                        cur.copy(progress = p.coerceIn(0f, 1f))
+                                                    } else {
+                                                        cur
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onSourceSha256Computed = { sha ->
+                                            passthroughSourceSha = sha
+                                        },
+                                    ) { vPath, pPath ->
+                                        itemInstalled.add(vPath)
+                                        if (pPath.isNotBlank()) itemInstalled.add(pPath)
+                                    }
+                                }
+                                if (!isActive || isSaving || activeImports.none { it.taskId == taskId }) return@launch
+                                if (draft == null) {
+                                    activeImports = activeImports.filterNot { it.taskId == taskId }
+                                    batchFailedVideoCount++
+                                    if (pendingAutoSave) {
+                                        pendingAutoSave = false
+                                        batchPausedAutoSave = true
+                                    }
+                                    refreshBatchNotice()
+                                } else {
+                                    if (sourceMeta.durationMs <= 0L && draft.durationMs > 0L) {
+                                        sourceMeta = sourceMeta.copy(durationMs = draft.durationMs)
+                                    }
+                                    if (sourceMeta.contentSha256.isBlank() && passthroughSourceSha.isNotBlank()) {
+                                        sourceMeta = sourceMeta.copy(contentSha256 = passthroughSourceSha)
+                                    }
+                                    // 落库前按最新已提交草稿与历史日记复核一次（不含自身占位），防止跨选择器并发提交重复附件
+                                    if (isAlreadyInCommittedOrSaved(sourceMeta, effectiveVolumeVersions)) {
+                                        activeImports = activeImports.filterNot { it.taskId == taskId }
+                                        batchSkippedDuplicateCount++
+                                        refreshBatchNotice()
+                                        return@launch
+                                    }
+                                    synchronized(itemInstalled) {
+                                        draftAdded.addAll(itemInstalled)
+                                    }
+                                    committedItem = true
+                                    if (sourceMeta.hasReliableIdentity(effectiveVolumeVersions)) {
+                                        draftSourceMetaByPath[draft.videoPath] = sourceMeta
+                                        if (sourceMeta.verifiedContentKey() == null && backfillSnapshotTarget != null) {
+                                            pendingHashBackfillByPath[draft.videoPath] = backfillSnapshotTarget
+                                        }
+                                    }
+                                    val newVideo = DiaryVideo(
+                                        childId = childId,
+                                        diarySyncId = initial?.first?.syncId ?: "",
+                                        videoPath = draft.videoPath,
+                                        posterPath = draft.posterPath,
+                                        durationMs = draft.durationMs,
+                                        sizeBytes = draft.sizeBytes,
+                                        sha256 = draft.sha256,
+                                        mimeType = draft.mimeType,
+                                        syncId = draft.syncId,
+                                    )
+                                    videoDrafts = DiaryMediaImportHelper.insertPreservingSelectionOrder(
+                                        existing = videoDrafts,
+                                        orderByItem = videoSelectionOrder,
+                                        newItem = newVideo,
+                                        newOrder = selectionOrder,
+                                    )
+                                    videoSelectionOrder[newVideo] = selectionOrder
+                                    activeImports = activeImports.filterNot { it.taskId == taskId }
+                                    batchAddedCount++
+                                    if (batchFailedPhotoCount > 0 || batchFailedVideoCount > 0 ||
+                                        batchSkippedDuplicateCount > 0 || batchSkippedExtraCount > 0
+                                    ) {
+                                        refreshBatchNotice()
+                                    }
+                                }
+                            } else {
+                                val path = photoImportSemaphore.withPermit {
+                                    photoStore.importFromUri(queued.uri) { installedPath ->
+                                        itemInstalled.add(installedPath)
+                                    }
+                                }
+                                if (!isActive || isSaving || activeImports.none { it.taskId == taskId }) return@launch
+                                if (path == null) {
+                                    activeImports = activeImports.filterNot { it.taskId == taskId }
+                                    batchFailedPhotoCount++
+                                    if (pendingAutoSave) {
+                                        pendingAutoSave = false
+                                        batchPausedAutoSave = true
+                                    }
+                                    refreshBatchNotice()
+                                } else {
+                                    // 落库前按最新已提交草稿与历史日记复核一次（不含自身占位），防止跨选择器并发提交重复附件
+                                    if (isAlreadyInCommittedOrSaved(sourceMeta, effectiveVolumeVersions)) {
+                                        activeImports = activeImports.filterNot { it.taskId == taskId }
+                                        batchSkippedDuplicateCount++
+                                        refreshBatchNotice()
+                                        return@launch
+                                    }
+                                    synchronized(itemInstalled) {
+                                        draftAdded.addAll(itemInstalled)
+                                    }
+                                    committedItem = true
+                                    if (sourceMeta.hasReliableIdentity(effectiveVolumeVersions)) {
+                                        draftSourceMetaByPath[path] = sourceMeta
+                                        if (sourceMeta.verifiedContentKey() == null && backfillSnapshotTarget != null) {
+                                            pendingHashBackfillByPath[path] = backfillSnapshotTarget
+                                        }
+                                    }
+                                    photoPaths = DiaryMediaImportHelper.insertPreservingSelectionOrder(
+                                        existing = photoPaths,
+                                        orderByItem = photoSelectionOrder,
+                                        newItem = path,
+                                        newOrder = selectionOrder,
+                                    )
+                                    photoSelectionOrder[path] = selectionOrder
+                                    activeImports = activeImports.filterNot { it.taskId == taskId }
+                                    batchAddedCount++
+                                    if (batchFailedPhotoCount > 0 || batchFailedVideoCount > 0 ||
+                                        batchSkippedDuplicateCount > 0 || batchSkippedExtraCount > 0
+                                    ) {
+                                        refreshBatchNotice()
+                                    }
+                                }
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } finally {
+                            activeImportJobs.remove(taskId)
+                            reservedContentKey?.let(inFlightContentKeys::remove)
+                            if (!committedItem) {
+                                val toClean = synchronized(itemInstalled) {
+                                    itemInstalled.filterNot { it in draftAdded }
+                                }
+                                if (toClean.isNotEmpty()) {
+                                    withContext(NonCancellable) {
+                                        onCleanupDraftPhotos(toClean)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (itemJob.isActive) {
+                        activeImportJobs[taskId] = itemJob
                     }
                 }
             } finally {
-                if (!committedBatch && importedDraftPaths.isNotEmpty()) {
-                    val leftover = importedDraftPaths.toList()
-                    importedDraftPaths.clear()
-                    withContext(NonCancellable) {
-                        onCleanupDraftPhotos(leftover)
-                    }
-                }
-                importingPhotos = false
+                selfJob?.let(prepImportJobs::remove)
+                preparingPickBatchCount = (preparingPickBatchCount - 1).coerceAtLeast(0)
             }
+        }
+        if (prepJob.isActive) {
+            prepImportJobs.add(prepJob)
         }
     }
 
@@ -596,12 +940,21 @@ internal fun DiaryEditorSheet(
         if (PhotoLibraryPermissionHelper.hasAnyReadAccess(editorContext, includeVideo = true)) {
             showSlidePhotoSheet = true
         } else {
-            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+            picker.launch(
+                PickVisualMediaRequest(
+                    mediaType = ActivityResultContracts.PickVisualMedia.ImageAndVideo,
+                    isOrderedSelection = true,
+                )
+            )
         }
     }
 
-    val canSave = !isSaving && !importingPhotos && !isEnsuringAuthor &&
-        (title.isNotBlank() || content.isNotBlank() || milestone.isNotBlank() || photoPaths.isNotEmpty() || videoDrafts.isNotEmpty())
+    val hasAnyCommittedContent = title.isNotBlank() ||
+        content.isNotBlank() ||
+        milestone.isNotBlank() ||
+        photoPaths.isNotEmpty() ||
+        videoDrafts.isNotEmpty()
+    val canSave = !isSaving && !isEnsuringAuthor && (hasAnyCommittedContent || isImportingMedia)
     val (weekdayLabel, editorAgeLabel) = remember(date, childBirthDay) {
         DiaryGalleryHelper.formatEditorDateHeader(date, childBirthDay)
     }
@@ -610,10 +963,10 @@ internal fun DiaryEditorSheet(
         member = selectedAuthorMember,
         snapshotLabel = if (!authorExplicitlyChanged) initial?.first?.authorLabelSnapshot.orEmpty() else "",
     )
-    val totalMediaCount = photoPaths.size + videoDrafts.size
+    val totalMediaCount = photoPaths.size + videoDrafts.size + activeImports.size
 
     fun triggerMediaPicker() {
-        if (isSaving || importingPhotos) return
+        if (isSaving) return
         if (PhotoLibraryPermissionHelper.hasAnyReadAccess(editorContext, includeVideo = true)) {
             showSlidePhotoSheet = true
         } else {
@@ -621,10 +974,11 @@ internal fun DiaryEditorSheet(
         }
     }
 
-    fun triggerSave() {
-        // 同步读取最新状态位，防止快速连点在重组前重入保存造成重复日记
-        if (isSaving || importingPhotos || isEnsuringAuthor || !canSave) return
+    fun executeSave() {
+        // 同步读取实时状态位（不依赖上一帧重组快照），防止刚启动导入或快速连点时漏存附件或重复保存
+        if (isSaving || hasLiveImports() || isEnsuringAuthor || !hasAnyCommittedContent) return
         isSaving = true
+        pendingAutoSave = false
         saveError = null
         val draftSnapshot = draftAdded.toList()
         val dateExplicitlyChanged = initial != null && date != initialDate
@@ -643,16 +997,32 @@ internal fun DiaryEditorSheet(
             syncId = initial?.first?.syncId ?: "",
         )
         val pathsSnapshot = photoPaths
-        val addedPhotoPathsSnapshot = photoPaths.filter { it !in initialPhotoSet }
+        val videosSnapshot = videoDrafts
+        val addedPhotoPathsSnapshot = pathsSnapshot.filter { it !in initialPhotoSet }
         val removedPhotoPathsSnapshot = explicitlyRemovedPhotoPaths
-        val addedVideosSnapshot = videoDrafts.filter { it.syncId.isBlank() || it.syncId !in initialVideoSyncIds }
+        val addedVideosSnapshot = videosSnapshot.filter { it.syncId.isBlank() || it.syncId !in initialVideoSyncIds }
         val removedVideoSyncIdsSnapshot = explicitlyRemovedVideoSyncIds
+        val savedDraftPathsSnapshot = buildSet {
+            addAll(pathsSnapshot)
+            for (v in videosSnapshot) {
+                add(v.videoPath)
+                if (v.posterPath.isNotBlank()) add(v.posterPath)
+            }
+        }
         val committedSourcesSnapshot = buildMap<String, MediaSourceMeta> {
             for (p in pathsSnapshot) {
                 draftSourceMetaByPath[p]?.let { put(p, it) }
             }
-            for (v in videoDrafts) {
+            for (v in videosSnapshot) {
                 draftSourceMetaByPath[v.videoPath]?.let { put(v.videoPath, it) }
+            }
+        }
+        val backfillSnapshot = buildMap<String, MediaHashBackfillTarget> {
+            for (p in pathsSnapshot) {
+                pendingHashBackfillByPath[p]?.let { put(p, it) }
+            }
+            for (v in videosSnapshot) {
+                pendingHashBackfillByPath[v.videoPath]?.let { put(v.videoPath, it) }
             }
         }
         editorScope.launch {
@@ -676,6 +1046,13 @@ internal fun DiaryEditorSheet(
                     runCatching {
                         mediaSourceStore?.recordCommitted(committedSourcesSnapshot, volumeVersions)
                     }
+                    // 应用内相册项在导入期跳过了源文件 SHA-256 预读，保存后低优先级后台静默补算以支持跨选择器去重
+                    if (backfillSnapshot.isNotEmpty()) {
+                        mediaSourceStore?.backfillContentHashesAsync(
+                            context = editorContext,
+                            targetsByPath = backfillSnapshot,
+                        )
+                    }
                 }
                 if (!saved && saveJob?.isActive != true) {
                     onCleanupDraftPhotos(draftSnapshot)
@@ -684,7 +1061,12 @@ internal fun DiaryEditorSheet(
             }
             if (ok) {
                 savedSuccessfully = true
-                draftAdded.clear()
+                // 仅从草稿表移除本次快照实际保存的路径，未纳入本次保存的残留临时文件仍交由清理链路回收
+                draftAdded.removeAll(savedDraftPathsSnapshot)
+                savedDraftPathsSnapshot.forEach(pendingHashBackfillByPath::remove)
+                if (draftAdded.isNotEmpty()) {
+                    scheduleDraftCleanup()
+                }
                 isSaving = false
                 if (isActive) {
                     onSaveSucceeded()
@@ -695,6 +1077,36 @@ internal fun DiaryEditorSheet(
                     saveError = "保存失败：该日记可能已被其他设备删除或覆盖，草稿已为你保留。"
                 }
             }
+        }
+    }
+
+    fun triggerSave() {
+        if (isSaving || isEnsuringAuthor) return
+        if (pendingAutoSave) {
+            // 再次点击按钮可取消等待自动保存，回到正常编辑态
+            pendingAutoSave = false
+            return
+        }
+        if (hasLiveImports()) {
+            pendingAutoSave = true
+            saveError = null
+            return
+        }
+        executeSave()
+    }
+
+    LaunchedEffect(pendingAutoSave, isImportingMedia, isSaving, isEnsuringAuthor, hasAnyCommittedContent) {
+        if (DiaryMediaImportHelper.shouldTriggerAutoSave(
+                pendingAutoSave = pendingAutoSave,
+                activeImportCount = if (isImportingMedia) maxOf(activeImports.size, 1) else 0,
+                isSaving = isSaving,
+                isEnsuringAuthor = isEnsuringAuthor,
+                hasAnyCommittedContent = hasAnyCommittedContent,
+            )
+        ) {
+            executeSave()
+        } else if (pendingAutoSave && !isImportingMedia && !hasAnyCommittedContent) {
+            pendingAutoSave = false
         }
     }
 
@@ -740,7 +1152,7 @@ internal fun DiaryEditorSheet(
                 ) {
                     IconButton(
                         onClick = ::requestClose,
-                        enabled = !isSaving && !importingPhotos,
+                        enabled = !isSaving,
                     ) {
                         Icon(
                             imageVector = Icons.Default.Close,
@@ -762,16 +1174,75 @@ internal fun DiaryEditorSheet(
                         onClick = ::triggerSave,
                         enabled = canSave,
                         shape = RoundedCornerShape(999.dp),
-                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 0.dp),
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 0.dp),
                         modifier = Modifier.height(36.dp),
                     ) {
-                        Text(
-                            text = if (isSaving) "保存中…" else "保存",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
+                        if (pendingAutoSave) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = "等待就绪",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = if (isSaving) "保存中…" else "保存",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+
+                if (pendingAutoSave && isImportingMedia) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = if (activeImports.isNotEmpty()) {
+                                    "剩余 ${activeImports.size} 项媒体导入完成后将自动保存"
+                                } else {
+                                    "媒体准备完成后将自动保存"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = { pendingAutoSave = false },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(28.dp),
+                            ) {
+                                Text(
+                                    text = "取消自动保存",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -1079,168 +1550,386 @@ internal fun DiaryEditorSheet(
                             },
                         )
 
-                        // 4. 照片与视频统一胶卷条（照片在前、视频在后，保留各自保存列表与显式增量）
-                        if (importingPhotos || photoPaths.isNotEmpty() || videoDrafts.isNotEmpty()) {
+                        // 4. 照片与视频统一胶卷条（照片在前、视频在后；已完成与待导入项按同一选择序混排，避免先完的小图跳序）
+                        val pendingPhotos = activeImports.filter { !it.isVideo }
+                        val pendingVideos = activeImports.filter { it.isVideo }
+                        val orderedPhotoEntries = buildList<PhotoFilmstripEntry>(photoPaths.size + pendingPhotos.size) {
+                            photoPaths.forEachIndexed { idx, path ->
+                                val order = photoSelectionOrder[path] ?: (Long.MIN_VALUE + idx)
+                                add(PhotoFilmstripEntry.Committed(path = path, sortOrder = order, key = "p_${idx}_$path"))
+                            }
+                            pendingPhotos.forEach { pending ->
+                                add(PhotoFilmstripEntry.Pending(item = pending, sortOrder = pending.selectionOrder, key = "pending_p_${pending.taskId}"))
+                            }
+                        }.sortedBy { it.sortOrder }
+                        val orderedVideoEntries = buildList<VideoFilmstripEntry>(videoDrafts.size + pendingVideos.size) {
+                            videoDrafts.forEachIndexed { idx, vid ->
+                                val order = videoSelectionOrder[vid] ?: (Long.MIN_VALUE + idx)
+                                add(
+                                    VideoFilmstripEntry.Committed(
+                                        video = vid,
+                                        sortOrder = order,
+                                        key = "v_${idx}_${vid.syncId.ifBlank { vid.videoPath }}",
+                                    )
+                                )
+                            }
+                            pendingVideos.forEach { pending ->
+                                add(VideoFilmstripEntry.Pending(item = pending, sortOrder = pending.selectionOrder, key = "pending_v_${pending.taskId}"))
+                            }
+                        }.sortedBy { it.sortOrder }
+                        if (isImportingMedia || photoPaths.isNotEmpty() || videoDrafts.isNotEmpty()) {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                val activeVideoProgress = pendingVideos.firstOrNull { it.progress > 0f }?.progress ?: 0f
                                 Text(
                                     text = when {
-                                        importingPhotos -> "正在原画导入照片与视频，请稍候…"
+                                        activeImports.isNotEmpty() -> DiaryMediaImportHelper.formatImportingStatus(
+                                            pendingPhotoCount = pendingPhotos.size,
+                                            pendingVideoCount = pendingVideos.size,
+                                            activeVideoProgress = activeVideoProgress,
+                                        )
+                                        preparingPickBatchCount > 0 -> "正在准备所选照片与视频…"
                                         videoDrafts.isNotEmpty() && photoPaths.isNotEmpty() ->
                                             "${photoPaths.size} 张照片 · ${videoDrafts.size} 段视频"
-                                        videoDrafts.isNotEmpty() -> "${videoDrafts.size} 段原画短视频"
-                                        else -> "${photoPaths.size} 张原画照片"
+                                        videoDrafts.isNotEmpty() -> "${videoDrafts.size} 段短视频"
+                                        else -> "${photoPaths.size} 张照片"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = if (activeImports.isNotEmpty()) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
                                 )
                                 LazyRow(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    itemsIndexed(
-                                        items = photoPaths,
-                                        key = { idx, path -> "p_${idx}_$path" },
-                                    ) { _, path ->
-                                        val file = rememberExistingMediaFile(photoStore, path)
-                                        Box(
-                                            modifier = Modifier
-                                                .size(width = 108.dp, height = 84.dp)
-                                                .clip(RoundedCornerShape(14.dp))
-                                                .background(MaterialTheme.colorScheme.surfaceContainerLow),
-                                        ) {
-                                            if (file != null) {
-                                                AsyncImage(
-                                                    model = file,
-                                                    contentDescription = "已选照片",
-                                                    contentScale = ContentScale.Crop,
-                                                    modifier = Modifier.fillMaxSize(),
-                                                )
-                                            }
-                                            if (!isSaving && !importingPhotos) {
+                                    items(
+                                        items = orderedPhotoEntries,
+                                        key = { it.key },
+                                    ) { entryItem ->
+                                        when (entryItem) {
+                                            is PhotoFilmstripEntry.Committed -> {
+                                                val path = entryItem.path
+                                                val file = rememberExistingMediaFile(photoStore, path)
                                                 Box(
-                                                    contentAlignment = Alignment.TopEnd,
                                                     modifier = Modifier
-                                                        .align(Alignment.TopEnd)
-                                                        .size(40.dp)
-                                                        .clickable {
-                                                            photoPaths = photoPaths - path
-                                                            draftSourceMetaByPath.remove(path)
-                                                            if (draftAdded.remove(path)) {
-                                                                onCleanupDraftPhotos(listOf(path))
+                                                        .size(width = 108.dp, height = 84.dp)
+                                                        .clip(RoundedCornerShape(14.dp))
+                                                        .background(MaterialTheme.colorScheme.surfaceContainerLow),
+                                                ) {
+                                                    if (file != null) {
+                                                        AsyncImage(
+                                                            model = file,
+                                                            contentDescription = "已选照片",
+                                                            contentScale = ContentScale.Crop,
+                                                            modifier = Modifier.fillMaxSize(),
+                                                        )
+                                                    }
+                                                    if (!isSaving) {
+                                                        Box(
+                                                            contentAlignment = Alignment.TopEnd,
+                                                            modifier = Modifier
+                                                                .align(Alignment.TopEnd)
+                                                                .size(40.dp)
+                                                                .clickable {
+                                                                    photoPaths = photoPaths - path
+                                                                    photoSelectionOrder.remove(path)
+                                                                    draftSourceMetaByPath.remove(path)
+                                                                    pendingHashBackfillByPath.remove(path)
+                                                                    if (draftAdded.remove(path)) {
+                                                                        onCleanupDraftPhotos(listOf(path))
+                                                                    } else {
+                                                                        explicitlyRemovedPhotoPaths = explicitlyRemovedPhotoPaths + path
+                                                                    }
+                                                                }
+                                                                .padding(5.dp),
+                                                        ) {
+                                                            Box(
+                                                                contentAlignment = Alignment.Center,
+                                                                modifier = Modifier
+                                                                    .size(22.dp)
+                                                                    .clip(CircleShape)
+                                                                    .background(Color.Black.copy(alpha = 0.62f)),
+                                                            ) {
+                                                                Icon(
+                                                                    imageVector = Icons.Default.Close,
+                                                                    contentDescription = "移除照片",
+                                                                    tint = Color.White,
+                                                                    modifier = Modifier.size(13.dp),
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            is PhotoFilmstripEntry.Pending -> {
+                                                val pending = entryItem.item
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(width = 108.dp, height = 84.dp)
+                                                        .clip(RoundedCornerShape(14.dp))
+                                                        .background(MaterialTheme.colorScheme.surfaceContainerLow),
+                                                ) {
+                                                    AsyncImage(
+                                                        model = remember(pending.uri) {
+                                                            ImageRequest.Builder(editorContext)
+                                                                .data(pending.uri)
+                                                                .size(240)
+                                                                .build()
+                                                        },
+                                                        contentDescription = "正在导入照片",
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier.fillMaxSize(),
+                                                    )
+                                                    Box(
+                                                        contentAlignment = Alignment.Center,
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .background(Color.Black.copy(alpha = 0.34f)),
+                                                    ) {
+                                                        CircularProgressIndicator(
+                                                            strokeWidth = 2.dp,
+                                                            color = Color.White,
+                                                            modifier = Modifier.size(22.dp),
+                                                        )
+                                                    }
+                                                    if (!isSaving) {
+                                                        Box(
+                                                            contentAlignment = Alignment.TopEnd,
+                                                            modifier = Modifier
+                                                                .align(Alignment.TopEnd)
+                                                                .size(40.dp)
+                                                                .clickable { cancelImportItem(pending.taskId) }
+                                                                .padding(5.dp),
+                                                        ) {
+                                                            Box(
+                                                                contentAlignment = Alignment.Center,
+                                                                modifier = Modifier
+                                                                    .size(22.dp)
+                                                                    .clip(CircleShape)
+                                                                    .background(Color.Black.copy(alpha = 0.68f)),
+                                                            ) {
+                                                                Icon(
+                                                                    imageVector = Icons.Default.Close,
+                                                                    contentDescription = "取消导入照片",
+                                                                    tint = Color.White,
+                                                                    modifier = Modifier.size(13.dp),
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    items(
+                                        items = orderedVideoEntries,
+                                        key = { it.key },
+                                    ) { entryItem ->
+                                        when (entryItem) {
+                                            is VideoFilmstripEntry.Committed -> {
+                                                val vid = entryItem.video
+                                                val posterFile = rememberExistingMediaFile(photoStore, vid.posterPath)
+                                                val sec = (vid.durationMs / 1000L).coerceAtLeast(1L)
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(width = 108.dp, height = 84.dp)
+                                                        .clip(RoundedCornerShape(14.dp))
+                                                        .background(Color(0xFF1F242D)),
+                                                ) {
+                                                    if (posterFile != null) {
+                                                        AsyncImage(
+                                                            model = posterFile,
+                                                            contentDescription = "视频封面",
+                                                            contentScale = ContentScale.Crop,
+                                                            modifier = Modifier.fillMaxSize(),
+                                                        )
+                                                    } else {
+                                                        Icon(
+                                                            imageVector = Icons.Default.PlayArrow,
+                                                            contentDescription = "视频占位",
+                                                            tint = Color.White.copy(alpha = 0.75f),
+                                                            modifier = Modifier
+                                                                .align(Alignment.Center)
+                                                                .size(28.dp),
+                                                        )
+                                                    }
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                                        modifier = Modifier
+                                                            .align(Alignment.BottomStart)
+                                                            .padding(5.dp)
+                                                            .clip(RoundedCornerShape(999.dp))
+                                                            .background(Color.Black.copy(alpha = 0.68f))
+                                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.PlayArrow,
+                                                            contentDescription = null,
+                                                            tint = Color.White,
+                                                            modifier = Modifier.size(11.dp),
+                                                        )
+                                                        Text(
+                                                            text = "%d:%02d".format(sec / 60L, sec % 60L),
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = Color.White,
+                                                            maxLines = 1,
+                                                        )
+                                                    }
+                                                    if (!isSaving) {
+                                                        Box(
+                                                            contentAlignment = Alignment.TopEnd,
+                                                            modifier = Modifier
+                                                                .align(Alignment.TopEnd)
+                                                                .size(40.dp)
+                                                                .clickable {
+                                                                    videoDrafts = videoDrafts.filterNot { it == vid }
+                                                                    videoSelectionOrder.remove(vid)
+                                                                    draftSourceMetaByPath.remove(vid.videoPath)
+                                                                    pendingHashBackfillByPath.remove(vid.videoPath)
+                                                                    if (vid.syncId.isNotBlank() && vid.syncId in initialVideoSyncIds) {
+                                                                        explicitlyRemovedVideoSyncIds = explicitlyRemovedVideoSyncIds + vid.syncId
+                                                                    }
+                                                                    val toClean = mutableListOf<String>()
+                                                                    if (draftAdded.remove(vid.videoPath)) toClean.add(vid.videoPath)
+                                                                    if (vid.posterPath.isNotBlank() && draftAdded.remove(vid.posterPath)) toClean.add(vid.posterPath)
+                                                                    if (toClean.isNotEmpty()) onCleanupDraftPhotos(toClean)
+                                                                }
+                                                                .padding(5.dp),
+                                                        ) {
+                                                            Box(
+                                                                contentAlignment = Alignment.Center,
+                                                                modifier = Modifier
+                                                                    .size(22.dp)
+                                                                    .clip(CircleShape)
+                                                                    .background(Color.Black.copy(alpha = 0.62f)),
+                                                            ) {
+                                                                Icon(
+                                                                    imageVector = Icons.Default.Close,
+                                                                    contentDescription = "移除视频",
+                                                                    tint = Color.White,
+                                                                    modifier = Modifier.size(13.dp),
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            is VideoFilmstripEntry.Pending -> {
+                                                val pending = entryItem.item
+                                                val pct = (pending.progress * 100f).roundToInt().coerceIn(0, 99)
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(width = 108.dp, height = 84.dp)
+                                                        .clip(RoundedCornerShape(14.dp))
+                                                        .background(Color(0xFF1F242D)),
+                                                ) {
+                                                    VideoUriThumbnail(
+                                                        uri = pending.uri,
+                                                        cacheVersionKey = pending.taskId,
+                                                        modifier = Modifier.fillMaxSize(),
+                                                    )
+                                                    Box(
+                                                        contentAlignment = Alignment.Center,
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .background(Color.Black.copy(alpha = 0.48f)),
+                                                    ) {
+                                                        Column(
+                                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                                                        ) {
+                                                            if (pct > 0) {
+                                                                CircularProgressIndicator(
+                                                                    progress = { pending.progress.coerceIn(0f, 1f) },
+                                                                    strokeWidth = 2.4.dp,
+                                                                    color = Color.White,
+                                                                    trackColor = Color.White.copy(alpha = 0.28f),
+                                                                    modifier = Modifier.size(24.dp),
+                                                                )
+                                                                Text(
+                                                                    text = "$pct%",
+                                                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                                                    fontWeight = FontWeight.SemiBold,
+                                                                    color = Color.White,
+                                                                    maxLines = 1,
+                                                                )
                                                             } else {
-                                                                explicitlyRemovedPhotoPaths = explicitlyRemovedPhotoPaths + path
+                                                                CircularProgressIndicator(
+                                                                    strokeWidth = 2.2.dp,
+                                                                    color = Color.White,
+                                                                    modifier = Modifier.size(22.dp),
+                                                                )
+                                                                Text(
+                                                                    text = "处理中",
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                    color = Color.White.copy(alpha = 0.92f),
+                                                                    maxLines = 1,
+                                                                )
                                                             }
                                                         }
-                                                        .padding(5.dp),
-                                                ) {
-                                                    Box(
-                                                        contentAlignment = Alignment.Center,
-                                                        modifier = Modifier
-                                                            .size(22.dp)
-                                                            .clip(CircleShape)
-                                                            .background(Color.Black.copy(alpha = 0.62f)),
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.Default.Close,
-                                                            contentDescription = "移除照片",
-                                                            tint = Color.White,
-                                                            modifier = Modifier.size(13.dp),
+                                                    }
+                                                    if (pending.durationMs > 0L) {
+                                                        val sec = (pending.durationMs / 1000L).coerceAtLeast(1L)
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .align(Alignment.BottomStart)
+                                                                .padding(start = 5.dp, bottom = 6.dp)
+                                                                .clip(RoundedCornerShape(999.dp))
+                                                                .background(Color.Black.copy(alpha = 0.65f))
+                                                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                                                        ) {
+                                                            Text(
+                                                                text = "%d:%02d".format(sec / 60L, sec % 60L),
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = Color.White.copy(alpha = 0.9f),
+                                                                maxLines = 1,
+                                                            )
+                                                        }
+                                                    }
+                                                    if (pct > 0) {
+                                                        LinearProgressIndicator(
+                                                            progress = { pending.progress.coerceIn(0f, 1f) },
+                                                            color = MaterialTheme.colorScheme.primary,
+                                                            trackColor = Color.White.copy(alpha = 0.25f),
+                                                            modifier = Modifier
+                                                                .align(Alignment.BottomCenter)
+                                                                .fillMaxWidth()
+                                                                .height(3.dp),
                                                         )
+                                                    }
+                                                    if (!isSaving) {
+                                                        Box(
+                                                            contentAlignment = Alignment.TopEnd,
+                                                            modifier = Modifier
+                                                                .align(Alignment.TopEnd)
+                                                                .size(40.dp)
+                                                                .clickable { cancelImportItem(pending.taskId) }
+                                                                .padding(5.dp),
+                                                        ) {
+                                                            Box(
+                                                                contentAlignment = Alignment.Center,
+                                                                modifier = Modifier
+                                                                    .size(22.dp)
+                                                                    .clip(CircleShape)
+                                                                    .background(Color.Black.copy(alpha = 0.68f)),
+                                                            ) {
+                                                                Icon(
+                                                                    imageVector = Icons.Default.Close,
+                                                                    contentDescription = "取消导入视频",
+                                                                    tint = Color.White,
+                                                                    modifier = Modifier.size(13.dp),
+                                                                )
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
                                     }
-                                    itemsIndexed(
-                                        items = videoDrafts,
-                                        key = { idx, vid -> "v_${idx}_${vid.syncId.ifBlank { vid.videoPath }}" },
-                                    ) { _, vid ->
-                                        val posterFile = rememberExistingMediaFile(photoStore, vid.posterPath)
-                                        val sec = (vid.durationMs / 1000L).coerceAtLeast(1L)
-                                        Box(
-                                            modifier = Modifier
-                                                .size(width = 108.dp, height = 84.dp)
-                                                .clip(RoundedCornerShape(14.dp))
-                                                .background(Color(0xFF1F242D)),
-                                        ) {
-                                            if (posterFile != null) {
-                                                AsyncImage(
-                                                    model = posterFile,
-                                                    contentDescription = "视频封面",
-                                                    contentScale = ContentScale.Crop,
-                                                    modifier = Modifier.fillMaxSize(),
-                                                )
-                                            } else {
-                                                Icon(
-                                                    imageVector = Icons.Default.PlayArrow,
-                                                    contentDescription = "视频占位",
-                                                    tint = Color.White.copy(alpha = 0.75f),
-                                                    modifier = Modifier
-                                                        .align(Alignment.Center)
-                                                        .size(28.dp),
-                                                )
-                                            }
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                                modifier = Modifier
-                                                    .align(Alignment.BottomStart)
-                                                    .padding(5.dp)
-                                                    .clip(RoundedCornerShape(999.dp))
-                                                    .background(Color.Black.copy(alpha = 0.68f))
-                                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.PlayArrow,
-                                                    contentDescription = null,
-                                                    tint = Color.White,
-                                                    modifier = Modifier.size(11.dp),
-                                                )
-                                                Text(
-                                                    text = "%d:%02d".format(sec / 60L, sec % 60L),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = Color.White,
-                                                    maxLines = 1,
-                                                )
-                                            }
-                                            if (!isSaving && !importingPhotos) {
-                                                Box(
-                                                    contentAlignment = Alignment.TopEnd,
-                                                    modifier = Modifier
-                                                        .align(Alignment.TopEnd)
-                                                        .size(40.dp)
-                                                        .clickable {
-                                                            videoDrafts = videoDrafts.filterNot { it == vid }
-                                                            draftSourceMetaByPath.remove(vid.videoPath)
-                                                            if (vid.syncId.isNotBlank() && vid.syncId in initialVideoSyncIds) {
-                                                                explicitlyRemovedVideoSyncIds = explicitlyRemovedVideoSyncIds + vid.syncId
-                                                            }
-                                                            val toClean = mutableListOf<String>()
-                                                            if (draftAdded.remove(vid.videoPath)) toClean.add(vid.videoPath)
-                                                            if (vid.posterPath.isNotBlank() && draftAdded.remove(vid.posterPath)) toClean.add(vid.posterPath)
-                                                            if (toClean.isNotEmpty()) onCleanupDraftPhotos(toClean)
-                                                        }
-                                                        .padding(5.dp),
-                                                ) {
-                                                    Box(
-                                                        contentAlignment = Alignment.Center,
-                                                        modifier = Modifier
-                                                            .size(22.dp)
-                                                            .clip(CircleShape)
-                                                            .background(Color.Black.copy(alpha = 0.62f)),
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.Default.Close,
-                                                            contentDescription = "移除视频",
-                                                            tint = Color.White,
-                                                            modifier = Modifier.size(13.dp),
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if (!isSaving && !importingPhotos) {
+                                    if (!isSaving) {
                                         item(key = "add_more_media") {
                                             Surface(
                                                 onClick = ::triggerMediaPicker,
@@ -1323,7 +2012,7 @@ internal fun DiaryEditorSheet(
                 ) {
                     Surface(
                         onClick = ::triggerMediaPicker,
-                        enabled = !isSaving && !importingPhotos,
+                        enabled = !isSaving,
                         shape = RoundedCornerShape(999.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
                         border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
@@ -1461,11 +2150,20 @@ internal fun DiaryEditorSheet(
         AlertDialog(
             onDismissRequest = { showDiscardConfirm = false },
             title = { Text("放弃未保存的手记？") },
-            text = { Text("当前编辑的文字或新添加的照片/视频尚未保存，关闭后不会保留。") },
+            text = {
+                Text(
+                    if (isImportingMedia) {
+                        "当前还有照片或视频正在导入，关闭后将中止导入并放弃未保存的内容。"
+                    } else {
+                        "当前编辑的文字或新添加的照片/视频尚未保存，关闭后不会保留。"
+                    }
+                )
+            },
             confirmButton = {
                 TextButton(
                     onClick = {
                         showDiscardConfirm = false
+                        cancelAllActiveImports()
                         scheduleDraftCleanup()
                         onDismiss()
                     },
@@ -1555,7 +2253,12 @@ internal fun DiaryEditorSheet(
             },
             onOpenSystemPicker = {
                 showSlidePhotoSheet = false
-                picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                picker.launch(
+                    PickVisualMediaRequest(
+                        mediaType = ActivityResultContracts.PickVisualMedia.ImageAndVideo,
+                        isOrderedSelection = true,
+                    )
+                )
             },
             onDismiss = { showSlidePhotoSheet = false },
         )

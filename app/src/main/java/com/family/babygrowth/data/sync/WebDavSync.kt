@@ -714,16 +714,7 @@ class WebDavSyncManager(
         return downloaded to failed
     }
 
-    internal fun mediaTypeForPhoto(relPath: String) = when {
-        relPath.endsWith(".mp4", ignoreCase = true) -> "video/mp4".toMediaType()
-        relPath.endsWith(".mov", ignoreCase = true) -> "video/quicktime".toMediaType()
-        relPath.endsWith(".webm", ignoreCase = true) -> "video/webm".toMediaType()
-        relPath.endsWith(".mkv", ignoreCase = true) -> "video/x-matroska".toMediaType()
-        relPath.endsWith(".3gp", ignoreCase = true) -> "video/3gpp".toMediaType()
-        relPath.endsWith(".png", ignoreCase = true) -> "image/png".toMediaType()
-        relPath.endsWith(".webp", ignoreCase = true) -> "image/webp".toMediaType()
-        else -> "image/jpeg".toMediaType()
-    }
+    internal fun mediaTypeForPhoto(relPath: String) = resolveMediaType(relPath)
 
 
     internal fun downloadRemoteZipToStaging(endpoint: String, cfg: WebDavConfig, zipRel: String, stagingRoot: File) =
@@ -1096,6 +1087,18 @@ class WebDavSyncManager(
         internal const val FOLLOW_UP_UPLOAD_DEBOUNCE_MS = 1_500L
         internal val LEGACY_HEAD_KEY_REGEX = Regex("^heads/[A-Za-z0-9._-]+\\.json$")
         internal val HEAD_V2_KEY_REGEX = Regex("^heads-v2/[A-Za-z0-9._-]+\\.json$")
+
+        internal fun resolveMediaType(relPath: String) = when {
+            relPath.endsWith(".mp4", ignoreCase = true) -> "video/mp4".toMediaType()
+            relPath.endsWith(".mov", ignoreCase = true) -> "video/quicktime".toMediaType()
+            relPath.endsWith(".webm", ignoreCase = true) -> "video/webm".toMediaType()
+            relPath.endsWith(".mkv", ignoreCase = true) -> "video/x-matroska".toMediaType()
+            relPath.endsWith(".3gp", ignoreCase = true) -> "video/3gpp".toMediaType()
+            relPath.endsWith(".png", ignoreCase = true) -> "image/png".toMediaType()
+            relPath.endsWith(".webp", ignoreCase = true) -> "image/webp".toMediaType()
+            relPath.endsWith(".heic", ignoreCase = true) || relPath.endsWith(".heif", ignoreCase = true) -> "image/heic".toMediaType()
+            else -> "image/jpeg".toMediaType()
+        }
     }
 }
 

@@ -6,12 +6,17 @@ import android.graphics.BitmapFactory
 import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
+import android.media.MediaCodecList
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.graphics.scale
 import androidx.exifinterface.media.ExifInterface
+import androidx.heifwriter.EncoderPreference
+import androidx.heifwriter.HeifWriter
 import com.family.babygrowth.data.backup.BackupCodec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +25,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -64,6 +71,24 @@ class PhotoStore(private val context: Context) {
     }
 
     private val shaCache = java.util.concurrent.ConcurrentHashMap<String, Triple<Long, Long, String>>()
+    // 限制同时进行的硬件 HEIC 编码路数，避免与视频硬编抢占芯片 MediaCodec 槽位
+    private val heicEncoderSemaphore = Semaphore(permits = 2)
+    private val supportsHardwareHeic: Boolean by lazy { detectHardwareHeicSupport() }
+
+    private fun detectHardwareHeicSupport(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        return runCatching {
+            val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            codecs.any { info ->
+                info.isEncoder &&
+                    info.isHardwareAccelerated &&
+                    info.supportedTypes.any { type ->
+                        type.equals(MediaFormat.MIMETYPE_IMAGE_ANDROID_HEIC, ignoreCase = true) ||
+                            type.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
+                    }
+            }
+        }.getOrDefault(false)
+    }
 
     /** 读取/缓存不可变媒体文件 SHA-256（按路径 + 大小 + 修改时间验证，恢复覆盖后自动重算） */
     fun sha256OfCached(relativePath: String, file: File): String {
@@ -116,11 +141,12 @@ class PhotoStore(private val context: Context) {
         context.contentResolver.getType(uri)?.lowercase()?.startsWith("video/") == true
 
     /**
-     * 在 IO 线程导入系统相册图片到应用私有目录（人眼无明显差异前提下的极致小体积）：
-     * - 正向且已足够紧凑的 WebP/JPEG（<= clamp(px*0.06B, 150KiB, 800KiB)）字节级无损直通，零二次压缩；
+     * 在 IO 线程导入系统相册图片到应用私有目录（人眼无明显差异前提下的极速小体积）：
+     * - 正向且已足够紧凑的 JPEG/WebP/HEIC（<= clamp(px*0.06B, 150KiB, 800KiB)）字节级无损直通，零二次压缩；
      * - 透明 PNG/WebP 保留无损透明通道（API 30+ WEBP_LOSSLESS / 旧版 PNG）；
      * - 相机原图（含 12MP 4096×3072）通过 API 28+ ImageDecoder 单次解码缩放转正并转 sRGB，
-     *   API 30+ 输出 WEBP_LOSSY 4096px / Q88（约 530 KB，SSIM 0.9902），保留拍摄日期并剥离 GPS。
+     *   Android 10+ 优先硬件 HEIC 极速编码（约 0.15–0.3s/张），不支持或失败时自动回退 WEBP_LOSSY Q88 / JPEG Q88，
+     *   保留拍摄日期并剥离 GPS。
      */
     suspend fun importFromUri(
         uri: Uri,
@@ -153,16 +179,21 @@ class PhotoStore(private val context: Context) {
 
                 val mime = bounds.outMimeType?.lowercase()
                     ?: context.contentResolver.getType(uri)?.lowercase().orEmpty()
-                val animatedWebp = isAnimatedWebp(uri)
+                // 仅当源文件为 WebP 或 MIME 未知时才嗅探动图头，避免对每张 JPEG/HEIC 多开一遍输入流
+                val animatedWebp = (mime == "image/webp" || mime.isBlank()) && isAnimatedWebp(uri)
                 val isUpright = orientation == ExifInterface.ORIENTATION_NORMAL || orientation == ExifInterface.ORIENTATION_UNDEFINED
                 val isCompliantUprightSource = !animatedWebp &&
                     bounds.outWidth > 0 &&
                     bounds.outHeight > 0 &&
                     isUpright &&
-                    (mime == "image/jpeg" || mime == "image/webp") &&
+                    MediaCompressionPolicy.isPassthroughPhotoMime(mime) &&
                     max(bounds.outWidth, bounds.outHeight) <= MediaCompressionPolicy.PHOTO_MAX_EDGE_PX &&
                     bounds.outWidth.toLong() * bounds.outHeight.toLong() <= MediaCompressionPolicy.PHOTO_MAX_PIXELS
-                val origExt = if (mime == "image/webp" || animatedWebp) "webp" else "jpg"
+                val origExt = when {
+                    mime == "image/webp" || animatedWebp -> "webp"
+                    mime == "image/heic" || mime == "image/heif" -> "heic"
+                    else -> "jpg"
+                }
 
                 var origCopied = false
                 // 1. 动图 WebP 统一保留原动图（<=25 MiB），不因体积阈值静默降级为静态单帧
@@ -181,7 +212,7 @@ class PhotoStore(private val context: Context) {
                         }
                         val rel = "photos/$finalName"
                         onInstalled?.invoke(rel)
-                        runCatching { sha256OfCached(rel, target) }
+                        notifyMediaDownloaded(rel)
                         return@runCatching rel
                     } else {
                         tmp.delete()
@@ -225,10 +256,8 @@ class PhotoStore(private val context: Context) {
                     }
                 }
 
-                // 3. API 28+ 即便 BitmapFactory bounds 失败（如部分 HEIC/AVIF），仍允许 ImageDecoder 尝试直接解码
-                val canAttemptDecode = (bounds.outWidth > 0 && bounds.outHeight > 0) ||
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
-                if (!written && canAttemptDecode) {
+                // 3. minSdk 28+ 即便 BitmapFactory bounds 失败（如部分 HEIC/AVIF），仍允许 ImageDecoder 尝试直接解码
+                if (!written) {
                     val ext = compressToStandardImage(
                         uri = uri,
                         bounds = bounds,
@@ -300,7 +329,7 @@ class PhotoStore(private val context: Context) {
                 }
                 val rel = "photos/$finalName"
                 onInstalled?.invoke(rel)
-                runCatching { sha256OfCached(rel, target) }
+                notifyMediaDownloaded(rel)
                 rel
             }.onFailure {
                 tmp.delete()
@@ -315,11 +344,16 @@ class PhotoStore(private val context: Context) {
     }
 
     /**
-     * 原画无损导入高清成长短视频（不转码、不压糊，上限 80 MiB），自动提取方向正确的高清 JPEG 封面海报（<=1920px）。
-     * [onInstalled] 在文件原子落盘后立即触发，确保即便在协程切回调用方瞬间发生取消也能由调用方回收。
+     * 导入成长短视频（合规紧凑 SDR MP4 智能直通，否则走硬件高速转码至 1080p HEVC/H.264，上限 80 MiB），
+     * 自动提取高清 JPEG 封面海报（<=1920px）。
+     * [onInstalled] 在文件原子落盘后立即触发，确保即便在协程切回调用方瞬间发生取消也能由调用方回收；
+     * [onProgress] 节流回调 0f..1f 导入进度；
+     * [onSourceSha256Computed] 在原件直通流式拷贝时顺路回传源文件 SHA-256，避免重复读盘。
      */
     suspend fun importVideoFromUri(
         uri: Uri,
+        onProgress: ((Float) -> Unit)? = null,
+        onSourceSha256Computed: ((String) -> Unit)? = null,
         onInstalled: ((videoPath: String, posterPath: String) -> Unit)? = null,
     ): ImportedVideoDraft? = withContext(Dispatchers.IO) {
         val videoUuid = UUID.randomUUID().toString()
@@ -348,6 +382,9 @@ class PhotoStore(private val context: Context) {
                 sourceMime = providerMime,
                 sourceSizeBytes = sourceSize,
                 outputMp4 = tmpVideo,
+                onProgress = onProgress?.let { cb ->
+                    { raw -> cb((raw * 0.94f).coerceIn(0f, 0.94f)) }
+                },
             )
 
             var totalBytes: Long
@@ -361,6 +398,7 @@ class PhotoStore(private val context: Context) {
                     mime = "video/mp4"
                     ext = "mp4"
                     totalBytes = tmpVideo.length()
+                    onProgress?.invoke(0.96f)
                     sha256Hex = com.family.babygrowth.data.sync.S3SigV4.sha256Hex(tmpVideo)
                 }
                 is VideoTranscodeOutcome.PassthroughRecommended,
@@ -374,9 +412,11 @@ class PhotoStore(private val context: Context) {
                         }
                     }
                     tmpVideo.delete()
+                    onProgress?.invoke(0f)
                     val md = java.security.MessageDigest.getInstance("SHA-256")
                     totalBytes = 0L
-                    val buf = ByteArray(32 * 1024)
+                    val buf = ByteArray(64 * 1024)
+                    var lastCopyProgress = -1f
                     val copied = context.contentResolver.openInputStream(uri)?.use { input ->
                         val withinLimit = FileOutputStream(tmpVideo).use { output ->
                             while (true) {
@@ -387,6 +427,13 @@ class PhotoStore(private val context: Context) {
                                 if (totalBytes > MAX_VIDEO_BYTES) return@use false
                                 md.update(buf, 0, n)
                                 output.write(buf, 0, n)
+                                if (onProgress != null && sourceSize > 0L) {
+                                    val p = ((totalBytes.toDouble() / sourceSize.toDouble()) * 0.92).toFloat().coerceIn(0f, 0.92f)
+                                    if (p - lastCopyProgress >= 0.03f) {
+                                        lastCopyProgress = p
+                                        onProgress(p)
+                                    }
+                                }
                             }
                             output.flush()
                             true
@@ -398,9 +445,11 @@ class PhotoStore(private val context: Context) {
                         return@runCatching null
                     }
                     sha256Hex = md.digest().joinToString("") { "%02x".format(it) }
+                    onSourceSha256Computed?.invoke(sha256Hex)
                 }
             }
 
+            onProgress?.invoke(0.97f)
             var durationMs = 0L
             var hasVideoTrack = false
             var posterWritten = false
@@ -412,34 +461,24 @@ class PhotoStore(private val context: Context) {
                 durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                     ?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
                 val posterTimeUs = MediaCompressionPolicy.posterExtractTimeUs(durationMs)
-                // 封面提取与编码单独容错隔离，避免罕见解码器取帧失败连带拒绝有效视频；优先 OPTION_CLOSEST 命中 500ms
+                // 优先走关键帧快速抽帧（OPTION_CLOSEST_SYNC，~30ms），避免每段视频做耗时的逐帧精确解码；取不到再回退
                 runCatching {
-                    val rawFrame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                        retriever.getScaledFrameAtTime(
-                            posterTimeUs,
-                            MediaMetadataRetriever.OPTION_CLOSEST,
-                            VIDEO_POSTER_MAX_EDGE_PX,
-                            VIDEO_POSTER_MAX_EDGE_PX,
-                        ) ?: retriever.getScaledFrameAtTime(
-                            posterTimeUs,
-                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                            VIDEO_POSTER_MAX_EDGE_PX,
-                            VIDEO_POSTER_MAX_EDGE_PX,
-                        ) ?: retriever.getFrameAtTime(posterTimeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                            ?: if (posterTimeUs > 0L) {
-                                retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                            } else {
-                                null
-                            }
-                    } else {
-                        retriever.getFrameAtTime(posterTimeUs, MediaMetadataRetriever.OPTION_CLOSEST)
-                            ?: retriever.getFrameAtTime(posterTimeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                            ?: if (posterTimeUs > 0L) {
-                                retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                            } else {
-                                null
-                            }
-                    }
+                    val rawFrame = retriever.getScaledFrameAtTime(
+                        posterTimeUs,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        VIDEO_POSTER_MAX_EDGE_PX,
+                        VIDEO_POSTER_MAX_EDGE_PX,
+                    ) ?: retriever.getScaledFrameAtTime(
+                        posterTimeUs,
+                        MediaMetadataRetriever.OPTION_CLOSEST,
+                        VIDEO_POSTER_MAX_EDGE_PX,
+                        VIDEO_POSTER_MAX_EDGE_PX,
+                    ) ?: retriever.getFrameAtTime(posterTimeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: if (posterTimeUs > 0L) {
+                            retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        } else {
+                            null
+                        }
                     if (rawFrame != null) {
                         hasVideoTrack = true
                         var scaledFrame = rawFrame
@@ -506,7 +545,10 @@ class PhotoStore(private val context: Context) {
 
             val videoRel = "videos/$finalVideoName"
             shaCache[videoRel] = Triple(targetVideo.length(), targetVideo.lastModified(), sha256Hex)
+            onProgress?.invoke(1f)
             onInstalled?.invoke(videoRel, posterRel)
+            notifyMediaDownloaded(videoRel)
+            if (posterRel.isNotBlank()) notifyMediaDownloaded(posterRel)
             ImportedVideoDraft(
                 syncId = videoUuid,
                 videoPath = videoRel,
@@ -565,7 +607,7 @@ class PhotoStore(private val context: Context) {
     }
 
     private suspend fun copyBoundedCancellable(uri: Uri, outFile: File, limitBytes: Long): Boolean {
-        val buf = ByteArray(16 * 1024)
+        val buf = ByteArray(64 * 1024)
         var total = 0L
         return context.contentResolver.openInputStream(uri)?.use { input ->
             val withinLimit = FileOutputStream(outFile).use { output ->
@@ -586,7 +628,92 @@ class PhotoStore(private val context: Context) {
         } ?: false
     }
 
-    private fun compressToStandardImage(
+    private enum class HeicEncodeStatus { SUCCESS, OVERSIZED, FAILED }
+
+    private suspend fun encodeHeicHardware(
+        bitmap: Bitmap,
+        quality: Int,
+        exifBlock: ByteArray?,
+        outFile: File,
+        maxBytes: Long,
+    ): HeicEncodeStatus {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return HeicEncodeStatus.FAILED
+        if (!kotlinx.coroutines.currentCoroutineContext().isActive) return HeicEncodeStatus.FAILED
+        return heicEncoderSemaphore.withPermit {
+            if (!kotlinx.coroutines.currentCoroutineContext().isActive) return@withPermit HeicEncodeStatus.FAILED
+            outFile.delete()
+            try {
+                Api29HeicEncoder.encode(
+                    bitmap = bitmap,
+                    quality = quality,
+                    exifBlock = exifBlock,
+                    outFile = outFile,
+                    timeoutMs = HEIC_ENCODE_TIMEOUT_MS,
+                )
+                val len = if (outFile.exists()) outFile.length() else 0L
+                when {
+                    len in 1..maxBytes -> HeicEncodeStatus.SUCCESS
+                    len > maxBytes -> {
+                        outFile.delete()
+                        HeicEncodeStatus.OVERSIZED
+                    }
+                    else -> {
+                        outFile.delete()
+                        HeicEncodeStatus.FAILED
+                    }
+                }
+            } catch (ce: CancellationException) {
+                outFile.delete()
+                throw ce
+            } catch (t: Throwable) {
+                Log.w("PhotoStore", "硬件 HEIC 编码失败，将自动回退 WebP/JPEG：${t.message}")
+                outFile.delete()
+                HeicEncodeStatus.FAILED
+            }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private object Api29HeicEncoder {
+        fun encode(
+            bitmap: Bitmap,
+            quality: Int,
+            exifBlock: ByteArray?,
+            outFile: File,
+            timeoutMs: Long,
+        ) {
+            val writer = HeifWriter.Builder(
+                outFile.absolutePath,
+                bitmap.width,
+                bitmap.height,
+                HeifWriter.INPUT_MODE_BITMAP,
+            )
+                .setQuality(quality)
+                .setGridEnabled(true)
+                .setMaxImages(1)
+                .setPrimaryIndex(0)
+                .setRotation(0)
+                .setEncoderPreference(
+                    EncoderPreference.Builder()
+                        .setEncoderType(EncoderPreference.HARDWARE_ENCODER_ONLY)
+                        .build(),
+                )
+                .build()
+            val closeable: AutoCloseable = writer
+            try {
+                writer.start()
+                writer.addBitmap(bitmap)
+                if (exifBlock != null && exifBlock.isNotEmpty()) {
+                    writer.addExifData(0, exifBlock, 0, exifBlock.size)
+                }
+                writer.stop(timeoutMs)
+            } finally {
+                runCatching { closeable.close() }
+            }
+        }
+    }
+
+    private suspend fun compressToStandardImage(
         uri: Uri,
         bounds: BitmapFactory.Options,
         mime: String,
@@ -596,28 +723,22 @@ class PhotoStore(private val context: Context) {
         outFile: File,
         maxBytes: Long,
     ): String? {
-        // API 28+ 优先通过 ImageDecoder 单次完成缩放、EXIF 自动转正与 P3->sRGB 色彩转换，杜绝双份位图峰值 OOM
-        var decoded: Bitmap? = null
-        var alreadyOriented = false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            decoded = runCatching {
-                val src = ImageDecoder.createSource(context.contentResolver, uri)
-                ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
-                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                    decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
-                    val (tw, th) = MediaCompressionPolicy.computePhotoTargetDimensions(
-                        srcWidth = info.size.width,
-                        srcHeight = info.size.height,
-                    )
-                    if (tw > 0 && th > 0 && (tw != info.size.width || th != info.size.height)) {
-                        decoder.setTargetSize(tw, th)
-                    }
+        // minSdk 28+ 优先通过 ImageDecoder 单次完成缩放、EXIF 自动转正与 P3->sRGB 色彩转换，杜绝双份位图峰值 OOM
+        var decoded: Bitmap? = runCatching {
+            val src = ImageDecoder.createSource(context.contentResolver, uri)
+            ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
+                val (tw, th) = MediaCompressionPolicy.computePhotoTargetDimensions(
+                    srcWidth = info.size.width,
+                    srcHeight = info.size.height,
+                )
+                if (tw > 0 && th > 0 && (tw != info.size.width || th != info.size.height)) {
+                    decoder.setTargetSize(tw, th)
                 }
-            }.getOrNull()
-            if (decoded != null) {
-                alreadyOriented = true
             }
-        }
+        }.getOrNull()
+        val alreadyOriented = decoded != null
         if (decoded == null) {
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
             val sample = computeSafeSampleSize(bounds.outWidth, bounds.outHeight, MAX_IMPORT_EDGE_PX, PHOTO_MAX_DECODE_PIXELS)
@@ -662,8 +783,28 @@ class PhotoStore(private val context: Context) {
                 }
             }
 
-            // 仅对真正包含透明像素的 PNG/WebP 启用无损通道；全不透明截图/照片统一走 WEBP_LOSSY Q88
-            val preserveAlpha = mime != "image/jpeg" && hasRealTransparency(finalBmp)
+            // 仅对真正包含透明像素的 PNG/WebP 启用无损通道；不透明照片在 Android 10+ 优先硬件 HEIC 极速编码，回退 WEBP_LOSSY Q88 / JPEG Q88
+            val preserveAlpha = mime != "image/jpeg" && mime != "image/heic" && mime != "image/heif" && hasRealTransparency(finalBmp)
+            if (!preserveAlpha &&
+                supportsHardwareHeic &&
+                finalBmp.width >= MIN_HEIC_EDGE_PX &&
+                finalBmp.height >= MIN_HEIC_EDGE_PX
+            ) {
+                val exifBlock = MediaCompressionPolicy.buildMinimalExifBlock(
+                    dateTimeOriginal = dateTimeOriginal,
+                    dateTime = dateTime,
+                )
+                when (encodeHeicHardware(finalBmp, MediaCompressionPolicy.PHOTO_HEIC_QUALITY, exifBlock, outFile, maxBytes)) {
+                    HeicEncodeStatus.SUCCESS -> return "heic"
+                    HeicEncodeStatus.OVERSIZED -> {
+                        if (encodeHeicHardware(finalBmp, MediaCompressionPolicy.PHOTO_HEIC_FALLBACK_QUALITY, exifBlock, outFile, maxBytes) == HeicEncodeStatus.SUCCESS) {
+                            return "heic"
+                        }
+                    }
+                    HeicEncodeStatus.FAILED -> Unit
+                }
+            }
+
             val (primaryFormat, primaryQuality, primaryExt) = when {
                 preserveAlpha && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
                     Triple(Bitmap.CompressFormat.WEBP_LOSSLESS, 100, "webp")
@@ -671,10 +812,15 @@ class PhotoStore(private val context: Context) {
                     Triple(Bitmap.CompressFormat.PNG, 100, "png")
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
                     Triple(Bitmap.CompressFormat.WEBP_LOSSY, MediaCompressionPolicy.PHOTO_WEBP_QUALITY, "webp")
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
+                    @Suppress("DEPRECATION")
+                    Triple(Bitmap.CompressFormat.WEBP, MediaCompressionPolicy.PHOTO_WEBP_QUALITY, "webp")
+                }
                 else ->
                     Triple(Bitmap.CompressFormat.JPEG, MediaCompressionPolicy.PHOTO_JPEG_FALLBACK_QUALITY, "jpg")
             }
 
+            val hasDateExif = !dateTimeOriginal.isNullOrBlank() || !dateTime.isNullOrBlank()
             fun writeAndTag(fmt: Bitmap.CompressFormat, quality: Int, ext: String): Boolean {
                 val ok = FileOutputStream(outFile).use { out ->
                     val written = finalBmp.compress(fmt, quality, out)
@@ -682,8 +828,8 @@ class PhotoStore(private val context: Context) {
                     written
                 }
                 if (!ok || !outFile.exists() || outFile.length() !in 1..maxBytes) return false
-                // 像素已转正：仅回写原图真实存在的 DateTimeOriginal / DateTime，归一方向并剥离 GPS
-                if (ext == "webp" || ext == "jpg") {
+                // 像素已转正且 Bitmap.compress 本身不含 GPS；仅在存在拍摄日期时才回写 EXIF，避免无意义整文件重写
+                if (hasDateExif && (ext == "webp" || ext == "jpg")) {
                     runCatching {
                         val outExif = ExifInterface(outFile.absolutePath)
                         outExif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
@@ -703,9 +849,14 @@ class PhotoStore(private val context: Context) {
             if (writeAndTag(primaryFormat, primaryQuality, primaryExt)) {
                 return primaryExt
             }
-            // 超限降档重试：API 30+ 透明/非透明统一回退 WEBP_LOSSY Q85（仍保留透明通道），旧版非透明回退 JPEG Q82
+            // 超限降档重试：API 30+ 统一回退 WEBP_LOSSY Q85（仍保留透明通道），API 29 非透明回退 WEBP Q85，旧版非透明回退 JPEG Q82
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 if (writeAndTag(Bitmap.CompressFormat.WEBP_LOSSY, MediaCompressionPolicy.PHOTO_WEBP_FALLBACK_QUALITY, "webp")) {
+                    return "webp"
+                }
+            } else if (!preserveAlpha && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                @Suppress("DEPRECATION")
+                if (writeAndTag(Bitmap.CompressFormat.WEBP, MediaCompressionPolicy.PHOTO_WEBP_FALLBACK_QUALITY, "webp")) {
                     return "webp"
                 }
             } else if (!preserveAlpha) {
@@ -806,6 +957,7 @@ class PhotoStore(private val context: Context) {
             }
             val rel = "avatars/$baseUuid.jpg"
             sha256OfCached(rel, finalFile)
+            notifyMediaDownloaded(rel)
             rel
         }.onFailure {
             tmp.delete()
@@ -831,6 +983,8 @@ class PhotoStore(private val context: Context) {
         const val AVATAR_MAX_EDGE_PX = 512
         const val AVATAR_JPEG_QUALITY = 90
         const val MAX_AVATAR_BYTES = 10L * 1024L * 1024L
+        private const val MIN_HEIC_EDGE_PX = 64
+        private const val HEIC_ENCODE_TIMEOUT_MS = 10_000L
 
         private val SAFE_PHOTO_PATH = Regex("^photos/[A-Za-z0-9._-]+$")
         private val SAFE_VIDEO_PATH = Regex("^videos/[A-Za-z0-9._-]+$")
