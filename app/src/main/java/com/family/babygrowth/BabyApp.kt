@@ -31,8 +31,6 @@ import com.family.babygrowth.work.VaccineNotifications
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 class AppContainer(context: Context) {
@@ -40,7 +38,7 @@ class AppContainer(context: Context) {
         .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
         .build()
     val prefs = AppPrefs(context)
-    val photoStore = PhotoStore(context)
+    val photoStore = PhotoStore(context, prefs)
     val mediaSourceStore = ImportedMediaSourceStore(context)
     val vaccineCatalog: VaccineCatalog by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         VaccineCatalogLoader.fromAssets(context)
@@ -102,15 +100,7 @@ class BabyApp : Application() {
                 }
             }
         }
-        CaptureBackfillWorker.schedule(this, initial = true)
-        appScope.launch {
-            container.photoStore.captureRefreshEpoch.collectLatest { epoch ->
-                if (epoch != 0) {
-                    delay(2_000L)
-                    CaptureBackfillWorker.schedule(this@BabyApp, initial = false)
-                }
-            }
-        }
+        appScope.launch { CaptureBackfillWorker.observe(this@BabyApp) }
         // 应用级监听本地写操作：短防抖 3 秒自动上传 + WorkManager 一次性持久化兜底，不随界面退后台或销毁中断
         appScope.launch {
             container.repo.localMutations.collect {

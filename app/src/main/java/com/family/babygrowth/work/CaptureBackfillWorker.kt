@@ -13,7 +13,25 @@ import com.family.babygrowth.data.CaptureTime
 import com.family.babygrowth.data.MediaSourceMeta
 import com.family.babygrowth.data.readCapture
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+
+internal suspend fun collectCaptureDownloads(
+    epoch: StateFlow<Int>,
+    awaitSync: suspend () -> Unit,
+    awaitWorker: suspend () -> Unit,
+    enqueue: () -> Unit,
+) {
+    epoch.collectLatest {
+        if (it == 0) return@collectLatest
+        awaitSync()
+        awaitWorker()
+        enqueue()
+    }
+}
 
 internal suspend fun <T> backfillPages(
     load: suspend (Long) -> List<T>,
@@ -38,6 +56,7 @@ class CaptureBackfillWorker(context: Context, params: WorkerParameters) : Corout
         val app = (applicationContext as BabyApp).container
         val dao = app.db.dao()
         val store = app.photoStore
+        val startedAt = store.captureRefreshEpoch.value
         suspend fun <T> fill(
             page: List<T>,
             pathOf: (T) -> String,
@@ -78,16 +97,37 @@ class CaptureBackfillWorker(context: Context, params: WorkerParameters) : Corout
                 dao.dateVideo(video.id, video.syncId, video.diarySyncId, video.videoPath, time.millis, time.source)
             }
         }
+        app.webDavSync.betweenSyncs {
+            if (startedAt == store.captureRefreshEpoch.value && !app.backupManager.hasPendingRestoreMarkersSync()) {
+                app.prefs.captureBackfillPending = false
+            }
+        }
         Result.success()
     }
 
     companion object {
-        fun schedule(context: Context, initial: Boolean) {
-            // 冷启动保留已有任务，扫描期间到达的下载则排在其后。
-            WorkManager.getInstance(context).enqueueUniqueWork(
-                "capture-backfill",
-                if (initial) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.APPEND_OR_REPLACE,
-                OneTimeWorkRequestBuilder<CaptureBackfillWorker>().build(),
+        private const val NAME = "capture-backfill"
+
+        internal suspend fun observe(application: BabyApp) {
+            val app = application.container
+            val work = WorkManager.getInstance(application)
+            fun scheduleIfPending() {
+                if (app.prefs.captureBackfillPending) {
+                    work.enqueueUniqueWork(NAME, ExistingWorkPolicy.KEEP, OneTimeWorkRequestBuilder<CaptureBackfillWorker>().build())
+                }
+            }
+            scheduleIfPending()
+            // 同步期间只保留最后一次通知，若已有扫描则等其完成再检查是否需要补扫。
+            collectCaptureDownloads(
+                app.photoStore.captureRefreshEpoch,
+                awaitSync = {
+                    delay(2_000L)
+                    app.webDavSync.betweenSyncs<Unit> {}
+                },
+                awaitWorker = {
+                    work.getWorkInfosForUniqueWorkFlow(NAME).first { tasks -> tasks.all { it.state.isFinished } }
+                },
+                enqueue = ::scheduleIfPending,
             )
         }
     }

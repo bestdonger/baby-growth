@@ -206,6 +206,12 @@ class AppPrefs(context: Context) {
         _currentMemberSyncId.value = clean
     }
 
+    internal var captureBackfillPending: Boolean
+        get() = sp.getBoolean(KEY_CAPTURE_BACKFILL_PENDING, true)
+        set(value) {
+            if (value != captureBackfillPending) sp.edit(commit = true) { putBoolean(KEY_CAPTURE_BACKFILL_PENDING, value) }
+        }
+
     fun bumpLocalMutationGeneration(): Long = synchronized(this) {
         val v = sp.getLong(KEY_LOCAL_MUTATION_GEN, 0L) + 1L
         sp.edit(commit = true) { putLong(KEY_LOCAL_MUTATION_GEN, v) }
@@ -400,6 +406,7 @@ class AppPrefs(context: Context) {
         private const val KEY_THEME_PALETTE = "theme_palette"
         private const val KEY_CHECKUP_QUESTIONS_PREFIX = "checkup_questions_v1_"
         private const val KEY_CHECKUP_QUESTIONS_MIGRATED_DB = "checkup_questions_migrated_to_db_v1"
+        private const val KEY_CAPTURE_BACKFILL_PENDING = "capture_backfill_pending_v1"
         private const val KEY_LOCAL_MUTATION_GEN = "local_mutation_generation_v1"
         private const val KEY_PENDING_MEDIA_GC = "pending_media_gc_v1"
         private const val KEY_CURRENT_MEMBER_SYNC_ID = "current_member_sync_id_v1"

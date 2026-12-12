@@ -43,7 +43,7 @@ data class ImportedVideoDraft(
     val mimeType: String,
 )
 
-class PhotoStore(private val context: Context) {
+class PhotoStore(private val context: Context, private val prefs: AppPrefs? = null) {
     private fun ExifInterface.originalMillis() = parseCapture(
         getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL),
         getAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL),
@@ -90,6 +90,7 @@ class PhotoStore(private val context: Context) {
 
     fun notifyMediaDownloaded(relativePath: String? = null, localImport: Boolean = false) {
         if (!localImport && (relativePath == null || !isValidAvatarPath(relativePath))) {
+            prefs?.captureBackfillPending = true
             _captureRefreshEpoch.update { it + 1 }
         }
         _mediaRefreshEpoch.update { it + 1 }
