@@ -2,7 +2,7 @@
 name: baby-growth-release
 description: >-
   Build, verify, review, install via wireless ADB, and publish GitHub Releases for the
-  Android app BabyGrowth (宝宝成长记, /Users/bytedance/.gemini/antigravity/scratch/baby-growth).
+  Android app BabyGrowth (宝宝成长记, /Users/bytedance/Projects/baby-growth).
   Use when building APKs, running quality gates, installing to family phones, or publishing a
   new version tag to GitHub.
 ---
@@ -15,7 +15,7 @@ Always read `AGENTS.md` at the repository root first and strictly obey its secur
 ## 1. Local Quality Gate (JDK 17)
 
 ```bash
-cd /Users/bytedance/.gemini/antigravity/scratch/baby-growth
+cd /Users/bytedance/Projects/baby-growth
 export JAVA_HOME="/opt/homebrew/opt/openjdk@17"
 ./gradlew testDebugUnitTest lintDebug assembleRelease
 ```
@@ -45,7 +45,7 @@ If Room schema version changed, also verify:
 Before committing or releasing, run local Codex in read-only sandbox against the uncommitted diff and resolve all P0/P1 findings (and clean P2s):
 
 ```bash
-cd /Users/bytedance/.gemini/antigravity/scratch/baby-growth
+cd /Users/bytedance/Projects/baby-growth
 codex exec -s read-only - <<'EOF'
 Review the uncommitted changes strictly against AGENTS.md and the task contract.
 Report verified P0 / P1 / P2 findings with file and line evidence. Do not read local.properties or secrets.
