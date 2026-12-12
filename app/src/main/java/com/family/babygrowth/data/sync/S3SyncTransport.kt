@@ -17,6 +17,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.family.babygrowth.BabyApp
 import com.family.babygrowth.data.PhotoStore
+import com.family.babygrowth.data.CaptureTime
 import com.family.babygrowth.data.backup.BackupCodec
 import com.family.babygrowth.data.backup.BackupManager
 import com.family.babygrowth.data.backup.BackupPayload
@@ -606,6 +607,8 @@ internal suspend fun WebDavSyncManager.syncS3Split(
     var anyRemoteMissingOurData = v2HeadEntries.isEmpty()
     var lastMergedSemanticSig: String? = null
     val newlyProcessed = mutableListOf<String>()
+    // 每个设备头单独落库，仅在这一轮延续未命中的拍摄时间。
+    var pendingCaptures = emptyMap<Pair<String, String?>, CaptureTime>()
 
     // 1. 合并所有变动且未处理的新版 v2 轻量状态包（失败时不确认该 head 的 ETag，下次自动重试）
     for ((entry, snap) in fetchedV2Heads.sortedBy { it.second.meta.updatedAt }) {
@@ -627,7 +630,10 @@ internal suspend fun WebDavSyncManager.syncS3Split(
         }
         val (resolvedStateKey, remotePayload) = recovered
         ensureTokenCurrent(token)
-        val mergeRes = backupManager.reconcileAndApplyRemoteMerge(remotePayload, null, onRemoteMerged)
+        val mergeRes = backupManager.reconcileAndApplyRemoteMerge(
+            remotePayload.copy(pendingCaptures = pendingCaptures), null, onRemoteMerged,
+        )
+        pendingCaptures = mergeRes.merged.pendingCaptures
         if (mergeRes.localNeedsUpdate) anyLocalUpdated = true
         if (mergeRes.remoteNeedsUpdate) anyRemoteMissingOurData = true
         val healPaths = remotePayload.omittedPhotos.filter { rel ->
@@ -673,7 +679,10 @@ internal suspend fun WebDavSyncManager.syncS3Split(
                 usedFallbackState = true
             }
             ensureTokenCurrent(token)
-            val mergeRes = backupManager.reconcileAndApplyRemoteMerge(staged.payload, staged.stagedPhotosDir, onRemoteMerged)
+            val mergeRes = backupManager.reconcileAndApplyRemoteMerge(
+                staged.payload.copy(pendingCaptures = pendingCaptures), staged.stagedPhotosDir, onRemoteMerged,
+            )
+            pendingCaptures = mergeRes.merged.pendingCaptures
             if (mergeRes.localNeedsUpdate) {
                 anyLocalUpdated = true
                 anyLegacyImported = true

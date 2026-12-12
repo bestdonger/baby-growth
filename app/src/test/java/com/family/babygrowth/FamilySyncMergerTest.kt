@@ -471,4 +471,30 @@ class FamilySyncMergerTest {
         assertEquals(c.photos, result.photos)
         assertEquals(c.diaryVideos, result.diaryVideos)
     }
+
+    @Test fun deletedInMiddleHeadKeepsOnlyCaptureForSurvivingMedia() {
+        fun merge(a: BackupPayload, b: BackupPayload) = FamilySyncMerger.merge(a, b, 1000).merged
+        val a = capturePayload(123, 2, updated = 10)
+        val b = capturePayload(updated = 20).copy(photos = emptyList())
+        val c = capturePayload(updated = 30)
+        val ab = merge(a, b)
+        assertTrue(ab.photos.isEmpty())
+        val abc = merge(ab, c)
+        assertEquals(123L, abc.photos.single().capturedAt)
+        // 自增主键随本地分配，三方对比与实际同步相同的业务签名。
+        val signature = FamilySyncMerger.semanticSignature(abc)
+        assertEquals(signature, FamilySyncMerger.semanticSignature(merge(a, merge(b, c))))
+        assertEquals(signature, FamilySyncMerger.semanticSignature(merge(c, ab)))
+        val decoded = BackupCodec.decodePayloadGzip(BackupCodec.encodePayloadGzip(ab).inputStream())
+        assertNull(merge(decoded, c).photos.single().capturedAt)
+        val removedParent = b.copy(diary = emptyList(), diaryVideos = emptyList(),
+            tombstones = listOf(SyncTombstone(SyncTombstone.DIARY, "d", 20)))
+        val hidden = merge(a, removedParent)
+        assertTrue(hidden.diaryVideos.isEmpty())
+        val recovered = merge(hidden, c)
+        assertEquals(123L, recovered.diaryVideos.single().capturedAt)
+        assertEquals(123L, recovered.photos.single().capturedAt)
+        val tomb = SyncTombstone(SyncTombstone.DIARY_VIDEO, "v", 20)
+        assertTrue(merge(hidden.copy(tombstones = listOf(tomb)), c).diaryVideos.isEmpty())
+    }
 }

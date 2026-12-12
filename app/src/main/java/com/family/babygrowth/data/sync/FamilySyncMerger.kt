@@ -6,7 +6,8 @@ import com.family.babygrowth.data.IllnessDetails
 import com.family.babygrowth.data.SolidDetails
 import com.family.babygrowth.data.SolidFoodCodec
 import com.family.babygrowth.data.backup.BackupPayload
-import com.family.babygrowth.data.withCaptureFrom
+import com.family.babygrowth.data.CaptureTime
+import com.family.babygrowth.data.bestCapture
 import com.family.babygrowth.data.db.CareLog
 import com.family.babygrowth.data.db.CheckupQuestionEntity
 import com.family.babygrowth.data.db.Child
@@ -198,10 +199,25 @@ object FamilySyncMerger {
         val photoIdAlloc = IdAllocator(local.photos.map { it.id })
         val mergedPhotos = mutableListOf<Photo>()
 
-        fun appendPhotos(ownerType: String, newOwnerId: Long, sourcePhotos: List<Photo>, fromLocal: Boolean) {
+        // 某个设备头暂时移除了附件，后续头仍可能以更高版本保留该附件。时间不参与附件存亡决策。
+        val captures = mutableMapOf<Pair<String, String?>, CaptureTime>()
+        fun rememberCapture(key: Pair<String, String?>, time: CaptureTime) {
+            bestCapture(captures[key], time)?.let { captures[key] = it }
+        }
+        for (payload in listOf(local, remote)) {
+            payload.pendingCaptures.forEach { (key, time) -> rememberCapture(key, time) }
+        }
+        fun appendPhotos(
+            ownerType: String, newOwnerId: Long, sourcePhotos: List<Photo>, fromLocal: Boolean, diaryKey: String? = null,
+        ) {
             sourcePhotos.sortedBy { it.sort }.forEachIndexed { idx, p ->
                 val pid = photoIdAlloc.keepOrAllocate(if (fromLocal) p.id else null)
-                mergedPhotos.add(p.copy(id = pid, ownerType = ownerType, ownerId = newOwnerId, sort = idx))
+                val capture = diaryKey?.let { captures.remove(it to p.path) }
+                mergedPhotos.add(p.copy(
+                    id = pid, ownerType = ownerType, ownerId = newOwnerId, sort = idx,
+                    capturedAt = if (diaryKey == null) p.capturedAt else capture?.millis,
+                    captureSource = if (diaryKey == null) p.captureSource else capture?.source ?: 0,
+                ))
             }
         }
 
@@ -259,14 +275,21 @@ object FamilySyncMerger {
 
         // 7. 合并日记（保留本地 id）+ 照片
         val diaryMap = linkedMapOf<String, Pair<Pair<Long, DiaryEntry>?, Pair<Long, DiaryEntry>?>>()
+        fun rememberPhotos(key: String, photos: List<Photo>?) {
+            photos?.forEach { p ->
+                p.capturedAt?.let { rememberCapture(key to p.path, CaptureTime(it, p.captureSource)) }
+            }
+        }
         for (d in local.diary) {
             val (cid, ck) = localChildIdToResolved[d.childId] ?: continue
             val k = effectiveSyncId(d.syncId, "$ck|${d.effectiveCreatedAt()}|${d.title}")
+            rememberPhotos(k, localPhotosByOwner[Photo.DIARY to d.id])
             diaryMap[k] = (cid to d) to diaryMap[k]?.second
         }
         for (d in remote.diary) {
             val (cid, ck) = remoteChildIdToResolved[d.childId] ?: continue
             val k = effectiveSyncId(d.syncId, "$ck|${d.effectiveCreatedAt()}|${d.title}")
+            rememberPhotos(k, remotePhotosByOwner[Photo.DIARY to d.id])
             diaryMap[k] = diaryMap[k]?.first to (cid to d)
         }
         val diaryIdAlloc = IdAllocator(local.diary.map { it.id })
@@ -324,11 +347,9 @@ object FamilySyncMerger {
                     authorUpdatedAt = authTs,
                 )
             )
-            val localPhotos = lp?.let { localPhotosByOwner[Photo.DIARY to it.second.id] }.orEmpty()
-            val remotePhotos = rp?.let { remotePhotosByOwner[Photo.DIARY to it.second.id] }.orEmpty()
-            val other = (if (pickRemote) localPhotos else remotePhotos).associateBy { it.path }
-            val surviving = if (pickRemote) remotePhotos else localPhotos
-            appendPhotos(Photo.DIARY, newId, surviving.map { it.withCaptureFrom(other[it.path]) }, fromLocal = !pickRemote)
+            val photos = if (pickRemote) remotePhotosByOwner else localPhotosByOwner
+            val surviving = photos[Photo.DIARY to chosen.second.id].orEmpty()
+            appendPhotos(Photo.DIARY, newId, surviving, fromLocal = !pickRemote, diaryKey = k)
         }
 
         // 8. 合并体检就医与生病发烧时间线（保留本地 id；基础字段按 updatedAt 决胜并含附件路径决胜；illnessDetails 按 revisedAt 独立决胜且旧端 null 不覆盖已知结构；MEDICAL 墓碑对该 syncId 终结生效防删后复活）+ 照片
@@ -487,11 +508,13 @@ object FamilySyncMerger {
         for (v in local.diaryVideos) {
             val (cid, ck) = localChildIdToResolved[v.childId] ?: continue
             val k = effectiveSyncId(v.syncId, "$ck|video|${v.diarySyncId}|${v.videoPath}")
+            v.capturedAt?.let { rememberCapture(k to null, CaptureTime(it, v.captureSource)) }
             videoMap[k] = (cid to v) to videoMap[k]?.second
         }
         for (v in remote.diaryVideos) {
             val (cid, ck) = remoteChildIdToResolved[v.childId] ?: continue
             val k = effectiveSyncId(v.syncId, "$ck|video|${v.diarySyncId}|${v.videoPath}")
+            v.capturedAt?.let { rememberCapture(k to null, CaptureTime(it, v.captureSource)) }
             videoMap[k] = videoMap[k]?.first to (cid to v)
         }
         val survivingDiaryChildBySyncId = mergedDiary.associate { it.syncId to it.childId }
@@ -516,9 +539,11 @@ object FamilySyncMerger {
                 continue
             }
             val newId = videoIdAlloc.keepOrAllocate(lp?.second?.id)
-            val other = if (pickRemote) lp else rp
+            val capture = captures.remove(k to null)
             mergedVideos.add(
-                chosen.second.withCaptureFrom(other?.second).copy(
+                chosen.second.copy(
+                    capturedAt = capture?.millis,
+                    captureSource = capture?.source ?: 0,
                     id = newId,
                     childId = chosen.first,
                     syncId = k,
@@ -633,6 +658,7 @@ object FamilySyncMerger {
             .sortedWith(compareBy({ it.entityType }, { it.syncKey }))
 
         val merged = BackupPayload(
+            pendingCaptures = captures,
             version = BackupPayload.CURRENT_VERSION,
             exportedAt = nowMillis,
             children = mergedChildren,

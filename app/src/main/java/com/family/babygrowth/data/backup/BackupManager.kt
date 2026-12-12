@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.room.withTransaction
 import com.family.babygrowth.data.AppPrefs
+import com.family.babygrowth.data.CaptureTime
 import com.family.babygrowth.data.PhotoStore
 import com.family.babygrowth.data.db.AppDatabase
 import com.family.babygrowth.data.withCaptureFrom
@@ -32,6 +33,7 @@ import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -72,6 +74,8 @@ data class BackupPayload(
     val hasFamilyMembersSection: Boolean = false,
     val diaryComments: List<DiaryComment> = emptyList(),
     val hasDiaryCommentsSection: Boolean = false,
+    // 单轮多设备合并时暂存中间结果未引用的时间。键为日记 syncId + 路径，或视频 syncId + null。
+    @Transient internal val pendingCaptures: Map<Pair<String, String?>, CaptureTime> = emptyMap(),
 ) {
     fun hasV39OnlyData(): Boolean =
         teeth.isNotEmpty() || medical.any { it.illnessDetails != null }
