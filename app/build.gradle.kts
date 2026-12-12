@@ -12,8 +12,8 @@ val localProps = Properties().apply {
     val f = rootProject.file("local.properties")
     if (f.exists()) f.inputStream().use { load(it) }
 }
-val appVersionCode = 71
-val appVersionName = "5.35"
+val appVersionCode = 72
+val appVersionName = "5.36"
 val expectedApplicationId = "com.family.babygrowth"
 val expectedSignerSha256 = (
     project.findProperty("signing.expectedSha256")?.toString()
@@ -117,6 +117,7 @@ android {
             signingConfig = signingConfigs.findByName("family") ?: signingConfigs.getByName("debug")
         }
     }
+    packaging.dex.useLegacyPackaging = true
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
