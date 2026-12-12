@@ -412,6 +412,9 @@ class WebDavSyncManager(
         computeLocalFingerprint(backupManager.buildReadOnlyPayload())
     }
 
+    // 回填不能中断在途同步，也不能在恢复切换目录时读取文件。
+    internal suspend fun <T> betweenSyncs(block: suspend () -> T): T = syncMutex.withLock { block() }
+
     /** 串行化本地恢复与云同步：等待或中止在途同步后再执行本地数据库恢复，杜绝交叉写库 */
     suspend fun <T> runSerializedWithSync(block: suspend () -> T): T {
         val (staleJob, callsToCancel) = synchronized(inFlightLock) {

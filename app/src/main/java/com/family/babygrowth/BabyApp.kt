@@ -25,11 +25,14 @@ import com.family.babygrowth.data.sync.WebDavSyncManager
 import com.family.babygrowth.data.update.AppUpdateManager
 import com.family.babygrowth.data.vaccine.VaccineCatalog
 import com.family.babygrowth.data.vaccine.VaccineCatalogLoader
+import com.family.babygrowth.work.CaptureBackfillWorker
 import com.family.babygrowth.work.FamilyUpdateNotifications
 import com.family.babygrowth.work.VaccineNotifications
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 class AppContainer(context: Context) {
@@ -96,6 +99,15 @@ class BabyApp : Application() {
                         debounceMs = 2_000L,
                         replaceExistingWork = false,
                     )
+                }
+            }
+        }
+        CaptureBackfillWorker.schedule(this, initial = true)
+        appScope.launch {
+            container.photoStore.captureRefreshEpoch.collectLatest { epoch ->
+                if (epoch != 0) {
+                    delay(2_000L)
+                    CaptureBackfillWorker.schedule(this@BabyApp, initial = false)
                 }
             }
         }

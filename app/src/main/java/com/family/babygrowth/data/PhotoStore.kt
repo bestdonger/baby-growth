@@ -85,7 +85,13 @@ class PhotoStore(private val context: Context) {
         _mediaRefreshEpoch.update { it + 1 }
     }
 
-    fun notifyMediaDownloaded(relativePath: String? = null) {
+    private val _captureRefreshEpoch = MutableStateFlow(0)
+    internal val captureRefreshEpoch = _captureRefreshEpoch.asStateFlow()
+
+    fun notifyMediaDownloaded(relativePath: String? = null, localImport: Boolean = false) {
+        if (!localImport && (relativePath == null || !isValidAvatarPath(relativePath))) {
+            _captureRefreshEpoch.update { it + 1 }
+        }
         _mediaRefreshEpoch.update { it + 1 }
         if (relativePath == null || isValidAvatarPath(relativePath)) {
             _avatarRefreshEpoch.update { it + 1 }
@@ -236,7 +242,7 @@ class PhotoStore(private val context: Context) {
                         }
                         val rel = "photos/$finalName"
                         onInstalled?.invoke(rel)
-                        notifyMediaDownloaded(rel)
+                        notifyMediaDownloaded(rel, localImport = true)
                         return@runCatching rel
                     } else {
                         tmp.delete()
@@ -353,7 +359,7 @@ class PhotoStore(private val context: Context) {
                 }
                 val rel = "photos/$finalName"
                 onInstalled?.invoke(rel)
-                notifyMediaDownloaded(rel)
+                notifyMediaDownloaded(rel, localImport = true)
                 rel
             }.onFailure {
                 tmp.delete()
@@ -571,8 +577,8 @@ class PhotoStore(private val context: Context) {
             shaCache[videoRel] = Triple(targetVideo.length(), targetVideo.lastModified(), sha256Hex)
             onProgress?.invoke(1f)
             onInstalled?.invoke(videoRel, posterRel)
-            notifyMediaDownloaded(videoRel)
-            if (posterRel.isNotBlank()) notifyMediaDownloaded(posterRel)
+            notifyMediaDownloaded(videoRel, localImport = true)
+            if (posterRel.isNotBlank()) notifyMediaDownloaded(posterRel, localImport = true)
             ImportedVideoDraft(
                 syncId = videoUuid,
                 videoPath = videoRel,
@@ -981,7 +987,7 @@ class PhotoStore(private val context: Context) {
             }
             val rel = "avatars/$baseUuid.jpg"
             sha256OfCached(rel, finalFile)
-            notifyMediaDownloaded(rel)
+            notifyMediaDownloaded(rel, localImport = true)
             rel
         }.onFailure {
             tmp.delete()

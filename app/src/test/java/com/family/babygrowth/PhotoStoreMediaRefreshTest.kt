@@ -69,6 +69,10 @@ class PhotoStoreMediaRefreshTest {
 
             store.notifyAvatarDownloaded()
             assertEquals(5, store.mediaRefreshEpoch.value)
+            assertEquals(3, store.captureRefreshEpoch.value)
+            store.notifyMediaDownloaded("photos/new.webp", localImport = true)
+            assertEquals(6, store.mediaRefreshEpoch.value)
+            assertEquals(3, store.captureRefreshEpoch.value)
             assertEquals(3, store.avatarRefreshEpoch.value)
         } finally {
             tempRoot.deleteRecursively()

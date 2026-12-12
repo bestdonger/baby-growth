@@ -519,6 +519,20 @@ interface BabyDao {
     @Query("SELECT COUNT(*) FROM child WHERE avatarPath = :path")
     suspend fun avatarReferenceCount(path: String): Int
 
+    @Query("SELECT * FROM photo WHERE ownerType='DIARY' AND capturedAt IS NULL AND id > :after ORDER BY id LIMIT 64")
+    suspend fun undatedPhotos(after: Long): List<Photo>
+
+    @Query("SELECT * FROM diary_video WHERE capturedAt IS NULL AND id > :after ORDER BY id LIMIT 64")
+    suspend fun undatedVideos(after: Long): List<DiaryVideo>
+
+    @Query("""UPDATE photo SET capturedAt=:millis, captureSource=:source
+              WHERE id=:id AND ownerType='DIARY' AND ownerId=:ownerId AND path=:path AND capturedAt IS NULL""")
+    suspend fun datePhoto(id: Long, ownerId: Long, path: String, millis: Long, source: Int): Int
+
+    @Query("""UPDATE diary_video SET capturedAt=:millis, captureSource=:source
+              WHERE id=:id AND syncId=:syncId AND diarySyncId=:diary AND videoPath=:path AND capturedAt IS NULL""")
+    suspend fun dateVideo(id: Long, syncId: String, diary: String, path: String, millis: Long, source: Int): Int
+
     @Insert
     suspend fun insertPhotos(p: List<Photo>)
 

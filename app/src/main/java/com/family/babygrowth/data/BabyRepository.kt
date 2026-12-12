@@ -54,7 +54,7 @@ class BabyRepository(
     private val _localMutations = MutableSharedFlow<Long>(extraBufferCapacity = 16)
     val localMutations: SharedFlow<Long> = _localMutations.asSharedFlow()
 
-    private fun notifyMutated() {
+    internal fun notifyMutated() {
         prefs.bumpLocalMutationGeneration()
         _localMutations.tryEmit(System.currentTimeMillis())
     }
