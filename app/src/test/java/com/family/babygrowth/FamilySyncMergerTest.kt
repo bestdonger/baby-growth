@@ -459,6 +459,16 @@ class FamilySyncMergerTest {
         assertTrue(merged.diaryVideos.isEmpty())
     }
 
+    @Test fun duplicatePhotoPathsKeepCaptureOnSelfMerge() {
+        val base = capturePayload(123, 2)
+        val payload = base.copy(photos = base.photos + base.photos.single().copy(id = 2, sort = 1))
+        val result = FamilySyncMerger.merge(payload, payload)
+        assertEquals(payload.photos, result.merged.photos)
+        assertTrue(result.merged.pendingCaptures.isEmpty())
+        assertFalse(result.localNeedsUpdate)
+        assertFalse(result.remoteNeedsUpdate)
+    }
+
     @Test fun threeHeads() {
         fun merge(a: BackupPayload, b: BackupPayload) = FamilySyncMerger.merge(a, b, 1000).merged
         val a = capturePayload(100, 1)

@@ -212,13 +212,15 @@ object FamilySyncMerger {
         ) {
             sourcePhotos.sortedBy { it.sort }.forEachIndexed { idx, p ->
                 val pid = photoIdAlloc.keepOrAllocate(if (fromLocal) p.id else null)
-                val capture = diaryKey?.let { captures.remove(it to p.path) }
+                val capture = diaryKey?.let { captures[it to p.path] }
                 mergedPhotos.add(p.copy(
                     id = pid, ownerType = ownerType, ownerId = newOwnerId, sort = idx,
                     capturedAt = if (diaryKey == null) p.capturedAt else capture?.millis,
                     captureSource = if (diaryKey == null) p.captureSource else capture?.source ?: 0,
                 ))
             }
+            // 同一日记可多次引用同一路径，整组处理完后再清除临时时间。
+            if (diaryKey != null) sourcePhotos.forEach { captures.remove(diaryKey to it.path) }
         }
 
         // 6. 合并疫苗记录（天然键：canonicalChildSyncId:doseKey，保留本地 id）+ 照片
