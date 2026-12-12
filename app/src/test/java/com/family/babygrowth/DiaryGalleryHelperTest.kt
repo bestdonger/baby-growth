@@ -1,6 +1,7 @@
 package com.family.babygrowth
 
 import com.family.babygrowth.data.db.DiaryEntry
+import com.family.babygrowth.data.db.DiaryVideo
 import com.family.babygrowth.data.db.Photo
 import com.family.babygrowth.ui.diary.DiaryGalleryHelper
 import com.family.babygrowth.ui.diary.PhotoIdentity
@@ -21,6 +22,54 @@ class DiaryGalleryHelperTest {
 
     private fun ms(date: LocalDate, hour: Int = 10): Long =
         date.atTime(LocalTime.of(hour, 0)).atZone(zone).toInstant().toEpochMilli()
+
+    private val diary = DiaryEntry(id = 1, childId = 1, time = ms(LocalDate.of(2026, 12, 15)), syncId = "entry")
+    private val oct = Photo(ownerType = Photo.DIARY, ownerId = 1, path = "oct",
+        capturedAt = ms(LocalDate.of(2026, 10, 31)), captureSource = 2)
+    private val nov = DiaryVideo(childId = 1, diarySyncId = "entry", syncId = "video", videoPath = "movie",
+        posterPath = "nov", capturedAt = ms(LocalDate.of(2026, 11, 1)), captureSource = 1)
+
+    @Test
+    fun mixedMonths() {
+        val photos = listOf(oct, oct.copy(path = "dec", capturedAt = ms(LocalDate.of(2026, 12, 1))))
+        val entries = listOf(diary to photos)
+        val wall = DiaryGalleryHelper.buildWallLayout(entries, birthDay, zone, mapOf("entry" to listOf(nov)))
+        assertEquals(listOf("dec", "nov", "oct"), wall.photos.map { it.path })
+        assertEquals(listOf("2026年12月", "2026年11月", "2026年10月"), wall.months.map { it.monthKey })
+        assertEquals(listOf(0, 2, 4), wall.months.map { it.lazyIndex })
+        val video = wall.photos[1]
+        assertEquals("movie", video.videoPath)
+        assertEquals("2026-11-01 10:00:00 · 5个月", video.caption)
+        assertEquals("2026-10-31 10:00:00 · 4个月30天", wall.photos.last().caption)
+        val timeline = DiaryGalleryHelper.buildTimelineLayout(entries, birthDay, zone = zone)
+        assertEquals(diary.id, DiaryGalleryHelper.resolveTimelineTarget(timeline, entries, video.entryId, video.entrySyncId)?.entryId)
+        val gallery = DiaryGalleryHelper.buildEntryGallery(diary, photos, birthDay, zone, listOf(nov))
+        assertEquals(listOf("oct", "dec", "nov"), gallery.map { it.path })
+        assertTrue(gallery.all { it.caption.startsWith("2026-12-15") })
+    }
+
+    @Test
+    fun sameSecond() {
+        val second = requireNotNull(oct.capturedAt)
+        val photos = listOf(oct, oct.copy(path = "later", capturedAt = second + 1_000))
+        val video = nov.copy(capturedAt = second + 999)
+        val wall = DiaryGalleryHelper.buildWallLayout(listOf(diary to photos), birthDay, zone, mapOf("entry" to listOf(video)))
+        assertEquals(listOf("later", "oct", "nov"), wall.photos.map { it.path })
+    }
+
+    @Test
+    fun redateAndReturnTarget() {
+        val photos = listOf(oct, oct.copy(path = "unknown", capturedAt = null, captureSource = 0))
+        val before = DiaryGalleryHelper.buildWallLayout(listOf(diary to photos), birthDay, zone)
+        val moved = diary.copy(createdAt = ms(LocalDate.of(2026, 9, 3)))
+        val after = DiaryGalleryHelper.buildWallLayout(listOf(moved to photos), birthDay, zone)
+        assertEquals("unknown", before.photos.first().path)
+        assertEquals(before.photos.last(), after.photos.first())
+        assertEquals("2026-09-03 10:00:00 · 3个月2天", after.photos.last().caption)
+        val target = DiaryGalleryHelper.resolveWallReturnTarget(after, before.photos, 0)
+        assertEquals(3, target?.rowIndex)
+        assertEquals(before.photos.first().identity, target?.highlightIdentity)
+    }
 
     @Test
     fun wallLayoutMapsMonthsRowsAndDuplicatePathsUniquely() {

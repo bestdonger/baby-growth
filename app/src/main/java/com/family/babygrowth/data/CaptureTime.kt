@@ -45,10 +45,12 @@ internal fun parseCapture(raw: String?, offset: String?, zone: ZoneId = ZoneId.s
 
 private val validMillis = 1L..253402300799999L // 到公元 9999 年底，排除 0 和明显越界的时间戳
 
+internal fun validCapture(millis: Long?, source: Int): Boolean =
+    source in 1..2 && millis != null && millis in validMillis
+
 internal fun bestCapture(a: CaptureTime?, b: CaptureTime?): CaptureTime? {
-    fun valid(t: CaptureTime) = t.source in 1..2 && t.millis in validMillis
-    if (a == null || !valid(a)) return b?.takeIf(::valid)
-    if (b == null || !valid(b)) return a
+    if (a == null || !validCapture(a.millis, a.source)) return b?.takeIf { validCapture(it.millis, it.source) }
+    if (b == null || !validCapture(b.millis, b.source)) return a
     return if (a.source > b.source || (a.source == b.source && a.millis <= b.millis)) a else b
 }
 
