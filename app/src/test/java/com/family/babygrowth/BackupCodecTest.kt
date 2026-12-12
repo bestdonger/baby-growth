@@ -21,6 +21,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Assert.fail
 import org.junit.Test
 import java.io.BufferedInputStream
@@ -531,6 +532,29 @@ class BackupCodecTest {
             }
         } finally {
             workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun duplicateChildSyncIdRejectedInBothFormatsButLegacyBlankIdsRemainValid() {
+        val base = samplePayload(emptyList())
+        val child = base.children.single()
+        val twins = base.copy(children = listOf(child, child.copy(id = 2)))
+        BackupCodec.validatePayloadIntegrity(twins)
+        val duplicate = twins.copy(children = twins.children.map { it.copy(syncId = "same") })
+        assertThrows(IllegalArgumentException::class.java) {
+            BackupCodec.decodePayloadGzip(BackupCodec.encodePayloadGzip(duplicate).inputStream())
+        }
+        val dir = createTempDirectory().toFile()
+        try {
+            val zip = ByteArrayOutputStream()
+            BackupCodec.writeZip(duplicate, { null }, zip)
+            val error = assertThrows(IllegalArgumentException::class.java) {
+                BackupCodec.extractZipToStaging(zip.toByteArray().inputStream(), dir)
+            }
+            assertTrue(error.message.orEmpty().contains("重复的宝宝同步标识"))
+        } finally {
+            dir.deleteRecursively()
         }
     }
 

@@ -6,6 +6,10 @@ import com.family.babygrowth.data.IllnessDetails
 import com.family.babygrowth.data.SolidDetails
 import com.family.babygrowth.data.SolidFoodCodec
 import com.family.babygrowth.data.backup.BackupPayload
+import com.family.babygrowth.data.backup.CaptureKey
+import com.family.babygrowth.data.backup.PendingDiaryData
+import com.family.babygrowth.data.db.DiaryComment
+import com.family.babygrowth.data.db.DiaryVideo
 import com.family.babygrowth.data.CaptureTime
 import com.family.babygrowth.data.bestCapture
 import com.family.babygrowth.data.db.CareLog
@@ -21,6 +25,41 @@ import com.family.babygrowth.data.db.ToothRecord
 import com.family.babygrowth.data.db.VaccinationRecord
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+
+// 只归并远端状态，本机数据以最终写事务内读取的版本为准。
+internal class RemoteHeadMerge {
+    private var records: BackupPayload? = null
+    private val deletes = mutableMapOf<Pair<String, String>, SyncTombstone>()
+    val state: BackupPayload?
+        get() = records?.copy(tombstones = deletes.values.toList())
+    var needsPublish = false
+        private set
+    val omittedMedia = mutableSetOf<String>()
+
+    // 本机为重试暂留的日记不可覆盖云端删除意图；按完整墓碑重新决胜后再发布。
+    fun forPublication(local: BackupPayload, incomplete: Boolean): BackupPayload {
+        val remote = state ?: return local
+        return if (incomplete) FamilySyncMerger.merge(local, remote).merged else local
+    }
+
+    fun add(remote: BackupPayload) {
+        omittedMedia.addAll(remote.omittedPhotos)
+        // 子记录和独立字段需先参与所有版本的决胜，删除只在合入事务内本机版本时应用一次。
+        for (t in remote.tombstones) {
+            val key = t.entityType to t.syncKey
+            if (t.deletedAt > (deletes[key]?.deletedAt ?: -1L)) deletes[key] = t
+        }
+        val incoming = remote.copy(tombstones = emptyList())
+        val previous = records
+        if (previous == null) {
+            records = incoming
+        } else {
+            val merge = FamilySyncMerger.merge(previous, incoming)
+            if (merge.remoteNeedsUpdate) needsPublish = true
+            records = merge.merged
+        }
+    }
+}
 
 data class FamilyMergeResult(
     val merged: BackupPayload,
@@ -121,19 +160,54 @@ object FamilySyncMerger {
         val localChildIdToResolved = mutableMapOf<Long, Pair<Long, String>>() // oldLocalId -> (newId, canonicalSyncId)
         val remoteChildIdToResolved = mutableMapOf<Long, Pair<Long, String>>()
 
+        // 部分同步暂留的宝宝下可能已有新记录。只在删除冲突时检查关联数据时钟。
+        fun BackupPayload.lastActivity(id: Long?): Long {
+            if (id == null) return 0L
+            var latest = 0L
+            fun consider(childId: Long, time: Long) {
+                if (childId == id) latest = maxOf(latest, time)
+            }
+            diary.forEach { consider(it.childId, it.updatedAt) }
+            diaryVideos.forEach { consider(it.childId, it.updatedAt) }
+            diaryComments.forEach { consider(it.childId, it.updatedAt) }
+            careLogs.forEach { consider(it.childId, maxOf(it.updatedAt, it.solidDetails?.revisedAt ?: 0L)) }
+            growth.forEach { consider(it.childId, it.updatedAt) }
+            medical.forEach { consider(it.childId, it.updatedAt) }
+            vaccinations.forEach { consider(it.childId, it.updatedAt) }
+            teeth.forEach { consider(it.childId, it.updatedAt) }
+            checkupQuestions.forEach { consider(it.childId, it.updatedAt) }
+            return latest
+        }
+
         // 先为含本地记录的组保留原有 id，再为纯远端新宝宝分配新 id
         val orderedGroups = groups.sortedBy { if (it.localChild != null) 0 else 1 }
         for (g in orderedGroups) {
             val winner = pickWinner(g.localChild, g.remoteChild, { it.updatedAt }, ::childTieBreaker) ?: continue
-            if (isDeleted(SyncTombstone.CHILD, g.canonicalSyncId, winner.updatedAt)) continue
+            val sid = g.canonicalSyncId
+            var version = winner.updatedAt
+            if (isDeleted(SyncTombstone.CHILD, sid, version)) {
+                version = maxOf(version, local.lastActivity(g.localChild?.id), remote.lastActivity(g.remoteChild?.id))
+                if (isDeleted(SyncTombstone.CHILD, sid, version)) continue
+            }
 
-            val loser = if (winner === g.localChild) g.remoteChild else g.localChild
-            val avatar = winner.avatarPath ?: loser?.avatarPath
+            // 旧端未携带头像时，继承的头像不能借用档案时间戳覆盖另一端更新的头像。
+            // 旧端重新编码会丢掉头像时钟。独立时钟优先，只有双方均为旧格式才按档案时间决胜。
+            fun explicit(c: Child?) = c?.avatarUpdatedAt != null && !c.avatarTimeEstimated
+            val explicitAvatar = explicit(g.localChild) || explicit(g.remoteChild)
+            val avatarOwner = pickWinner(g.localChild, g.remoteChild, {
+                if (explicitAvatar && !explicit(it)) -1L else it.avatarTime()
+            }, { it.avatarPath.orEmpty() })
+            val avatarTime = avatarOwner?.avatarTime()?.takeIf { it >= 0L }
+                ?.takeUnless { it == version && !explicitAvatar }
             val newId = childIdAlloc.keepOrAllocate(g.localChild?.id)
             val resolved = newId to g.canonicalSyncId
             g.localChild?.let { localChildIdToResolved[it.id] = resolved }
             g.remoteChild?.let { remoteChildIdToResolved[it.id] = resolved }
-            mergedChildren.add(winner.copy(id = newId, syncId = g.canonicalSyncId, avatarPath = avatar))
+            mergedChildren.add(winner.copy(
+                id = newId, syncId = sid, avatarPath = avatarOwner?.avatarPath, updatedAt = version,
+                avatarUpdatedAt = avatarTime,
+                avatarTimeEstimated = avatarTime != null && !explicitAvatar,
+            ))
         }
 
         // 同时补齐 local/remote 中可能引用同 sid 的所有原始 childId 映射
@@ -200,27 +274,31 @@ object FamilySyncMerger {
         val mergedPhotos = mutableListOf<Photo>()
 
         // 某个设备头暂时移除了附件，后续头仍可能以更高版本保留该附件。时间不参与附件存亡决策。
-        val captures = mutableMapOf<Pair<String, String?>, CaptureTime>()
-        fun rememberCapture(key: Pair<String, String?>, time: CaptureTime) {
+        val captures = mutableMapOf<CaptureKey, CaptureTime>()
+        fun rememberCapture(key: CaptureKey, time: CaptureTime) {
             bestCapture(captures[key], time)?.let { captures[key] = it }
         }
         for (payload in listOf(local, remote)) {
-            payload.pendingCaptures.forEach { (key, time) -> rememberCapture(key, time) }
+            payload.pendingDiary.captures.forEach { (key, time) -> rememberCapture(key, time) }
         }
         fun appendPhotos(
             ownerType: String, newOwnerId: Long, sourcePhotos: List<Photo>, fromLocal: Boolean, diaryKey: String? = null,
         ) {
+            val occurrences = mutableMapOf<String, Int>()
+            val counts = sourcePhotos.groupingBy { it.path }.eachCount()
             sourcePhotos.sortedBy { it.sort }.forEachIndexed { idx, p ->
                 val pid = photoIdAlloc.keepOrAllocate(if (fromLocal) p.id else null)
-                val capture = diaryKey?.let { captures[it to p.path] }
+                val capture = diaryKey?.let {
+                    val ordinal = occurrences.getOrDefault(p.path, 0)
+                    occurrences[p.path] = ordinal + 1
+                    captures.remove(CaptureKey(it, p.path, ordinal, counts.getValue(p.path)))
+                }
                 mergedPhotos.add(p.copy(
                     id = pid, ownerType = ownerType, ownerId = newOwnerId, sort = idx,
                     capturedAt = if (diaryKey == null) p.capturedAt else capture?.millis,
                     captureSource = if (diaryKey == null) p.captureSource else capture?.source ?: 0,
                 ))
             }
-            // 同一日记可多次引用同一路径，整组处理完后再清除临时时间。
-            if (diaryKey != null) sourcePhotos.forEach { captures.remove(diaryKey to it.path) }
         }
 
         // 6. 合并疫苗记录（天然键：canonicalChildSyncId:doseKey，保留本地 id）+ 照片
@@ -278,17 +356,22 @@ object FamilySyncMerger {
         // 7. 合并日记（保留本地 id）+ 照片
         val diaryMap = linkedMapOf<String, Pair<Pair<Long, DiaryEntry>?, Pair<Long, DiaryEntry>?>>()
         fun rememberPhotos(key: String, photos: List<Photo>?) {
-            photos?.forEach { p ->
-                p.capturedAt?.let { rememberCapture(key to p.path, CaptureTime(it, p.captureSource)) }
+            val occurrences = mutableMapOf<String, Int>()
+            if (photos.isNullOrEmpty()) return
+            val counts = photos.groupingBy { it.path }.eachCount()
+            photos.sortedBy { it.sort }.forEach { p ->
+                val ordinal = occurrences.getOrDefault(p.path, 0)
+                occurrences[p.path] = ordinal + 1
+                p.capturedAt?.let { rememberCapture(CaptureKey(key, p.path, ordinal, counts.getValue(p.path)), CaptureTime(it, p.captureSource)) }
             }
         }
-        for (d in local.diary) {
+        for (d in local.pendingDiary.entries.asSequence() + local.diary) {
             val (cid, ck) = localChildIdToResolved[d.childId] ?: continue
             val k = effectiveSyncId(d.syncId, "$ck|${d.effectiveCreatedAt()}|${d.title}")
             rememberPhotos(k, localPhotosByOwner[Photo.DIARY to d.id])
             diaryMap[k] = (cid to d) to diaryMap[k]?.second
         }
-        for (d in remote.diary) {
+        for (d in remote.pendingDiary.entries.asSequence() + remote.diary) {
             val (cid, ck) = remoteChildIdToResolved[d.childId] ?: continue
             val k = effectiveSyncId(d.syncId, "$ck|${d.effectiveCreatedAt()}|${d.title}")
             rememberPhotos(k, remotePhotosByOwner[Photo.DIARY to d.id])
@@ -296,6 +379,7 @@ object FamilySyncMerger {
         }
         val diaryIdAlloc = IdAllocator(local.diary.map { it.id })
         val mergedDiary = mutableListOf<DiaryEntry>()
+        val pendingEntries = mutableListOf<DiaryEntry>()
         // createdAt / createdAtUpdatedAt 与 author* 均走独立字段级合并，决胜串必须排除它们以维持三方合并结合律
         fun diaryTieBreaker(d: DiaryEntry, photos: List<Photo>): String {
             val orderedPhotos = photos.sortedBy { it.sort }.map { it.path }
@@ -321,7 +405,6 @@ object FamilySyncMerger {
                 )
             }
             val chosen = (if (pickRemote) rp else lp) ?: continue
-            if (isDeleted(SyncTombstone.DIARY, k, chosen.second.updatedAt)) continue
             val (authSid, authLabel, authTs) = mergeAttribution(
                 lSid = lp?.second?.authorMemberSyncId,
                 lSnap = lp?.second?.authorLabelSnapshot.orEmpty(),
@@ -330,13 +413,16 @@ object FamilySyncMerger {
                 rSnap = rp?.second?.authorLabelSnapshot.orEmpty(),
                 rTs = rp?.second?.authorUpdatedAt ?: 0L,
             )
-            val newId = diaryIdAlloc.keepOrAllocate(lp?.second?.id)
+            val deleted = isDeleted(SyncTombstone.DIARY, k, chosen.second.updatedAt)
+            val newId = if (deleted) 0L else diaryIdAlloc.keepOrAllocate(lp?.second?.id)
             val (resolvedCreatedAt, resolvedCreatedAtUpdatedAt) = mergeDiaryCreatedAt(
                 local = lp?.second,
                 remote = rp?.second,
                 chosen = chosen.second,
             )
-            mergedDiary.add(
+            // 中间删除不能丢失独立改期、署名时钟，后续设备可能带回较新的正文。
+            val target = if (deleted) pendingEntries else mergedDiary
+            target.add(
                 chosen.second.copy(
                     id = newId,
                     childId = chosen.first,
@@ -349,6 +435,7 @@ object FamilySyncMerger {
                     authorUpdatedAt = authTs,
                 )
             )
+            if (deleted) continue
             val photos = if (pickRemote) remotePhotosByOwner else localPhotosByOwner
             val surviving = photos[Photo.DIARY to chosen.second.id].orEmpty()
             appendPhotos(Photo.DIARY, newId, surviving, fromLocal = !pickRemote, diaryKey = k)
@@ -507,21 +594,22 @@ object FamilySyncMerger {
 
         // 11. 合并日记高清短视频（通过 diarySyncId 独立关联与合并，绝不因旧版 v4.9 同步日记而丢失；DIARY_VIDEO / DIARY 墓碑终结删除）
         val videoMap = linkedMapOf<String, Pair<Pair<Long, com.family.babygrowth.data.db.DiaryVideo>?, Pair<Long, com.family.babygrowth.data.db.DiaryVideo>?>>()
-        for (v in local.diaryVideos) {
+        for (v in local.pendingDiary.videos.asSequence() + local.diaryVideos) {
             val (cid, ck) = localChildIdToResolved[v.childId] ?: continue
             val k = effectiveSyncId(v.syncId, "$ck|video|${v.diarySyncId}|${v.videoPath}")
-            v.capturedAt?.let { rememberCapture(k to null, CaptureTime(it, v.captureSource)) }
+            v.capturedAt?.let { rememberCapture(CaptureKey(k), CaptureTime(it, v.captureSource)) }
             videoMap[k] = (cid to v) to videoMap[k]?.second
         }
-        for (v in remote.diaryVideos) {
+        for (v in remote.pendingDiary.videos.asSequence() + remote.diaryVideos) {
             val (cid, ck) = remoteChildIdToResolved[v.childId] ?: continue
             val k = effectiveSyncId(v.syncId, "$ck|video|${v.diarySyncId}|${v.videoPath}")
-            v.capturedAt?.let { rememberCapture(k to null, CaptureTime(it, v.captureSource)) }
+            v.capturedAt?.let { rememberCapture(CaptureKey(k), CaptureTime(it, v.captureSource)) }
             videoMap[k] = videoMap[k]?.first to (cid to v)
         }
         val survivingDiaryChildBySyncId = mergedDiary.associate { it.syncId to it.childId }
         val videoIdAlloc = IdAllocator(local.diaryVideos.map { it.id })
-        val mergedVideos = mutableListOf<com.family.babygrowth.data.db.DiaryVideo>()
+        val mergedVideos = mutableListOf<DiaryVideo>()
+        val pendingVideos = mutableListOf<DiaryVideo>()
         for ((k, pair) in videoMap.entries.sortedBy { if (it.value.first != null) 0 else 1 }) {
             if (tombstonesMap.containsKey(SyncTombstone.DIARY_VIDEO to k)) continue
             val (lp, rp) = pair
@@ -536,12 +624,16 @@ object FamilySyncMerger {
                 )
             )
             val chosen = (if (pickRemote) rp else lp) ?: continue
-            // 按最终存活的父日记（及归属宝宝）判定视频归属，避免「旧端墓碑早于新端复活编辑」误删新视频
-            if (chosen.second.diarySyncId.isBlank() || survivingDiaryChildBySyncId[chosen.second.diarySyncId] != chosen.first) {
+            val parent = chosen.second.diarySyncId
+            if (parent.isBlank()) continue
+            if (survivingDiaryChildBySyncId[parent] != chosen.first) {
+                if (parent !in survivingDiaryChildBySyncId && (SyncTombstone.DIARY to parent) in tombstonesMap) {
+                    pendingVideos.add(chosen.second.copy(id = 0L, childId = chosen.first, syncId = k))
+                }
                 continue
             }
             val newId = videoIdAlloc.keepOrAllocate(lp?.second?.id)
-            val capture = captures.remove(k to null)
+            val capture = captures.remove(CaptureKey(k))
             mergedVideos.add(
                 chosen.second.copy(
                     capturedAt = capture?.millis,
@@ -610,18 +702,19 @@ object FamilySyncMerger {
 
         // 13. 合并日记家庭评论（按 syncId 独立合并；DIARY_COMMENT 墓碑终结删除；按最终存活父日记归属过滤）
         val commentMap = linkedMapOf<String, Pair<Pair<Long, com.family.babygrowth.data.db.DiaryComment>?, Pair<Long, com.family.babygrowth.data.db.DiaryComment>?>>()
-        for (c in local.diaryComments) {
+        for (c in local.pendingDiary.comments.asSequence() + local.diaryComments) {
             val (cid, ck) = localChildIdToResolved[c.childId] ?: continue
             val k = effectiveSyncId(c.syncId, "$ck|comment|${c.diarySyncId}|${c.createdAt}|${c.id}")
             commentMap[k] = (cid to c) to commentMap[k]?.second
         }
-        for (c in remote.diaryComments) {
+        for (c in remote.pendingDiary.comments.asSequence() + remote.diaryComments) {
             val (cid, ck) = remoteChildIdToResolved[c.childId] ?: continue
             val k = effectiveSyncId(c.syncId, "$ck|comment|${c.diarySyncId}|${c.createdAt}|${c.id}")
             commentMap[k] = commentMap[k]?.first to (cid to c)
         }
         val commentIdAlloc = IdAllocator(local.diaryComments.map { it.id })
-        val mergedComments = mutableListOf<com.family.babygrowth.data.db.DiaryComment>()
+        val mergedComments = mutableListOf<DiaryComment>()
+        val pendingComments = mutableListOf<DiaryComment>()
         for ((k, pair) in commentMap.entries.sortedBy { if (it.value.first != null) 0 else 1 }) {
             val (lp, rp) = pair
             val pickRemote = rp != null && (
@@ -637,13 +730,18 @@ object FamilySyncMerger {
             val chosen = (if (pickRemote) rp else lp) ?: continue
             val commentTombAt = tombstonesMap[SyncTombstone.DIARY_COMMENT to k]
             if (commentTombAt != null && commentTombAt >= chosen.second.updatedAt) continue
-            if (chosen.second.diarySyncId.isBlank() || survivingDiaryChildBySyncId[chosen.second.diarySyncId] != chosen.first) {
-                continue
-            }
+            val parent = chosen.second.diarySyncId
+            if (parent.isBlank()) continue
             val mergedCreatedAt = listOfNotNull(
                 lp?.second?.createdAt?.takeIf { it > 0L },
                 rp?.second?.createdAt?.takeIf { it > 0L },
             ).minOrNull() ?: chosen.second.createdAt
+            if (survivingDiaryChildBySyncId[parent] != chosen.first) {
+                if (parent !in survivingDiaryChildBySyncId && (SyncTombstone.DIARY to parent) in tombstonesMap) {
+                    pendingComments.add(chosen.second.copy(id = 0L, childId = chosen.first, syncId = k, createdAt = mergedCreatedAt))
+                }
+                continue
+            }
             val newId = commentIdAlloc.keepOrAllocate(lp?.second?.id)
             mergedComments.add(
                 chosen.second.copy(
@@ -660,7 +758,7 @@ object FamilySyncMerger {
             .sortedWith(compareBy({ it.entityType }, { it.syncKey }))
 
         val merged = BackupPayload(
-            pendingCaptures = captures,
+            pendingDiary = PendingDiaryData(captures, pendingVideos, pendingComments, pendingEntries),
             version = BackupPayload.CURRENT_VERSION,
             exportedAt = nowMillis,
             children = mergedChildren,
@@ -940,7 +1038,11 @@ object FamilySyncMerger {
             .mapValues { (_, list) -> list.sortedBy { it.sort }.map { it.path + captureSuffix(it.capturedAt, it.captureSource) } }
 
         return buildString {
-            p.children.map { "${effectiveSyncId(it.syncId, childFingerprint(it))}|${it.name}|${it.gender}|${it.birthDay}|${it.avatarPath}|${it.updatedAt}" }
+            // 缺少独立头像时间时保留 v5.36 的恢复日志指纹。
+            p.children.map {
+                val suffix = it.avatarUpdatedAt?.let { time -> "|AV=$time:${it.avatarTimeEstimated}" }.orEmpty()
+                "${effectiveSyncId(it.syncId, childFingerprint(it))}|${it.name}|${it.gender}|${it.birthDay}|${it.avatarPath}|${it.updatedAt}$suffix"
+            }
                 .sorted().forEach { append("C:").append(it).append('\n') }
             p.growth.map { "${ck(it.childId)}|${it.syncId}|${it.day}|${it.weightKg}|${it.heightCm}|${it.headCm}|${it.note}|${it.updatedAt}" }
                 .sorted().forEach { append("G:").append(it).append('\n') }

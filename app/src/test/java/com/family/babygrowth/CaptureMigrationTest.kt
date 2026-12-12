@@ -2,6 +2,7 @@ package com.family.babygrowth
 
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.family.babygrowth.data.db.MIGRATION_9_10
+import com.family.babygrowth.data.db.MIGRATION_10_11
 import kotlinx.serialization.json.*
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -31,12 +32,14 @@ class CaptureMigrationTest {
             null
         } as SupportSQLiteDatabase
         MIGRATION_9_10.migrate(db)
+        MIGRATION_10_11.migrate(db)
+        sql += "SELECT id,name,syncId,avatarUpdatedAt IS NULL FROM child"
         sql += "SELECT id,ownerType,path,sort,capturedAt IS NULL,captureSource FROM photo ORDER BY id"
         sql += "SELECT id,syncId,videoPath,sort,capturedAt IS NULL,captureSource FROM diary_video"
         val process = ProcessBuilder("sqlite3", "-bail", ":memory:").redirectErrorStream(true).start()
         process.outputStream.bufferedWriter().use { it.write(sql.joinToString(";\n", postfix = ";\n")) }
         val rows = process.inputStream.bufferedReader().readLines()
         assertEquals(rows.joinToString(), 0, process.waitFor())
-        assertEquals(listOf("1|DIARY|a|2|1|0", "2|MEDICAL|b|1|1|0", "5|v|c|3|1|0"), rows)
+        assertEquals(listOf("1|test|child|1", "1|DIARY|a|2|1|0", "2|MEDICAL|b|1|1|0", "5|v|c|3|1|0"), rows)
     }
 }

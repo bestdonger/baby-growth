@@ -113,10 +113,10 @@ internal fun WebDavSyncManager.ensurePhotosUploadedWebDav(
     if (toUpload.any { PhotoStore.isValidVideoPath(it) }) ensureWebDavDir(endpoint + "videos/", cfg)
     if (toUpload.any { PhotoStore.isValidAvatarPath(it) }) ensureWebDavDir(endpoint + "avatars/", cfg)
     var uploadedCount = 0
-    for (relPath in toUpload) {
-        if (!PhotoStore.isValidMediaPath(relPath)) continue
-        val file = backupManager.photoFileOrNull(relPath) ?: continue
-        if (!file.exists() || !file.isFile || file.length() <= 0L) continue
+    transferMedia(toUpload, { configStore.markPhotosUploaded(token, it) }) { relPath ->
+        if (!PhotoStore.isValidMediaPath(relPath)) return@transferMedia false
+        val file = backupManager.photoFileOrNull(relPath) ?: return@transferMedia false
+        if (!file.exists() || !file.isFile || file.length() <= 0L) return@transferMedia false
         val maxLimit = if (PhotoStore.isValidVideoPath(relPath)) PhotoStore.MAX_VIDEO_BYTES else BackupCodec.DEFAULT_MAX_PHOTO_BYTES
         if (file.length() > maxLimit) {
             throw IllegalArgumentException("媒体文件过大，无法同步：$relPath")
@@ -129,8 +129,8 @@ internal fun WebDavSyncManager.ensurePhotosUploadedWebDav(
         executeSafe(req, cfg.allowLanHttp).use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("上传媒体文件失败（HTTP ${resp.code}）")
         }
-        configStore.markPhotosUploaded(token, listOf(relPath))
         uploadedCount++
+        true
     }
     return uploadedCount
 }
@@ -500,16 +500,10 @@ internal suspend fun WebDavSyncManager.syncWebDavSplit(
                         SyncResult.Error("远端扩展状态文件暂时不可读，已保护云端数据未覆盖，请稍后重试"),
                     )
                 }
-                var remotePayload = if (sidecarRes is SidecarFetchResult.Present) {
-                    FamilySyncMerger.merge(rawRemotePayload, sidecarRes.payload).merged
-                } else {
-                    rawRemotePayload
-                }
-                if (videoSidecarRes is SidecarFetchResult.Present) {
-                    remotePayload = FamilySyncMerger.merge(remotePayload, videoSidecarRes.payload).merged
-                }
-                if (legacyV51SidecarRes is SidecarFetchResult.Present) {
-                    remotePayload = FamilySyncMerger.merge(remotePayload, legacyV51SidecarRes.payload).merged
+                val heads = RemoteHeadMerge()
+                heads.add(rawRemotePayload)
+                for (sidecar in listOf(sidecarRes, videoSidecarRes, legacyV51SidecarRes)) {
+                    if (sidecar is SidecarFetchResult.Present) heads.add(sidecar.payload)
                 }
                 val ownV51HeadKey = "${WebDavSyncManager.WEBDAV_V51_HEADS_PREFIX}/${configStore.deviceId}.json.gz"
                 var ownRemoteV51Payload: BackupPayload? = null
@@ -521,14 +515,14 @@ internal suspend fun WebDavSyncManager.syncWebDavSplit(
                         )
                         is SidecarFetchResult.Present -> {
                             if (headRelPath == ownV51HeadKey) ownRemoteV51Payload = headRes.payload
-                            remotePayload = FamilySyncMerger.merge(remotePayload, headRes.payload).merged
+                            heads.add(headRes.payload)
                         }
                         SidecarFetchResult.NotFound -> Unit
                     }
                 }
 
                 ensureTokenCurrent(token)
-                val mergeRes = backupManager.reconcileAndApplyRemoteMerge(remotePayload, null, onRemoteMerged)
+                val mergeRes = backupManager.reconcileAndApplyRemoteMerge(requireNotNull(heads.state), null, onRemoteMerged)
                 val postMergeSemanticSig = FamilySyncMerger.semanticSignature(mergeRes.merged)
                 val stillMissing = backupManager.missingReferencedPhotos(mergeRes.merged) +
                     backupManager.missingReferencedVideos(mergeRes.merged) +
@@ -544,6 +538,9 @@ internal suspend fun WebDavSyncManager.syncWebDavSplit(
                 val allFinalMedia = backupManager.existingReferencedPhotos(finalLocal) +
                     backupManager.existingReferencedVideos(finalLocal) +
                     backupManager.existingReferencedAvatars(finalLocal)
+                // 扩展头合并后不再携带主清单的缺图声明，按原始清单纠正历史上传缓存。
+                val healPaths = mediaToHeal(rawRemotePayload.omittedPhotos, allFinalMedia)
+                configStore.unmarkPhotosUploaded(token, healPaths)
                 val hasUnuploaded = (allFinalMedia - configStore.uploadedPhotos()).isNotEmpty()
                 val usedFallbackState = resolvedStateKey != remoteV2Snap.meta.stateFile
                 val v39SidecarStale = finalLocal.hasV39OnlyData() && (

@@ -47,6 +47,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import com.family.babygrowth.ui.components.rememberExistingMediaFile
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -372,11 +373,16 @@ fun ShareCardSheet(
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    val growth by container.repo.growth(child.id).collectAsState(initial = emptyList())
-    val vacRecords by container.repo.vaccinations(child.id).collectAsState(initial = emptyList())
-    val vacOptions by container.repo.vaccineOptions(child.id).collectAsState(initial = emptySet())
-    val diaries by container.repo.diaryWithPhotos(child.id).collectAsState(initial = emptyList())
-    val diaryVideos by remember(child.id) { container.repo.diaryVideos(child.id) }.collectAsState(initial = emptyList())
+    val growthState by remember(child.id) { container.repo.growth(child.id) }.collectAsState(initial = null)
+    val vacRecordsState by remember(child.id) { container.repo.vaccinations(child.id) }.collectAsState(initial = null)
+    val vacOptionsState by remember(child.id) { container.repo.vaccineOptions(child.id) }.collectAsState(initial = null)
+    val diariesState by remember(child.id) { container.repo.diaryWithPhotos(child.id) }.collectAsState(initial = null)
+    val diaryVideosState by remember(child.id) { container.repo.diaryVideos(child.id) }.collectAsState(initial = null)
+    val growth = growthState ?: return
+    val vacRecords = vacRecordsState ?: return
+    val vacOptions = vacOptionsState ?: return
+    val diaries = diariesState ?: return
+    val diaryVideos = diaryVideosState ?: return
 
     val today = remember { LocalDate.now() }
     val daysOld = ChronoUnit.DAYS.between(LocalDate.ofEpochDay(child.birthDay), today).coerceAtLeast(0)
@@ -428,27 +434,37 @@ fun ShareCardSheet(
         )
     }
 
-    var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(cardData, featuredPath, child.avatarPath) {
-        if (previewBitmap != null) {
+    val avatar = rememberExistingMediaFile(container.photoStore, child.avatarPath)
+    val featured = rememberExistingMediaFile(container.photoStore, featuredPath)
+    val request = remember(cardData, avatar, featured) { Any() }
+    var rendered by remember { mutableStateOf<Pair<Any, Bitmap>?>(null) }
+    var importing by remember { mutableStateOf(false) }
+    val previewBitmap = rendered?.takeIf { it.first === request && !importing }?.second
+    LaunchedEffect(request) {
+        if (rendered != null) {
             kotlinx.coroutines.delay(220L)
         }
         val bmp = withContext(Dispatchers.IO) {
             ShareCardGenerator.renderBitmap(
                 data = cardData,
-                avatarFile = child.avatarPath?.let { container.photoStore.fileOfOrNull(it) },
-                featuredPhotoFile = featuredPath?.let { container.photoStore.fileOfOrNull(it) },
+                avatarFile = avatar,
+                featuredPhotoFile = featured,
             )
         }
-        previewBitmap = bmp
+        rendered = request to bmp
     }
 
     val picker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
     ) { uri ->
-        if (uri != null) {
+        if (uri != null && !importing) {
+            importing = true
             scope.launch {
-                val p = container.photoStore.importFromUri(uri)
+                val p = try {
+                    container.photoStore.importFromUri(uri)
+                } finally {
+                    importing = false
+                }
                 if (p != null) {
                     tempPickedPath?.let { container.repo.scheduleCleanupUnreferencedPhotos(listOf(it)) }
                     tempPickedPath = p
@@ -497,7 +513,7 @@ fun ShareCardSheet(
         ) {
             Text("宝宝成长纪念卡", style = MaterialTheme.typography.titleLarge)
 
-            previewBitmap?.let { bmp ->
+            rendered?.second?.let { bmp ->
                 Image(
                     bitmap = bmp.asImageBitmap(),
                     contentDescription = "成长纪念卡预览",
@@ -518,6 +534,7 @@ fun ShareCardSheet(
             )
 
             OutlinedButton(
+                enabled = !importing,
                 onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -530,6 +547,7 @@ fun ShareCardSheet(
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton(
+                    enabled = previewBitmap != null,
                     onClick = {
                         val bmp = previewBitmap ?: return@OutlinedButton
                         if (Build.VERSION.SDK_INT < 29 &&
@@ -556,6 +574,7 @@ fun ShareCardSheet(
                 }
 
                 com.family.babygrowth.ui.components.KeepsakePrimaryButton(
+                    enabled = previewBitmap != null,
                     onClick = {
                         val bmp = previewBitmap ?: return@KeepsakePrimaryButton
                         scope.launch {

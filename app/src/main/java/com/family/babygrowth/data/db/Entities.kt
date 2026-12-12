@@ -14,6 +14,7 @@ import kotlinx.serialization.Serializable
 // 约定：日期字段 *Day = LocalDate.toEpochDay()；时间字段 = epoch 毫秒。
 // syncId + updatedAt + SyncTombstone 用于多家人手机之间的无冲突双向合并同步。
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 @Entity(tableName = "child")
 data class Child(
@@ -24,7 +25,12 @@ data class Child(
     val avatarPath: String? = null,
     val syncId: String = "",
     val updatedAt: Long = 0L,
-)
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val avatarUpdatedAt: Long? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @ColumnInfo(defaultValue = "0") val avatarTimeEstimated: Boolean = false,
+) {
+    fun avatarTime(): Long = avatarUpdatedAt ?: if (avatarPath == null) -1L else updatedAt
+}
 
 @Serializable
 @Entity(

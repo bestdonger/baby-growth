@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -283,7 +284,6 @@ private fun BabyGrowthAppRoot(
                     ) {
                         scope.launch { container.webDavSync.syncNow(isBackgroundAuto = true) }
                     }
-                    container.appUpdateManager.triggerBackgroundAutoUpdate()
                 }
                 Lifecycle.Event.ON_STOP -> {
                     container.webDavSync.flushPendingUploadToBackground()
@@ -295,19 +295,21 @@ private fun BabyGrowthAppRoot(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(syncConfig.isConfigured, syncConfig.autoSyncEnabled, syncConfig.syncIntervalMinutes) {
+    LaunchedEffect(lifecycleOwner, syncConfig.isConfigured, syncConfig.autoSyncEnabled, syncConfig.syncIntervalMinutes) {
         if (!syncConfig.isConfigured || !syncConfig.autoSyncEnabled) return@LaunchedEffect
         val intervalMs = syncConfig.syncIntervalMinutes.coerceAtLeast(1) * 60_000L
-        while (true) {
-            delay(intervalMs)
-            container.webDavSync.syncNow(isBackgroundAuto = true)
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                delay(intervalMs)
+                container.webDavSync.syncNow(isBackgroundAuto = true)
+            }
         }
     }
 
-    // 启动时立即恢复已校验的本地安装包缓存；3 秒后在进程级作用域静默检查并后台自动下载（不因旋屏/改同步配置中断）
-    LaunchedEffect(Unit) {
-        container.appUpdateManager.restoreReadyUpdateFromCache()
-        container.appUpdateManager.triggerBackgroundAutoUpdate(delayMs = 3_000L)
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            container.appUpdateManager.triggerBackgroundAutoUpdate()
+        }
     }
 
     val children by container.repo.children.collectAsState(initial = null)
@@ -690,7 +692,7 @@ private fun BabyGrowthAppRoot(
         )
     }
 
-    if (showShareCardSheet) {
+    if (showShareCardSheet) key(child.id) {
         ShareCardSheet(
             container = container,
             child = child,

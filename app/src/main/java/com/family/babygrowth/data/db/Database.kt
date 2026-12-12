@@ -190,6 +190,13 @@ val MIGRATION_9_10 = object : Migration(9, 10) {
     }
 }
 
+val MIGRATION_10_11 = object : Migration(10, 11) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `child` ADD COLUMN `avatarUpdatedAt` INTEGER")
+        db.execSQL("ALTER TABLE `child` ADD COLUMN `avatarTimeEstimated` INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
 class BabyTypeConverters {
     @TypeConverter
     fun fromSolidDetails(value: SolidDetails?): String? = SolidFoodCodec.encodeToJson(value)
@@ -211,7 +218,7 @@ class BabyTypeConverters {
         CheckupQuestionEntity::class, DiaryVideo::class, FamilyMember::class, DiaryComment::class,
         Photo::class, SyncTombstone::class,
     ],
-    version = 10,
+    version = 11,
     exportSchema = true,
 )
 @TypeConverters(BabyTypeConverters::class)

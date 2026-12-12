@@ -91,10 +91,10 @@ internal fun diaryPhotos(
     oldPhotos: List<Photo>,
     captureByPath: Map<String, CaptureTime>,
 ): List<Photo> {
-    val saved = oldPhotos.associateBy { it.path }
+    val saved = oldPhotos.groupBy { it.path }.mapValues { it.value.iterator() }
     return paths.mapIndexed { index, path ->
         val capture = captureByPath[path]
-        saved[path]?.copy(id = 0, ownerId = id, sort = index) ?: Photo(
+        saved[path]?.takeIf { it.hasNext() }?.next()?.copy(id = 0, ownerId = id, sort = index) ?: Photo(
             ownerType = Photo.DIARY, ownerId = id, path = path, sort = index,
             capturedAt = capture?.millis, captureSource = capture?.source ?: 0,
         )

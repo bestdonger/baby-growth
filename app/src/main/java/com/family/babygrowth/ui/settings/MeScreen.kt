@@ -585,8 +585,11 @@ fun MeScreen(
                         isSavingChild = true
                         scope.launch {
                             try {
-                                container.repo.saveChild(merged, w, h, selectAfterSave = isNewChild)
-                                showChildSheet = false
+                                if (container.repo.saveChild(merged, w, h, selectAfterSave = isNewChild) > 0L) {
+                                    showChildSheet = false
+                                } else {
+                                    snackbar.showSnackbar("档案已变更，请重新打开后核对")
+                                }
                             } finally {
                                 isSavingChild = false
                             }

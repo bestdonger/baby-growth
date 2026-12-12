@@ -286,12 +286,7 @@ class ImportedMediaSourceStore(
 
                 val computed = LinkedHashMap<String, String>(targets.size)
                 for ((path, target) in targets) {
-                    val (beforeSize, beforeMod) = queryUriSizeAndModified(appContext, target.uri)
-                    if (!matchesBackfillSnapshot(target, beforeSize, beforeMod)) continue
-                    val sha = computeUriSha256(appContext, target.uri)
-                    if (sha.isBlank()) continue
-                    val (afterSize, afterMod) = queryUriSizeAndModified(appContext, target.uri)
-                    if (!matchesBackfillSnapshot(target, afterSize, afterMod)) continue
+                    val sha = computeBackfillHash(appContext, target) ?: continue
                     computed[path] = sha
                 }
                 if (computed.isEmpty()) return@runCatching
@@ -465,6 +460,16 @@ class ImportedMediaSourceStore(
             actualSizeBytes = actualSizeBytes,
             actualDateModifiedSec = actualDateModifiedSec,
         )
+
+        internal suspend fun computeBackfillHash(context: Context, target: MediaHashBackfillTarget): String? {
+            val (beforeSize, beforeMod) = queryUriSizeAndModified(context, target.uri)
+            if (!matchesBackfillSnapshot(target, beforeSize, beforeMod)) return null
+            val sha = computeUriSha256(context, target.uri)
+            if (sha.isBlank()) return null
+            val (afterSize, afterMod) = queryUriSizeAndModified(context, target.uri)
+            if (!matchesBackfillSnapshot(target, afterSize, afterMod)) return null
+            return sha
+        }
 
         /** 查询内容 URI 当前的文件字节数与 DATE_MODIFIED（秒），用于后台哈希补算前后的原地编辑守卫 */
         fun queryUriSizeAndModified(context: Context, uri: Uri): Pair<Long, Long> {

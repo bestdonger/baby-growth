@@ -2,12 +2,19 @@ package com.family.babygrowth.ui.diary
 
 import com.family.babygrowth.data.FamilyRole
 import com.family.babygrowth.data.Formatters
+import com.family.babygrowth.data.MediaSourceMeta
 import com.family.babygrowth.data.db.DiaryComment
 import com.family.babygrowth.data.db.DiaryEntry
 import com.family.babygrowth.data.db.DiaryVideo
 import com.family.babygrowth.data.db.FamilyMember
 import com.family.babygrowth.data.db.Photo
 import com.family.babygrowth.data.validCapture
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.Instant
 import java.time.LocalDate
 import java.time.Period
@@ -658,10 +665,81 @@ object DiaryMemoryHelper {
     }
 }
 
+/** 编辑器主线程内跨批次共享。只等待不依赖自己的快路径或已占位的同内容任务。 */
+internal class DiaryImportDeduper {
+    private val fastRows = mutableMapOf<Job, String>()
+    private val owners = mutableMapOf<String, Job>()
+    private val backfillLock = Mutex()
+    val hasReservations get() = owners.isNotEmpty()
+
+    suspend fun resolve(
+        fastRow: MediaSourceMeta?,
+        crossPicker: Boolean,
+        readHashedMeta: suspend () -> MediaSourceMeta,
+        backfillDrafts: suspend (String) -> Unit,
+        alreadyUsed: (MediaSourceMeta) -> Boolean,
+    ): MediaSourceMeta? {
+        val job = currentCoroutineContext().job
+        if (fastRow != null) {
+            fastRows[job] = fastRow.mediaKind
+            return fastRow
+        }
+        val meta = readHashedMeta()
+        val key = meta.verifiedContentKey()
+        if (key != null) {
+            if (crossPicker) {
+                fastRows.filterValues { it == meta.mediaKind }.keys.joinAll()
+                backfillLock.withLock { backfillDrafts(meta.mediaKind) }
+            }
+            // 占位者取消或失败时允许后续任务接手，成功时由最新草稿拦截重复。
+            while (true) {
+                val owner = owners[key] ?: break
+                owner.join()
+            }
+        }
+        if (alreadyUsed(meta)) return null
+        if (key != null) owners[key] = job
+        return meta
+    }
+
+    fun release(job: Job) {
+        fastRows.remove(job)
+        owners.values.remove(job)
+    }
+}
+
 /**
  * 日记编辑器流式并发导入与“等待媒体就绪后自动保存”的纯逻辑辅助器（纯 JVM 可单测）。
  */
 object DiaryMediaImportHelper {
+    internal suspend fun <T : Any> backfillDrafts(
+        kind: String,
+        pending: MutableMap<String, T>,
+        drafts: MutableMap<String, MediaSourceMeta>,
+        failedThisBatch: MutableSet<String>,
+        computeHash: suspend (T) -> String?,
+    ) {
+        for ((path, target) in pending.toMap()) {
+            val meta = drafts[path] ?: continue
+            if (meta.mediaKind != kind || path in failedThisBatch) continue
+            val sha = computeHash(target)
+            if (pending[path] != target) continue
+            if (sha == null) {
+                // 本批跳过，保留目标供下一次选择或保存后的后台补算重试。
+                failedThisBatch.add(path)
+                continue
+            }
+            drafts[path] = meta.copy(contentSha256 = sha)
+            pending.remove(path)
+        }
+    }
+
+    fun editorColumns(mediaCount: Int): Int = when {
+        mediaCount <= 2 -> mediaCount
+        mediaCount <= 9 -> 3
+        else -> 4
+    }
+
     fun formatImportingStatus(
         pendingPhotoCount: Int,
         pendingVideoCount: Int,

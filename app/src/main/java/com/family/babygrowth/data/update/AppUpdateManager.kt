@@ -35,6 +35,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.Call
 import okhttp3.Callback
+import com.family.babygrowth.data.AndroidDns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -517,6 +518,7 @@ class AppUpdateManager(
     private val trustedPublicKeys: List<PublicKey> by lazy { metadataReader.readInstalledSigningPublicKeys() }
 
     private val client = OkHttpClient.Builder()
+        .dns(AndroidDns())
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .callTimeout(3, TimeUnit.MINUTES)
@@ -726,13 +728,11 @@ class AppUpdateManager(
      * 已有后台检查/下载进行中时自动去重忽略。
      */
     fun triggerBackgroundAutoUpdate(
-        delayMs: Long = 0L,
         currentVersionCode: Int = BuildConfig.VERSION_CODE,
     ) {
         val current = activeAutoUpdateJob.get()
-        if (current != null && current.isActive) return
+        if (current != null && !current.isCompleted) return
         val job = managerScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
-            if (delayMs > 0L) delay(delayMs)
             runCatching { checkAndAutoDownloadInBackground(currentVersionCode) }
                 .onFailure { if (it is CancellationException) throw it }
         }
@@ -760,6 +760,7 @@ class AppUpdateManager(
         currentVersionCode: Int = BuildConfig.VERSION_CODE,
     ) = withContext(Dispatchers.IO) {
         val cachedReady = restoreReadyUpdateFromCache(currentVersionCode)
+        delay(3_000L)
         val outcome = checkForUpdate(manual = false, currentVersionCode = currentVersionCode)
         if (outcome is AppUpdateCheckOutcome.UpdateAvailable) {
             val manifest = outcome.manifest

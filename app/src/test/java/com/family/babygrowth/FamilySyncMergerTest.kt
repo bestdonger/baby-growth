@@ -5,7 +5,9 @@ import com.family.babygrowth.data.SolidDetails
 import com.family.babygrowth.data.SolidFoodItem
 import com.family.babygrowth.data.SolidReaction
 import com.family.babygrowth.data.backup.BackupCodec
+import com.family.babygrowth.data.backup.deferLocalDiaryDeletes
 import com.family.babygrowth.data.backup.BackupPayload
+import com.family.babygrowth.data.db.DiaryComment
 import com.family.babygrowth.data.db.DiaryVideo
 import java.io.ByteArrayOutputStream
 import kotlin.io.path.createTempDirectory
@@ -16,6 +18,10 @@ import com.family.babygrowth.data.db.MedicalRecord
 import com.family.babygrowth.data.db.Photo
 import com.family.babygrowth.data.db.SyncTombstone
 import com.family.babygrowth.data.sync.FamilySyncMerger
+import com.family.babygrowth.data.sync.RemoteHeadMerge
+import com.family.babygrowth.data.sync.mediaToHeal
+import com.family.babygrowth.data.sync.transferMedia
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -461,10 +467,16 @@ class FamilySyncMergerTest {
 
     @Test fun duplicatePhotoPathsKeepCaptureOnSelfMerge() {
         val base = capturePayload(123, 2)
-        val payload = base.copy(photos = base.photos + base.photos.single().copy(id = 2, sort = 1))
+        val payload = base.copy(photos = base.photos + base.photos.single().copy(id = 2, sort = 1, capturedAt = 200L))
         val result = FamilySyncMerger.merge(payload, payload)
         assertEquals(payload.photos, result.merged.photos)
-        assertTrue(result.merged.pendingCaptures.isEmpty())
+        assertTrue(result.merged.pendingDiary.captures.isEmpty())
+        val keepSecond = payload.copy(
+            diary = listOf(payload.diary.single().copy(updatedAt = 20)),
+            photos = listOf(payload.photos.last().copy(sort = 0)),
+        )
+        assertEquals(200L, FamilySyncMerger.merge(keepSecond, payload).merged.photos.single().capturedAt)
+        assertEquals(200L, FamilySyncMerger.merge(payload, keepSecond).merged.photos.single().capturedAt)
         assertFalse(result.localNeedsUpdate)
         assertFalse(result.remoteNeedsUpdate)
     }
@@ -480,6 +492,154 @@ class FamilySyncMergerTest {
         assertEquals(result, merge(result, result))
         assertEquals(c.photos, result.photos)
         assertEquals(c.diaryVideos, result.diaryVideos)
+    }
+
+    @Test fun intermediateRemovalCannotDeleteMediaReferencedByTheLastHead() {
+        val local = capturePayload(123, 2)
+        val removed = capturePayload(updated = 20).copy(photos = emptyList())
+        val restored = capturePayload(updated = 30).copy(
+            omittedPhotos = listOf("photos/p.jpg", "photos/missing.jpg"),
+        )
+        val partial = FamilySyncMerger.merge(local, removed.deferLocalDiaryDeletes(local)).merged
+        assertEquals(123L, partial.photos.single().capturedAt)
+        assertEquals(123L, FamilySyncMerger.merge(partial, restored).merged.photos.single().capturedAt)
+        val heads = RemoteHeadMerge()
+        heads.add(removed)
+        heads.add(restored)
+        val final = FamilySyncMerger.merge(local, requireNotNull(heads.state)).merged
+        assertEquals(123L, final.photos.single().capturedAt)
+
+        val candidates = setOf("photos/p.jpg", "videos/v.mp4", "photos/obsolete.jpg")
+        fun deletions(p: BackupPayload) = BackupCodec.unreferencedMedia(
+            candidates, p.photos, p.children, p.diaryVideos, p.familyMembers,
+        )
+        assertTrue("photos/p.jpg" in deletions(removed))
+        assertEquals(setOf("photos/obsolete.jpg"), deletions(final))
+        assertEquals(setOf("photos/p.jpg"), mediaToHeal(heads.omittedMedia, candidates))
+    }
+
+    @Test fun olderParentTombstoneCannotDiscardVideoOfSurvivingLocalDiary() {
+        val latest = capturePayload(updated = 30).copy(diaryVideos = emptyList())
+        val heads = RemoteHeadMerge()
+        heads.add(capturePayload(updated = 10))
+        heads.add(latest.copy(diary = emptyList(), photos = emptyList(),
+            tombstones = listOf(SyncTombstone(SyncTombstone.DIARY, "d", 20))))
+        assertEquals("v", FamilySyncMerger.merge(latest, requireNotNull(heads.state)).merged.diaryVideos.single().syncId)
+    }
+
+    @Test fun threeHeadsKeepIndependentVideoAndCommentInEveryOrder() {
+        val initial = capturePayload(123, 2, updated = 10)
+        val a = initial.copy(
+            diary = listOf(initial.diary.single().copy(time = 7, createdAt = 7, createdAtUpdatedAt = 8,
+                authorLabelSnapshot = "QA", authorUpdatedAt = 9)),
+            diaryComments = listOf(DiaryComment(1, 1, "d", "comment", body = "hello", updatedAt = 10)),
+        )
+        val b = emptyPayload(children = a.children, tombstones = listOf(SyncTombstone(SyncTombstone.DIARY, "d", 20)))
+        val c = capturePayload(updated = 30).copy(diaryVideos = emptyList())
+        val partial = RemoteHeadMerge()
+        partial.add(b)
+        val partialState = requireNotNull(partial.state)
+        val safe = partialState.deferLocalDiaryDeletes(a)
+        val preserved = FamilySyncMerger.merge(a, safe).merged
+        assertEquals("v", preserved.diaryVideos.single().syncId)
+        val published = partial.forPublication(preserved, incomplete = true)
+        assertTrue(published.diary.isEmpty())
+        assertTrue(published.tombstones.containsAll(b.tombstones))
+        assertEquals("comment", FamilySyncMerger.merge(preserved, c).merged.diaryComments.single().syncId)
+        assertEquals(partialState, partialState.deferLocalDiaryDeletes(emptyPayload()))
+        val hidden = FamilySyncMerger.merge(a, b).merged
+        assertTrue(hidden.diaryVideos.isEmpty())
+        assertTrue(hidden.diaryComments.isEmpty())
+        val wire = BackupCodec.decodePayloadGzip(BackupCodec.encodePayloadGzip(hidden).inputStream())
+        assertTrue(wire.pendingDiary.videos.isEmpty())
+        assertTrue(wire.pendingDiary.comments.isEmpty())
+        val explicitDeletes = b.copy(tombstones = b.tombstones + listOf(
+            SyncTombstone(SyncTombstone.DIARY_VIDEO, "v", 20),
+            SyncTombstone(SyncTombstone.DIARY_COMMENT, "comment", 20),
+        ))
+        val retained = FamilySyncMerger.merge(a, explicitDeletes.deferLocalDiaryDeletes(a)).merged
+        assertEquals("v", retained.diaryVideos.single().syncId)
+        assertEquals("comment", retained.diaryComments.single().syncId)
+        for (order in listOf("abc", "acb", "bac", "bca", "cab", "cba")) {
+            fun merged(deletion: BackupPayload): BackupPayload {
+                val heads = RemoteHeadMerge()
+                order.forEach { heads.add(when (it) { 'a' -> a; 'b' -> deletion; else -> c }) }
+                return FamilySyncMerger.merge(emptyPayload(), requireNotNull(heads.state)).merged
+            }
+            val result = merged(b)
+            assertEquals(order, 7L, result.diary.single().effectiveCreatedAt())
+            assertEquals(order, "QA", result.diary.single().authorLabelSnapshot)
+            assertEquals(order, 123L, result.diaryVideos.single().capturedAt)
+            assertEquals(order, "comment", result.diaryComments.single().syncId)
+            assertEquals(order, 123L, result.photos.single().capturedAt)
+            val deleted = merged(explicitDeletes)
+            assertTrue(order, deleted.diaryVideos.isEmpty())
+            assertTrue(order, deleted.diaryComments.isEmpty())
+        }
+    }
+
+    @Test fun applyChildAndCareDeletesOnlyAfterLatestLocalVersionParticipates() {
+        val a = capturePayload()
+        val child = a.children.single().copy(updatedAt = 10)
+        val food = CareLog(id = 1, childId = 1, kind = CareKind.SOLID, start = 1, syncId = "meal", updatedAt = 10,
+            solidDetails = SolidDetails(listOf(SolidFoodItem("QA", true)), SolidReaction.RASH, revisedAt = 15))
+        val old = a.copy(children = listOf(child), careLogs = listOf(food))
+        val deleted = emptyPayload(tombstones = listOf(
+            SyncTombstone(SyncTombstone.CHILD, "c", 20), SyncTombstone(SyncTombstone.CARE, "meal", 20)))
+        val latest = emptyPayload(children = listOf(child.copy(updatedAt = 30)),
+            careLogs = listOf(food.copy(updatedAt = 30, solidDetails = food.solidDetails?.copy(revisedAt = 5))))
+        val partial = FamilySyncMerger.merge(old, deleted.deferLocalDiaryDeletes(old)).merged
+        assertEquals("d", partial.diary.single().syncId)
+        assertEquals(15L, partial.careLogs.single().solidDetails?.revisedAt)
+        for (order in listOf(listOf(old, deleted), listOf(deleted, old))) {
+            val heads = RemoteHeadMerge()
+            order.forEach(heads::add)
+            val remote = requireNotNull(heads.state)
+            val result = FamilySyncMerger.merge(latest, remote).merged
+            assertEquals("d", result.diary.single().syncId)
+            assertEquals(15L, result.careLogs.single().solidDetails?.revisedAt)
+            assertTrue(FamilySyncMerger.merge(emptyPayload(), remote).merged.children.isEmpty())
+        }
+    }
+
+    @Test fun newerLocalActivityAndAvatarSurviveStaleRemoteSnapshots() {
+        val a = capturePayload()
+        val child = a.children.single().copy(updatedAt = 10, avatarPath = "photos/old.jpg")
+        val old = a.copy(children = listOf(child))
+        val newer = emptyPayload(children = listOf(child.copy(updatedAt = 20, avatarPath = "photos/new.jpg", avatarUpdatedAt = 20)))
+        val absent = emptyPayload(children = listOf(child.copy(updatedAt = 30, avatarPath = null)))
+        val heads = RemoteHeadMerge()
+        heads.add(old)
+        heads.add(absent)
+        val merged = FamilySyncMerger.merge(newer, requireNotNull(heads.state)).merged
+        assertEquals("photos/new.jpg", merged.children.single().avatarPath)
+        val firstRound = FamilySyncMerger.merge(old, absent).merged
+        val restored = BackupCodec.decodePayloadGzip(BackupCodec.encodePayloadGzip(firstRound).inputStream())
+        val legacy = emptyPayload(children = listOf(restored.children.single().copy(avatarUpdatedAt = null, avatarTimeEstimated = false)))
+        val prior = emptyPayload(children = listOf(newer.children.single().copy(avatarUpdatedAt = null)))
+        assertEquals("photos/new.jpg", FamilySyncMerger.merge(restored, prior).merged.children.single().avatarPath)
+        assertEquals("C:c|test|F|1|photos/old.jpg|30\n", FamilySyncMerger.semanticSignature(legacy))
+        assertTrue(newer.hasV51FamilyData())
+        assertEquals("photos/new.jpg", FamilySyncMerger.merge(legacy, newer).merged.children.single().avatarPath)
+        assertEquals("photos/new.jpg", FamilySyncMerger.merge(newer, legacy).merged.children.single().avatarPath)
+        assertEquals(10L, restored.children.single().avatarUpdatedAt)
+        assertEquals("photos/new.jpg", FamilySyncMerger.merge(restored, newer).merged.children.single().avatarPath)
+        val deleted = emptyPayload(tombstones = listOf(SyncTombstone(SyncTombstone.CHILD, "c", 20)))
+        val after = old.copy(diary = listOf(old.diary.single().copy(updatedAt = 30)))
+        assertEquals("d", FamilySyncMerger.merge(after, deleted).merged.diary.single().syncId)
+        assertTrue(FamilySyncMerger.merge(old, deleted).merged.children.isEmpty())
+    }
+
+    @Test fun interruptedTransferFlushesOnlyConfirmedFiles() {
+        val batches = mutableListOf<List<String>>()
+        assertThrows(IllegalStateException::class.java) {
+            transferMedia((0..70).map(Int::toString), { batches.add(it.toList()) }) { path ->
+                if (path == "68") error("interrupted")
+                path != "4"
+            }
+        }
+        assertEquals(listOf(64, 3), batches.map { it.size })
+        assertEquals((0..67).filterNot { it == 4 }.map(Int::toString), batches.flatten())
     }
 
     @Test fun deletedInMiddleHeadKeepsOnlyCaptureForSurvivingMedia() {

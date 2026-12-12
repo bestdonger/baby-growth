@@ -526,6 +526,10 @@ fun SolidFoodLedgerScreen(
                         return@launch
                     }
                     isSaving = false
+                    if (savedId == BabyRepository.SAVE_CARE_CONFLICT) {
+                        saveErrorText = "该记录已被修改，请重新打开核对后再保存"
+                        return@launch
+                    }
                     showEditor = false
                     editingMealId = null
                     editingSnapshot = null
@@ -560,7 +564,7 @@ fun SolidFoodLedgerScreen(
                     editingMealId = null
                     editingSnapshot = null
                     when {
-                        savedId == BabyRepository.SAVE_CARE_SOLID_CONFLICT -> {
+                        savedId == BabyRepository.SAVE_CARE_CONFLICT -> {
                             snackbarHostState.showSnackbar("该辅食记录刚被家人同步更新，请重新打开查看后再修改")
                         }
                         savedId <= 0L -> {

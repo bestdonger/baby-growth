@@ -1,6 +1,7 @@
 package com.family.babygrowth.data.backup
 
 import android.content.Context
+import androidx.core.content.edit
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.room.withTransaction
@@ -47,6 +48,61 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
+// 重复引用数量改变后，旧序号不能再用于覆盖保留照片的拍摄时间。
+data class CaptureKey(val owner: String, val path: String? = null, val ordinal: Int = 0, val count: Int = 1)
+
+// 仅在同一轮设备头合并中保留，父日记最终存活之前不进入数据库或同步包。
+data class PendingDiaryData(
+    val captures: Map<CaptureKey, CaptureTime> = emptyMap(),
+    val videos: List<DiaryVideo> = emptyList(),
+    val comments: List<DiaryComment> = emptyList(),
+    val entries: List<DiaryEntry> = emptyList(),
+)
+
+// 部分读取只推迟有丢失本机独有数据风险的删除和照片替换，发布仍使用原始远端版本。
+internal fun BackupPayload.deferLocalDiaryDeletes(local: BackupPayload): BackupPayload {
+    val childrenAt = local.children.associate { it.syncId to it.updatedAt }
+    val diaryAt = local.diary.associate { it.syncId to it.updatedAt }
+    val careAt = local.careLogs.associate { it.syncId to maxOf(it.updatedAt, it.solidDetails?.revisedAt ?: 0L) }
+    val deletedChildren = tombstones.filter {
+        it.entityType == SyncTombstone.CHILD && it.deletedAt > (childrenAt[it.syncKey] ?: Long.MAX_VALUE)
+    }.map { it.syncKey }.toSet()
+    val childIds = local.children.filter { it.syncId in deletedChildren }.map { it.id }.toSet()
+    val ids = local.diary.filter { it.childId in childIds }.map { it.syncId }.toMutableSet()
+    tombstones.filter { it.entityType == SyncTombstone.DIARY && it.deletedAt > (diaryAt[it.syncKey] ?: Long.MAX_VALUE) }
+        .mapTo(ids) { it.syncKey }
+    val videos = local.diaryVideos.filter { it.diarySyncId in ids }.map { it.syncId }.toSet()
+    val comments = local.diaryComments.filter { it.diarySyncId in ids }.map { it.syncId }.toSet()
+
+    // 跨轮不能依赖 transient 的拍摄时间。等设备头齐全后再应用移除照片的日记版本。
+    val existing = local.diary.associate { it.id to it.syncId }
+    val incoming = diary.associate { it.syncId to it.id }
+    val counts = photos.filter { it.ownerType == Photo.DIARY }.groupingBy { it.ownerId to it.path }.eachCount().toMutableMap()
+    val postpone = mutableSetOf<Long>()
+    for (photo in local.photos) {
+        if (photo.ownerType != Photo.DIARY) continue
+        val owner = incoming[existing[photo.ownerId]] ?: continue
+        val key = owner to photo.path
+        val count = counts[key] ?: 0
+        if (count == 0) postpone.add(owner) else counts[key] = count - 1
+    }
+    return copy(
+        diary = diary.filterNot { it.id in postpone },
+        photos = photos.filterNot { it.ownerType == Photo.DIARY && it.ownerId in postpone },
+        tombstones = tombstones.filterNot {
+            when (it.entityType) {
+                SyncTombstone.CHILD -> it.syncKey in deletedChildren
+                SyncTombstone.CARE -> it.deletedAt > (careAt[it.syncKey] ?: Long.MAX_VALUE)
+                SyncTombstone.DIARY -> it.syncKey in ids
+                SyncTombstone.DIARY_VIDEO -> it.syncKey in videos
+                SyncTombstone.DIARY_COMMENT -> it.syncKey in comments
+                else -> false
+            }
+        },
+        pendingDiary = pendingDiary.copy(entries = pendingDiary.entries.filterNot { it.syncId in ids }),
+    )
+}
+
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class BackupPayload(
@@ -74,8 +130,7 @@ data class BackupPayload(
     val hasFamilyMembersSection: Boolean = false,
     val diaryComments: List<DiaryComment> = emptyList(),
     val hasDiaryCommentsSection: Boolean = false,
-    // 单轮多设备合并时暂存中间结果未引用的时间。键为日记 syncId + 路径，或视频 syncId + null。
-    @Transient internal val pendingCaptures: Map<Pair<String, String?>, CaptureTime> = emptyMap(),
+    @Transient internal val pendingDiary: PendingDiaryData = PendingDiaryData(),
 ) {
     fun hasV39OnlyData(): Boolean =
         teeth.isNotEmpty() || medical.any { it.illnessDetails != null }
@@ -90,6 +145,7 @@ data class BackupPayload(
             tombstones.any { it.entityType == SyncTombstone.DIARY_VIDEO }
 
     fun hasV51FamilyData(): Boolean =
+        children.any { it.avatarUpdatedAt != null } ||
         photos.any { it.ownerType == Photo.DIARY && it.capturedAt != null } ||
             diaryVideos.any { it.capturedAt != null } ||
             familyMembers.isNotEmpty() ||
@@ -199,10 +255,28 @@ object BackupCodec {
     fun referencedMediaPaths(payload: BackupPayload): List<String> =
         (referencedPhotoPaths(payload) + referencedVideoPaths(payload) + referencedAvatarPaths(payload)).distinct()
 
+    internal fun unreferencedMedia(
+        candidates: Set<String>,
+        photos: List<Photo>,
+        children: List<Child>,
+        videos: List<DiaryVideo>,
+        members: List<FamilyMember>,
+    ): Set<String> = candidates.toMutableSet().apply {
+        photos.forEach { remove(it.path) }
+        children.forEach { remove(it.avatarPath) }
+        videos.forEach { video ->
+            remove(video.videoPath)
+            remove(video.posterPath)
+        }
+        members.forEach { remove(it.avatarPath) }
+    }
+
     /** 恢复前校验主键唯一性与外键引用完整性，防止损坏包在 Room 事务阶段才回滚 */
     fun validatePayloadIntegrity(payload: BackupPayload) {
         val childIds = HashSet<Long>(payload.children.size)
+        val childSyncIds = HashSet<String>(payload.children.size)
         for (c in payload.children) {
+            require(c.syncId.isBlank() || childSyncIds.add(c.syncId)) { "备份包包含重复的宝宝同步标识" }
             if (!childIds.add(c.id)) {
                 throw IllegalArgumentException("备份包包含重复的宝宝主键 (${c.id})")
             }
@@ -307,6 +381,7 @@ object BackupCodec {
                 throw IllegalArgumentException("同步清单包含非法照片路径: $path")
             }
         }
+        validatePayloadIntegrity(parsed)
         return parsed
     }
 
@@ -619,6 +694,7 @@ object BackupCodec {
                 verifiedCount++
             }
         }
+        validatePayloadIntegrity(normalizedPayload)
         return StagedRestore(
             payload = normalizedPayload,
             stagedPhotosDir = stagedPhotosDir,
@@ -636,6 +712,11 @@ class BackupManager(
     private val prefs: AppPrefs,
     private val mediaSourceStore: com.family.babygrowth.data.ImportedMediaSourceStore? = null,
 ) {
+    private val mediaCleanup = context.getSharedPreferences("pending_media_cleanup", Context.MODE_PRIVATE)
+
+    internal fun pendingMediaDeletes(targetKey: String) =
+        mediaCleanup.getStringSet(targetKey, null).orEmpty()
+
     private val pendingPreviews = java.util.concurrent.ConcurrentHashMap<String, StagedRestore>()
 
     fun hasPendingRestoreMarkersSync(): Boolean =
@@ -835,6 +916,9 @@ class BackupManager(
         remotePayload: BackupPayload,
         remoteStagedPhotosDir: File?,
         onCommitted: ((before: BackupPayload, after: BackupPayload) -> Unit)? = null,
+        cleanupTarget: String? = null,
+        additionalStagedDirs: List<File> = emptyList(),
+        incompleteHeads: Boolean = false,
     ): com.family.babygrowth.data.sync.FamilyMergeResult = withContext(Dispatchers.IO + NonCancellable) {
         val now = System.currentTimeMillis()
         var removedPhotos: Set<String> = emptySet()
@@ -849,26 +933,29 @@ class BackupManager(
             val currentActiveSyncId = prefs.activeChildId.value?.let { id ->
                 freshLocal.children.firstOrNull { it.id == id }?.syncId
             }
-            val mergeRes = com.family.babygrowth.data.sync.FamilySyncMerger.merge(freshLocal, remotePayload, now)
+            val effectiveRemote = if (incompleteHeads) remotePayload.deferLocalDiaryDeletes(freshLocal) else remotePayload
+            val mergeRes = com.family.babygrowth.data.sync.FamilySyncMerger.merge(freshLocal, effectiveRemote, now)
             val mergedNeeded = BackupCodec.referencedMediaPaths(mergeRes.merged).toSet()
             val oldLocalRefs = BackupCodec.referencedMediaPaths(freshLocal).toSet()
             removedPhotos = oldLocalRefs - mergedNeeded
+            // 先记录再提交。即使事务回滚，下次完整同步也会核对当前引用再删除。
+            if (mergeRes.localNeedsUpdate && cleanupTarget != null && removedPhotos.isNotEmpty()) {
+                val pending = pendingMediaDeletes(cleanupTarget) + removedPhotos
+                mediaCleanup.edit(commit = true) { putStringSet(cleanupTarget, pending) }
+            }
 
             // 独立补齐本机缺失的云端附件（先写 .part 再原子重命名，防空间不足留下残缺文件）
-            if (remoteStagedPhotosDir != null && remoteStagedPhotosDir.exists()) {
-                val stagingRoot = remoteStagedPhotosDir.parentFile
+            val stagedDirs = listOfNotNull(remoteStagedPhotosDir) + additionalStagedDirs
+            if (stagedDirs.isNotEmpty()) {
                 for (relPath in mergedNeeded) {
                     val localFile = photoStore.fileOfOrNull(relPath) ?: continue
                     val localValid = localFile.exists() && localFile.isFile && localFile.length() > 0L
                     if (!localValid) {
-                        val candidateFromRoot = stagingRoot?.let { File(it, relPath) }
-                        val candidateFromPhotos = if (relPath.startsWith("photos/")) {
-                            File(remoteStagedPhotosDir, relPath.removePrefix("photos/"))
-                        } else {
-                            null
+                        val remoteFile = stagedDirs.firstNotNullOfOrNull { dir ->
+                            val rootFile = dir.parentFile?.let { File(it, relPath) }
+                            val photoFile = if (relPath.startsWith("photos/")) File(dir, relPath.removePrefix("photos/")) else null
+                            listOfNotNull(rootFile, photoFile).firstOrNull { it.isFile && it.length() > 0L }
                         }
-                        val remoteFile = listOfNotNull(candidateFromRoot, candidateFromPhotos)
-                            .firstOrNull { it.exists() && it.isFile && it.length() > 0L }
                         if (remoteFile != null) {
                             localFile.parentFile?.mkdirs()
                             val tmpFile = File(localFile.parentFile, "${localFile.name}.part")
@@ -927,16 +1014,34 @@ class BackupManager(
         if (result.localNeedsUpdate) {
             prefs.setActiveChildId(nextActiveId)
             // 仅删除本次合并中确实被移除的旧引用照片，不扫描删除未保存的编辑器草稿照片，并同步清理本机来源索引
-            removedPhotos.forEach { photoStore.delete(it) }
-            if (removedPhotos.isNotEmpty()) {
-                mediaSourceStore?.removePaths(removedPhotos)
-            }
+            if (cleanupTarget == null) deleteRemovedMedia(removedPhotos)
             committedBefore?.let { before ->
                 runCatching { onCommitted?.invoke(before, result.merged) }
             }
         }
 
         result
+    }
+
+    private suspend fun deleteRemovedMedia(paths: Set<String>) {
+        if (paths.isEmpty()) return
+        paths.forEach { photoStore.delete(it) }
+        mediaSourceStore?.removePaths(paths)
+    }
+
+    // 多设备同步期间用户仍能编辑，删除前在写事务内复核当前引用。
+    internal suspend fun finishMediaDeletes(targetKey: String) {
+        val candidates = pendingMediaDeletes(targetKey)
+        if (candidates.isEmpty()) return
+        db.withTransaction {
+            val dao = db.dao()
+            val remaining = BackupCodec.unreferencedMedia(
+                candidates, dao.allPhotos(), dao.childrenNow(), dao.allDiaryVideos(), dao.allFamilyMembers(),
+            )
+            deleteRemovedMedia(remaining)
+            val failed = remaining.filterTo(mutableSetOf()) { photoStore.fileOfOrNull(it)?.exists() == true }
+            mediaCleanup.edit { putStringSet(targetKey, failed) }
+        }
     }
 
     private suspend fun pruneUnreferencedLocalVideos() {
@@ -1068,7 +1173,6 @@ class BackupManager(
         try {
             previewRoot.mkdirs()
             val staged = BackupCodec.extractZipToStaging(input, previewRoot)
-            BackupCodec.validatePayloadIntegrity(staged.payload)
             val p = staged.payload
             val isTextOnly = p.mediaMode == BackupPayload.MEDIA_MODE_TEXT_ONLY
             val referenced = BackupCodec.referencedPhotoPaths(p)
@@ -1231,7 +1335,6 @@ class BackupManager(
         try {
             stagingRoot.mkdirs()
             val staged = BackupCodec.extractZipToStaging(input, stagingRoot)
-            BackupCodec.validatePayloadIntegrity(staged.payload)
             commitStagedRestore(staged, stagingRoot, stagingName, onDbCommitted = onDbCommitted)
         } catch (t: Throwable) {
             stagingRoot.deleteRecursively()

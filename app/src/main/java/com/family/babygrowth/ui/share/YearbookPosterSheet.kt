@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import com.family.babygrowth.ui.components.rememberExistingMediaFile
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -84,19 +85,19 @@ fun YearbookPosterSheet(
     val optFlow = remember(child.id) { container.repo.vaccineOptions(child.id) }
 
     val diaryWithPhotos by diaryFlow.collectAsState(initial = null)
-    val diaryVideos by videoFlow.collectAsState(initial = emptyList())
+    val diaryVideos by videoFlow.collectAsState(initial = null)
     val teeth by teethFlow.collectAsState(initial = null)
     val vaccinations by vacFlow.collectAsState(initial = null)
     val enabledOptions by optFlow.collectAsState(initial = null)
 
-    val isLoaded = diaryWithPhotos != null && teeth != null && vaccinations != null && enabledOptions != null
+    val isLoaded = diaryVideos != null && diaryWithPhotos != null && teeth != null && vaccinations != null && enabledOptions != null
 
     val today = remember { LocalDate.now() }
     val birthDate = remember(child.birthDay) { LocalDate.ofEpochDay(child.birthDay) }
     val daysOld = remember(birthDate, today) { ChronoUnit.DAYS.between(birthDate, today).coerceAtLeast(0L) }
 
     val autoSlots = remember(birthDate, today, diaryWithPhotos, diaryVideos) {
-        val videosBySync = diaryVideos.groupBy { it.diarySyncId }
+        val videosBySync = diaryVideos.orEmpty().groupBy { it.diarySyncId }
         val enriched = diaryWithPhotos.orEmpty().map { (entry, photos) ->
             if (photos.isNotEmpty() || entry.syncId.isBlank()) {
                 entry to photos
@@ -181,14 +182,21 @@ fun YearbookPosterSheet(
         )
     }
 
+    val availablePhotos = effectiveSlots.mapNotNull { slot ->
+        val path = slot.photoPath ?: return@mapNotNull null
+        rememberExistingMediaFile(container.photoStore, path)?.let { path to it }
+    }.toMap()
+
     // 预览图使用 540px 半分辨率 + 180ms 防抖 + 协程取消检查，且绝不手动 recycle 已交付 Compose 的 Bitmap
-    LaunchedEffect(isLoaded, posterData, paletteColors) {
+    var previewReady by remember(isLoaded, posterData, paletteColors, availablePhotos) { mutableStateOf(false) }
+    val canExport = previewReady && !isExporting && pickingMonthIndex == null
+    LaunchedEffect(isLoaded, posterData, paletteColors, availablePhotos) {
         if (!isLoaded) return@LaunchedEffect
         delay(180L)
         val rendered = withContext(Dispatchers.IO) {
             YearbookPosterGenerator.renderBitmap(
                 data = posterData,
-                photoResolver = { path -> container.photoStore.fileOfOrNull(path) },
+                photoResolver = availablePhotos::get,
                 colors = paletteColors,
                 targetWidth = YearbookPosterGenerator.PREVIEW_WIDTH,
                 isCancelled = { !isActive },
@@ -196,6 +204,7 @@ fun YearbookPosterSheet(
         }
         if (rendered != null) {
             previewBitmap = rendered
+            previewReady = true
         }
     }
 
@@ -208,7 +217,7 @@ fun YearbookPosterSheet(
     }
 
     fun exportFullRes(action: (Bitmap) -> Result<String>) {
-        if (!isLoaded || isExporting) return
+        if (!canExport) return
         val snapshotData = posterData
         val snapshotColors = paletteColors
         scope.launch {
@@ -217,7 +226,7 @@ fun YearbookPosterSheet(
             val res = withContext(Dispatchers.IO) {
                 val fullBmp = YearbookPosterGenerator.renderBitmap(
                     data = snapshotData,
-                    photoResolver = { path -> container.photoStore.fileOfOrNull(path) },
+                    photoResolver = availablePhotos::get,
                     colors = snapshotColors,
                     targetWidth = YearbookPosterGenerator.FULL_WIDTH,
                 ) ?: return@withContext Result.failure<String>(IllegalStateException("生成海报失败"))
@@ -236,14 +245,19 @@ fun YearbookPosterSheet(
         contract = ActivityResultContracts.PickVisualMedia(),
     ) { uri ->
         val monthIdx = pickingMonthIndex
-        pickingMonthIndex = null
-        if (uri != null && monthIdx != null) {
+        if (uri == null || monthIdx == null) {
+            pickingMonthIndex = null
+        } else {
             scope.launch {
-                val imported = container.photoStore.importFromUri(uri)
-                if (imported != null) {
-                    tempImportedPaths = tempImportedPaths + imported
-                    customOverrides = customOverrides + (monthIdx to imported)
-                    statusMsg = "已替换第 $monthIdx 月照片"
+                try {
+                    val imported = container.photoStore.importFromUri(uri)
+                    if (imported != null) {
+                        tempImportedPaths = tempImportedPaths + imported
+                        customOverrides = customOverrides + (monthIdx to imported)
+                        statusMsg = "已替换第 $monthIdx 月照片"
+                    }
+                } finally {
+                    pickingMonthIndex = null
                 }
             }
         }
@@ -329,7 +343,7 @@ fun YearbookPosterSheet(
                 effectiveSlots.forEach { slot ->
                     FilterChip(
                         selected = slot.photoPath != null,
-                        enabled = isLoaded && !isExporting,
+                        enabled = isLoaded && !isExporting && pickingMonthIndex == null,
                         onClick = {
                             pickingMonthIndex = slot.monthIndex
                             photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -345,7 +359,7 @@ fun YearbookPosterSheet(
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton(
-                    enabled = isLoaded && !isExporting,
+                    enabled = canExport,
                     onClick = {
                         if (Build.VERSION.SDK_INT < 29 &&
                             ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
@@ -362,9 +376,9 @@ fun YearbookPosterSheet(
                 ) { Text("保存到相册") }
 
                 com.family.babygrowth.ui.components.KeepsakePrimaryButton(
-                    enabled = isLoaded && !isExporting,
+                    enabled = canExport,
                     onClick = {
-                        if (!isLoaded || isExporting) return@KeepsakePrimaryButton
+                        if (!canExport) return@KeepsakePrimaryButton
                         val snapshotData = posterData
                         val snapshotColors = paletteColors
                         scope.launch {
@@ -373,7 +387,7 @@ fun YearbookPosterSheet(
                             val chooserRes = withContext(Dispatchers.IO) {
                                 val fullBmp = YearbookPosterGenerator.renderBitmap(
                                     data = snapshotData,
-                                    photoResolver = { path -> container.photoStore.fileOfOrNull(path) },
+                                    photoResolver = availablePhotos::get,
                                     colors = snapshotColors,
                                     targetWidth = YearbookPosterGenerator.FULL_WIDTH,
                                 ) ?: return@withContext Result.failure<android.content.Intent>(IllegalStateException("生成海报失败"))

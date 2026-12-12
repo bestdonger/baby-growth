@@ -594,7 +594,10 @@ fun MedicalScreen(
             onCleanupDraftPhotos = container.repo::scheduleCleanupUnreferencedPhotos,
             onDismiss = { showEditor = false },
             onSave = { rec, paths, w, h, hc, mode ->
-                container.repo.saveCheckupWithGrowth(rec, paths, w, h, hc, mode)
+                container.repo.saveCheckupWithGrowth(
+                    rec, paths, w, h, hc, mode,
+                    originalPhotoPaths = editing?.second?.map { it.path },
+                )
             },
             onSavedSuccess = { showEditor = false },
         )
@@ -644,7 +647,7 @@ private fun MedicalEditorSheet(
     var hospital by remember(initial) { mutableStateOf(initial?.first?.hospital ?: "") }
     var title by remember(initial) { mutableStateOf(initial?.first?.title ?: "") }
     var note by remember(initial) { mutableStateOf(initial?.first?.note ?: "") }
-    val initialLinkedGrowth = remember(initial, existingGrowthRecords) {
+    val initialLinkedGrowth = remember(initial) {
         val sid = initial?.first?.linkedGrowthSyncId
         if (sid.isNullOrBlank()) null else existingGrowthRecords.firstOrNull { it.syncId == sid }
     }
@@ -815,7 +818,7 @@ private fun MedicalEditorSheet(
             val headInvalid = headText.trim().isNotEmpty() && parsedHead == null
             val anyMetricInvalid = kind == MedicalRecord.CHECKUP && (weightInvalid || heightInvalid || headInvalid)
             val hasAnyMetric = kind == MedicalRecord.CHECKUP && (parsedWeight != null || parsedHeight != null || parsedHead != null)
-            val sameDayGrowths = remember(existingGrowthRecords, date) {
+            val sameDayGrowths = remember(initial, date) {
                 existingGrowthRecords.filter { it.day == date.toEpochDay() && it.syncId.isNotBlank() }
             }
 
@@ -932,6 +935,7 @@ private fun MedicalEditorSheet(
                         title = title.trim(),
                         note = note.trim(),
                         syncId = initial?.first?.syncId ?: "",
+                        updatedAt = initial?.first?.updatedAt ?: 0L,
                         linkedGrowthSyncId = if (kind == MedicalRecord.CHECKUP) initial?.first?.linkedGrowthSyncId else null,
                     )
                     val hadInitialLink = !initial?.first?.linkedGrowthSyncId.isNullOrBlank()
@@ -949,13 +953,14 @@ private fun MedicalEditorSheet(
                     val submitHead = if (shouldSubmitGrowth) parsedHead else null
                     val linkMode = when {
                         !shouldSubmitGrowth -> CheckupGrowthLinkMode.None
+                        !createSeparateGrowth && initialLinkedGrowth != null &&
+                            initialLinkedGrowth.day == date.toEpochDay() && selectedMergeTargetSyncId == initialLinkedGrowth.syncId ->
+                            CheckupGrowthLinkMode.UpdateExisting(initialLinkedGrowth.syncId, original = initialLinkedGrowth)
                         !createSeparateGrowth && sameDayGrowths.isNotEmpty() -> {
-                            val targetSid = sameDayGrowths.firstOrNull { it.syncId == selectedMergeTargetSyncId }?.syncId
-                                ?: sameDayGrowths.first().syncId
-                            CheckupGrowthLinkMode.UpdateExisting(targetGrowthSyncId = targetSid, overwriteNonNull = true)
+                            val target = sameDayGrowths.firstOrNull { it.syncId == selectedMergeTargetSyncId }
+                                ?: sameDayGrowths.first()
+                            CheckupGrowthLinkMode.UpdateExisting(target.syncId, original = target)
                         }
-                        !createSeparateGrowth && initialLinkedGrowth != null && initialLinkedGrowth.day == date.toEpochDay() ->
-                            CheckupGrowthLinkMode.UpdateExisting(targetGrowthSyncId = initialLinkedGrowth.syncId, overwriteNonNull = true)
                         else -> CheckupGrowthLinkMode.CreateNew
                     }
                     val pathsSnapshot = photoPaths
@@ -975,7 +980,7 @@ private fun MedicalEditorSheet(
                             draftAdded.clear()
                             onSavedSuccess()
                         } else {
-                            saveError = "该记录已被家人同步删除，无法保存；关闭后将自动清理未保存草稿照片。"
+                            saveError = "病历或生长记录已被修改或删除，请重新打开核对。关闭后将清理未保存的草稿照片。"
                         }
                     }
                 },

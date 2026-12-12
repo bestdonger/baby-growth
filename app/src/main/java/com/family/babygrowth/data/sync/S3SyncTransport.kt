@@ -17,11 +17,9 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.family.babygrowth.BabyApp
 import com.family.babygrowth.data.PhotoStore
-import com.family.babygrowth.data.CaptureTime
 import com.family.babygrowth.data.backup.BackupCodec
 import com.family.babygrowth.data.backup.BackupManager
 import com.family.babygrowth.data.backup.BackupPayload
-import com.family.babygrowth.data.backup.StagedRestore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -239,11 +237,11 @@ internal fun WebDavSyncManager.ensurePhotosUploadedS3(
     }
 
     var uploadedCount = 0
-    for (relPath in toProcess) {
+    transferMedia(toProcess, { configStore.markPhotosUploaded(token, it) }) { relPath ->
         if (!configStore.isCurrentToken(token)) throw TargetChangedCancellationException()
         if (configStore.isSyncPaused()) throw UserPausedCancellationException()
-        val file = backupManager.photoFileOrNull(relPath) ?: continue
-        if (!file.exists() || !file.isFile || file.length() <= 0L) continue
+        val file = backupManager.photoFileOrNull(relPath) ?: return@transferMedia false
+        if (!file.exists() || !file.isFile || file.length() <= 0L) return@transferMedia false
         val maxLimit = if (PhotoStore.isValidVideoPath(relPath)) PhotoStore.MAX_VIDEO_BYTES else BackupCodec.DEFAULT_MAX_PHOTO_BYTES
         if (file.length() > maxLimit) {
             throw IllegalArgumentException("媒体文件过大，无法同步：$relPath")
@@ -268,8 +266,7 @@ internal fun WebDavSyncManager.ensurePhotosUploadedS3(
                     false
                 }
                 if (remoteMatchesSha) {
-                    configStore.markPhotosUploaded(token, listOf(relPath))
-                    continue
+                    return@transferMedia true
                 }
             }
         }
@@ -287,8 +284,8 @@ internal fun WebDavSyncManager.ensurePhotosUploadedS3(
         ).use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("上传媒体文件失败（HTTP ${resp.code}）")
         }
-        configStore.markPhotosUploaded(token, listOf(relPath))
         uploadedCount++
+        true
     }
     if (forceReupload) {
         configStore.clearForceReuploadPhotos(token)
@@ -494,7 +491,8 @@ internal suspend fun WebDavSyncManager.syncS3Split(
     val processedRevisions = configStore.processedRemoteZips()
 
     // 手动同步或跨自然日时执行一次旧版目录检查（每天仅 1 次 LIST）；照片 GC 仅在有媒体删除或满 7 天时触发，省去无删图日额外 LIST/GET
-    val needsLegacyCheck = !isBackgroundAuto || todayEpochDay > configStore.lastLegacyCheckDay()
+    val cleanupTarget = S3SigV4.sha256Hex(token.targetId.toByteArray())
+    val needsLegacyCheck = backupManager.pendingMediaDeletes(cleanupTarget).isNotEmpty() || !isBackgroundAuto || todayEpochDay > configStore.lastLegacyCheckDay()
     val lastGcDay = configStore.lastPhotoGcDay()
     val needsDailyPhotoGc = S3_ORPHAN_MEDIA_GC_ENABLED && (
         (prefs?.hasPendingMediaDeleteForGc() == true && todayEpochDay > lastGcDay) ||
@@ -606,9 +604,11 @@ internal suspend fun WebDavSyncManager.syncS3Split(
     var anyLegacyImported = false
     var anyRemoteMissingOurData = v2HeadEntries.isEmpty()
     var lastMergedSemanticSig: String? = null
+    var ownResolvedKey: String? = null
+    var ownSignature: String? = null
     val newlyProcessed = mutableListOf<String>()
-    // 每个设备头单独落库，仅在这一轮延续未命中的拍摄时间。
-    var pendingCaptures = emptyMap<Pair<String, String?>, CaptureTime>()
+    // 先合并轻量状态，再与事务内最新本机数据合并，避免中间头覆盖本机唯一的附件。
+    val heads = RemoteHeadMerge()
 
     // 1. 合并所有变动且未处理的新版 v2 轻量状态包（失败时不确认该 head 的 ETag，下次自动重试）
     for ((entry, snap) in fetchedV2Heads.sortedBy { it.second.meta.updatedAt }) {
@@ -618,6 +618,7 @@ internal suspend fun WebDavSyncManager.syncS3Split(
             continue
         }
         if (!protocolUpgraded && snap.meta.revisionKey in processedRevisions) {
+            if (entry.key == ownHeadV2Key) ownResolvedKey = snap.meta.stateFile
             if (entry.etag.isNotBlank()) acknowledgedEtags[entry.key] = entry.etag
             continue
         }
@@ -630,20 +631,11 @@ internal suspend fun WebDavSyncManager.syncS3Split(
         }
         val (resolvedStateKey, remotePayload) = recovered
         ensureTokenCurrent(token)
-        val mergeRes = backupManager.reconcileAndApplyRemoteMerge(
-            remotePayload.copy(pendingCaptures = pendingCaptures), null, onRemoteMerged,
-        )
-        pendingCaptures = mergeRes.merged.pendingCaptures
-        if (mergeRes.localNeedsUpdate) anyLocalUpdated = true
-        if (mergeRes.remoteNeedsUpdate) anyRemoteMissingOurData = true
-        val healPaths = remotePayload.omittedPhotos.filter { rel ->
-            backupManager.photoFileOrNull(rel)?.exists() == true
+        if (entry.key == ownHeadV2Key) {
+            ownResolvedKey = resolvedStateKey
+            if (resolvedStateKey == snap.meta.stateFile) ownSignature = FamilySyncMerger.semanticSignature(remotePayload)
         }
-        if (healPaths.isNotEmpty()) {
-            configStore.unmarkPhotosUploaded(token, healPaths)
-            anyRemoteMissingOurData = true
-        }
-        lastMergedSemanticSig = FamilySyncMerger.semanticSignature(mergeRes.merged)
+        heads.add(remotePayload)
         newlyProcessed.add(resolvedStateKey)
         if (resolvedStateKey == snap.meta.stateFile) {
             newlyProcessed.add(snap.meta.revisionKey)
@@ -656,49 +648,53 @@ internal suspend fun WebDavSyncManager.syncS3Split(
         }
     }
 
-    // 2. 合并尚未处理过的旧版全量 ZIP（支持回退 previousZipFile，仅记录成功恢复的头）
+    // 旧 ZIP 和新版状态必须一起决胜。及早落库会在下一份清单读取失败时丢失本机独有的附件。
     val recoveredLegacyHeadKeys = mutableSetOf<String>()
-    for (snap in legacyHeads.sortedBy { it.meta.updatedAt }) {
-        if (snap.meta.isSplit) continue
-        if (snap.meta.zipFile.isBlank() || snap.meta.zipFile in processedRevisions) {
-            recoveredLegacyHeadKeys.add(snap.headRelKey)
-            continue
-        }
-        val stagingRoot = File(context.cacheDir, "family_sync_stage_${UUID.randomUUID()}")
-        try {
-            stagingRoot.mkdirs()
-            val recovered = downloadLegacyZipWithFallback(endpoint, cfg, snap.meta, stagingRoot)
+    val incompleteHeads: Boolean
+    val stagingRoots = mutableListOf<File>()
+    val stagedDirs = mutableListOf<File>()
+    try {
+        for (snap in legacyHeads.sortedBy { it.meta.updatedAt }) {
+            if (snap.meta.isSplit) continue
+            if (snap.meta.zipFile.isBlank() || snap.meta.zipFile in processedRevisions) {
+                recoveredLegacyHeadKeys.add(snap.headRelKey)
+                continue
+            }
+            val root = File(context.cacheDir, "family_sync_stage_${UUID.randomUUID()}")
+            stagingRoots.add(root)
+            root.mkdirs()
+            val recovered = downloadLegacyZipWithFallback(endpoint, cfg, snap.meta, root)
             if (recovered == null) {
                 unreadableLegacyHeads++
                 anyRemoteMissingOurData = true
                 continue
             }
             val (resolvedZipKey, staged) = recovered
-            val usedPrimaryZip = resolvedZipKey == snap.meta.zipFile
-            if (!usedPrimaryZip) {
-                usedFallbackState = true
-            }
             ensureTokenCurrent(token)
-            val mergeRes = backupManager.reconcileAndApplyRemoteMerge(
-                staged.payload.copy(pendingCaptures = pendingCaptures), staged.stagedPhotosDir, onRemoteMerged,
-            )
-            pendingCaptures = mergeRes.merged.pendingCaptures
-            if (mergeRes.localNeedsUpdate) {
-                anyLocalUpdated = true
-                anyLegacyImported = true
-            }
-            if (mergeRes.remoteNeedsUpdate) anyRemoteMissingOurData = true
-            lastMergedSemanticSig = FamilySyncMerger.semanticSignature(mergeRes.merged)
+            heads.add(staged.payload)
+            stagedDirs.add(staged.stagedPhotosDir)
             newlyProcessed.add(resolvedZipKey)
-            if (usedPrimaryZip) {
-                newlyProcessed.add(snap.meta.zipFile)
+            if (resolvedZipKey == snap.meta.zipFile) {
                 recoveredLegacyHeadKeys.add(snap.headRelKey)
             } else {
+                usedFallbackState = true
                 anyRemoteMissingOurData = true
             }
-        } finally {
-            stagingRoot.deleteRecursively()
         }
+        incompleteHeads = unreadableV2Heads > 0 || unreadableLegacyHeads > 0 || usedFallbackState
+        heads.state?.let { state ->
+            ensureTokenCurrent(token)
+            val mergeRes = backupManager.reconcileAndApplyRemoteMerge(
+                state, null, onRemoteMerged, cleanupTarget, stagedDirs,
+                incompleteHeads = incompleteHeads,
+            )
+            anyLocalUpdated = mergeRes.localNeedsUpdate
+            anyLegacyImported = anyLocalUpdated && stagedDirs.isNotEmpty()
+            if (heads.needsPublish || mergeRes.remoteNeedsUpdate) anyRemoteMissingOurData = true
+            lastMergedSemanticSig = FamilySyncMerger.semanticSignature(mergeRes.merged)
+        }
+    } finally {
+        stagingRoots.forEach { it.deleteRecursively() }
     }
 
     // 3. 按需增量下载本机仍缺失的照片、短视频与成员头像（仅拉缺失项，每个文件一生只下 1 次）
@@ -727,6 +723,11 @@ internal suspend fun WebDavSyncManager.syncS3Split(
     val allFinalMedia = backupManager.existingReferencedPhotos(finalLocal) +
         backupManager.existingReferencedVideos(finalLocal) +
         backupManager.existingReferencedAvatars(finalLocal)
+    val healPaths = mediaToHeal(heads.omittedMedia, allFinalMedia)
+    if (healPaths.isNotEmpty()) {
+        configStore.unmarkPhotosUploaded(token, healPaths)
+        anyRemoteMissingOurData = true
+    }
     val hasUnuploadedAfterMerge = if (!configStore.shouldForceReuploadPhotos() && configStore.isPhotosSeededFromRemote()) {
         (allFinalMedia - configStore.uploadedPhotos()).isNotEmpty()
     } else {
@@ -741,34 +742,44 @@ internal suspend fun WebDavSyncManager.syncS3Split(
         hasUnuploadedAfterMerge
 
     var publishedResult: SplitPublishResult? = null
-    if (needsPublishOwnHead) {
+    // 自己的清单不可读时不覆盖它。其他设备失败时仍允许上传本机新记录。
+    val ownReadable = !incompleteHeads || if (hasOwnV2Head) {
+        ownResolvedKey != null || ownHeadV2Key in acknowledgedEtags
+    } else v2HeadList.complete
+    if (needsPublishOwnHead && ownReadable) {
         ensureTokenCurrent(token)
         val ownFetchedSnap = fetchedV2Heads.firstOrNull { it.second.headRelKey == ownHeadV2Key }?.second
-        val prevOwnState = ownFetchedSnap?.meta?.stateFile?.takeIf { it.isNotBlank() }
+        val prevOwnState = ownResolvedKey ?: ownFetchedSnap?.meta?.stateFile?.takeIf { it.isNotBlank() }
             ?: configStore.lastOwnStateFile().takeIf { it.isNotBlank() }
         val obsoleteOwnState = ownFetchedSnap?.meta?.previousStateFile?.takeIf { it.isNotBlank() }
             ?: configStore.lastOwnPreviousStateFile().takeIf { it.isNotBlank() }
 
-        val pub = publishS3SplitHead(
-            endpoint = endpoint,
-            cfg = cfg,
-            token = token,
-            payload = finalLocal,
-            previousOwnStateFile = prevOwnState,
-            obsoleteOwnStateFile = obsoleteOwnState,
-        )
-        publishedResult = pub
-        if (pub.headEtag.isNotBlank()) {
-            acknowledgedEtags[pub.headRelKey] = pub.headEtag
-        } else {
-            acknowledgedEtags.remove(pub.headRelKey)
+        val publishPayload = heads.forPublication(finalLocal, incompleteHeads)
+        val alreadyPublished = incompleteHeads && ownSignature != null && !hasUnuploadedAfterMerge &&
+            healPaths.isEmpty() && ownSignature == FamilySyncMerger.semanticSignature(publishPayload)
+        if (!alreadyPublished) {
+            val pub = publishS3SplitHead(
+                endpoint = endpoint,
+                cfg = cfg,
+                token = token,
+                payload = publishPayload,
+                previousOwnStateFile = prevOwnState,
+                obsoleteOwnStateFile = obsoleteOwnState,
+            )
+            publishedResult = pub
+            if (pub.headEtag.isNotBlank()) {
+                acknowledgedEtags[pub.headRelKey] = pub.headEtag
+            } else {
+                acknowledgedEtags.remove(pub.headRelKey)
+            }
         }
     }
 
     // 4. 仅在确认恢复成功且新版 split head 已安全落云端后，清理本设备遗留旧全量 ZIP
     val splitHeadCommitted = publishedResult != null || hasOwnV2Head
+    val isPartialRead = incompleteHeads || failedPhotoDownloads > 0
     var otherLegacyHeadsExist = false
-    if (needsLegacyCheck) {
+    if (needsLegacyCheck && !isPartialRead) {
         val ownLegacyKey = "${WebDavSyncManager.LEGACY_HEADS_PREFIX}/$myDeviceId.json"
         val otherLegacyHeads = legacyHeads.filter { it.headRelKey != ownLegacyKey && it.headRelKey != WebDavSyncManager.META_FILE }
         otherLegacyHeadsExist = otherLegacyHeads.isNotEmpty()
@@ -803,10 +814,8 @@ internal suspend fun WebDavSyncManager.syncS3Split(
     // 5. 按天保守回收云端已无任何保留快照引用的已删照片（带 24h 安全期），防止存储长期计费
     if (needsDailyPhotoGc &&
         splitHeadCommitted &&
-        unreadableV2Heads == 0 &&
-        unreadableLegacyHeads == 0 &&
-        !otherLegacyHeadsExist &&
-        failedPhotoDownloads == 0
+        !isPartialRead &&
+        !otherLegacyHeadsExist
     ) {
         runCatching {
             val gcCompleted = reclaimOrphanedCloudPhotosS3(endpoint, cfg, token, finalLocal)
@@ -818,11 +827,12 @@ internal suspend fun WebDavSyncManager.syncS3Split(
     }
 
     val now = System.currentTimeMillis()
-    val isPartialRead = unreadableV2Heads > 0 || unreadableLegacyHeads > 0 || usedFallbackState || failedPhotoDownloads > 0
     val latestRev = publishedResult?.stateFile
         ?: fetchedV2Heads.map { it.second }.maxByOrNull { it.meta.updatedAt }?.meta?.revisionKey
         ?: configStore.lastSyncedRemoteZip()
     if (!isPartialRead) {
+        ensureTokenCurrent(token)
+        backupManager.finishMediaDeletes(cleanupTarget)
         configStore.saveKnownHeadEtags(token, acknowledgedEtags)
         configStore.recordSyncedState(
             expectedToken = token,

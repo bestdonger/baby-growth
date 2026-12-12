@@ -1021,6 +1021,10 @@ fun CareScreen(
                         return@launch
                     }
                     isSaving = false
+                    if (savedId == BabyRepository.SAVE_CARE_CONFLICT) {
+                        saveErrorText = "该记录已被修改，请重新打开核对后再保存"
+                        return@launch
+                    }
                     sheetKind = null
                     editingLogId = null
                     editingLog = null
@@ -1071,7 +1075,7 @@ fun CareScreen(
                     editingLogId = null
                     editingLog = null
                     when {
-                        savedId == BabyRepository.SAVE_CARE_SOLID_CONFLICT -> {
+                        savedId == BabyRepository.SAVE_CARE_CONFLICT -> {
                             snackbarHostState.showSnackbar("该辅食记录刚被家人同步更新，请重新打开查看后再修改")
                         }
                         savedId <= 0L -> {
@@ -1220,6 +1224,13 @@ private fun CareLogCard(
     }
 }
 
+internal fun sleepDurationMillis(originalMillis: Long?, minutes: Long?): Long? {
+    if (minutes == null) return originalMillis
+    // 分钟输入框只展示整分钟，未改时长时保留计时器记录的秒和毫秒。
+    if (originalMillis != null && minutes == (originalMillis / 60_000L).coerceAtLeast(1L)) return originalMillis
+    return minutes * 60_000L
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun CareAddSheet(
@@ -1307,6 +1318,7 @@ internal fun CareAddSheet(
     val originalBaseUpdatedAt = rememberSaveable(draftKey) {
         mutableStateOf<Long?>(editing?.updatedAt)
     }.value
+    fun saveEdit(log: CareLog) = onSave(log.copy(updatedAt = originalBaseUpdatedAt ?: log.updatedAt))
     val originalNote = rememberSaveable(draftKey) {
         editing?.note ?: ""
     }
@@ -1377,8 +1389,7 @@ internal fun CareAddSheet(
     val durationOutOfRange = durationMin.isNotBlank() && (rawMins == null || rawMins !in 1L..maxSleepMinutes)
     val mins = rawMins?.takeIf { it in 1L..maxSleepMinutes }
     val plannedSleepEndMillis = if (activeKind == CareKind.SLEEP && (editing == null || editing.end != null)) {
-        val durationMs = mins?.times(60_000L)
-            ?: editing?.end?.let { (it - editing.start).coerceAtLeast(60_000L) }
+        val durationMs = sleepDurationMillis(editing?.end?.let { it - editing.start }, mins)
         if (durationMs != null && (recordTimeModified || editing != null)) {
             selectedRecordMillis + durationMs
         } else {
@@ -1489,7 +1500,7 @@ internal fun CareAddSheet(
                             val targetMillis = resolveRecordSaveMillis(useLiveNowIfSelected = true)
                             if (CareTimeHelper.isFutureTime(targetMillis, System.currentTimeMillis())) return@Button
                             if (editing != null) {
-                                onSave(editing.copy(side = side, start = targetMillis, end = targetMillis, note = note.trim()))
+                                saveEdit(editing.copy(side = side, start = targetMillis, end = targetMillis, note = note.trim()))
                             } else {
                                 onSave(
                                     CareLog(
@@ -1611,7 +1622,7 @@ internal fun CareAddSheet(
                             val targetMillis = resolveRecordSaveMillis(useLiveNowIfSelected = true)
                             if (CareTimeHelper.isFutureTime(targetMillis, System.currentTimeMillis())) return@Button
                             if (editing != null) {
-                                onSave(
+                                saveEdit(
                                     editing.copy(
                                         kind = CareKind.FORMULA,
                                         start = targetMillis,
@@ -1810,13 +1821,11 @@ internal fun CareAddSheet(
                                 val updatedEnd = if (editing.end == null) {
                                     null
                                 } else {
-                                    val prevDurationMs = (editing.end - editing.start).coerceAtLeast(60_000L)
-                                    val durationMs = mins?.times(60_000L) ?: prevDurationMs
-                                    val candidateEnd = newStart + durationMs
+                                    val candidateEnd = plannedSleepEndMillis ?: return@Button
                                     if (CareTimeHelper.isFutureTime(candidateEnd, now)) return@Button
                                     candidateEnd
                                 }
-                                onSave(editing.copy(start = newStart, end = updatedEnd, note = note.trim()))
+                                saveEdit(editing.copy(start = newStart, end = updatedEnd, note = note.trim()))
                             },
                             enabled = sleepTimeError == null && !isSaving,
                             modifier = Modifier.fillMaxWidth().height(48.dp),
@@ -1919,7 +1928,7 @@ internal fun CareAddSheet(
                             val targetMillis = resolveRecordSaveMillis(useLiveNowIfSelected = true)
                             if (CareTimeHelper.isFutureTime(targetMillis, System.currentTimeMillis())) return@Button
                             if (editing != null) {
-                                onSave(editing.copy(start = targetMillis, end = targetMillis, diaper = diaperType, note = note.trim()))
+                                saveEdit(editing.copy(start = targetMillis, end = targetMillis, diaper = diaperType, note = note.trim()))
                             } else {
                                 onSave(CareLog(childId = childId, kind = CareKind.DIAPER, start = targetMillis, end = targetMillis, diaper = diaperType, note = note.trim()))
                             }

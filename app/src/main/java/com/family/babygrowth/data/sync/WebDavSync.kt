@@ -50,6 +50,7 @@ import kotlinx.serialization.json.Json
 import okhttp3.Call
 import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaType
+import com.family.babygrowth.data.AndroidDns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
@@ -143,6 +144,30 @@ internal sealed interface V51HeadsListing {
         }
     }
     data object Failed : V51HeadsListing
+}
+
+internal fun mediaToHeal(omitted: Collection<String>, localMedia: Set<String>): Set<String> =
+    if (omitted.isEmpty()) emptySet() else omitted.intersect(localMedia)
+
+// 缓存是整份 SharedPreferences 集合，按批写入，暂停或失败也保留此前成功的文件。
+internal inline fun transferMedia(
+    paths: Collection<String>,
+    markUploaded: (List<String>) -> Unit,
+    transfer: (String) -> Boolean,
+) {
+    val pending = ArrayList<String>(64)
+    try {
+        for (path in paths) {
+            if (!transfer(path)) continue
+            pending.add(path)
+            if (pending.size == 64) {
+                markUploaded(pending)
+                pending.clear()
+            }
+        }
+    } finally {
+        if (pending.isNotEmpty()) markUploaded(pending)
+    }
 }
 
 class WebDavSyncManager(
@@ -485,6 +510,7 @@ class WebDavSyncManager(
 
     // 禁用自动跟随重定向，改由 executeSafe 逐跳校验 HTTPS / 局域网安全策略
     private val client = OkHttpClient.Builder()
+        .dns(AndroidDns())
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
@@ -642,12 +668,11 @@ class WebDavSyncManager(
     ): Pair<Int, Int> {
         var downloaded = 0
         var failed = 0
-        for (relPath in missingPaths.distinct()) {
-            if (!PhotoStore.isValidMediaPath(relPath)) continue
-            val localFile = backupManager.photoFileOrNull(relPath) ?: continue
+        transferMedia(missingPaths.distinct(), { configStore.markPhotosUploaded(token, it) }) { relPath ->
+            if (!PhotoStore.isValidMediaPath(relPath)) return@transferMedia false
+            val localFile = backupManager.photoFileOrNull(relPath) ?: return@transferMedia false
             if (localFile.exists() && localFile.isFile && localFile.length() > 0L) {
-                configStore.markPhotosUploaded(token, listOf(relPath))
-                continue
+                return@transferMedia true
             }
             val req = when (cfg.provider) {
                 SyncProvider.WEBDAV -> Request.Builder()
@@ -707,12 +732,8 @@ class WebDavSyncManager(
                 tmpFile.delete()
             }.getOrDefault(false)
 
-            if (ok) {
-                downloaded++
-                configStore.markPhotosUploaded(token, listOf(relPath))
-            } else {
-                failed++
-            }
+            if (ok) downloaded++ else failed++
+            ok
         }
         return downloaded to failed
     }

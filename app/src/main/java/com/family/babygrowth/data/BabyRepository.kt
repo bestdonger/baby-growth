@@ -38,7 +38,25 @@ sealed interface CheckupGrowthLinkMode {
     data class UpdateExisting(
         val targetGrowthSyncId: String,
         val overwriteNonNull: Boolean = true,
-    ) : CheckupGrowthLinkMode
+        val original: GrowthRecord? = null,
+    ) : CheckupGrowthLinkMode {
+        internal fun merge(stored: GrowthRecord, weight: Double?, height: Double?, head: Double?): GrowthRecord? {
+            // 只提交相对打开编辑页时发生变化的测量值。双方改了同一项且结果不同则拒绝保存。
+            fun conflicts(before: Double?, current: Double?, input: Double?) =
+                original != null && input != null && input != before && current != before && current != input
+            if (conflicts(original?.weightKg, stored.weightKg, weight) ||
+                conflicts(original?.heightCm, stored.heightCm, height) ||
+                conflicts(original?.headCm, stored.headCm, head)
+            ) return null
+            fun value(before: Double?, current: Double?, input: Double?) =
+                if (input == null || input == before || (!overwriteNonNull && current != null)) current else input
+            return stored.copy(
+                weightKg = value(original?.weightKg, stored.weightKg, weight),
+                heightCm = value(original?.heightCm, stored.heightCm, height),
+                headCm = value(original?.headCm, stored.headCm, head),
+            )
+        }
+    }
 }
 
 class BabyRepository(
@@ -100,12 +118,17 @@ class BabyRepository(
         val id = db.withTransaction {
             val existing = if (!isNew) dao.childById(child.id) else null
             val targetSyncId = child.syncId.ifBlank { existing?.syncId ?: "" }
-            if (!isNew && (existing == null || (targetSyncId.isNotBlank() && dao.tombstone(SyncTombstone.CHILD, targetSyncId) != null))) {
+            val deletedAt = if (targetSyncId.isNotBlank()) dao.tombstone(SyncTombstone.CHILD, targetSyncId)?.deletedAt else null
+            if (!isNew && (existing == null || existing.syncId != targetSyncId || (deletedAt ?: -1L) > existing.updatedAt)) {
                 return@withTransaction -1L
             }
             val stamped = child.copy(
+                avatarPath = if (existing != null) existing.avatarPath else child.avatarPath,
+                avatarUpdatedAt = existing?.avatarTime()?.takeIf { it >= 0L },
+                avatarTimeEstimated = existing != null && existing.avatarPath != null &&
+                    (existing.avatarTimeEstimated || existing.avatarUpdatedAt == null),
                 syncId = newSyncId(targetSyncId),
-                updatedAt = now,
+                updatedAt = maxOf(now, (existing?.updatedAt ?: 0L) + 1L),
             )
             val savedId = dao.upsertChild(stamped).let { if (it == -1L) stamped.id else it }
             dao.clearTombstone(SyncTombstone.CHILD, stamped.syncId)
@@ -133,10 +156,14 @@ class BabyRepository(
     suspend fun updateChildAvatar(child: Child, newAvatarPath: String?): Boolean {
         val oldPath = db.withTransaction {
             val latest = dao.childById(child.id) ?: return@withTransaction null
+            if (latest.syncId != child.syncId) return@withTransaction null
+            val changedAt = maxOf(System.currentTimeMillis(), latest.updatedAt + 1L, latest.avatarTime() + 1L)
             val stamped = latest.copy(
                 avatarPath = newAvatarPath,
+                avatarUpdatedAt = changedAt,
+                avatarTimeEstimated = false,
                 syncId = newSyncId(latest.syncId),
-                updatedAt = System.currentTimeMillis(),
+                updatedAt = changedAt,
             )
             dao.upsertChild(stamped)
             latest.avatarPath ?: ""
@@ -679,10 +706,11 @@ class BabyRepository(
     }
 
     suspend fun saveDiary(
+        base: DiaryEntry?,
         entry: DiaryEntry,
         photoPaths: List<String>,
         addedPhotoPaths: List<String> = emptyList(),
-        removedPhotoPaths: Set<String> = emptySet(),
+        removedPhotos: Set<Photo> = emptySet(),
         addedVideos: List<DiaryVideo> = emptyList(),
         removedVideoSyncIds: Set<String> = emptySet(),
         overrideAuthorMemberSyncId: String? = null,
@@ -738,7 +766,11 @@ class BabyRepository(
                 createdAtExplicitlyChanged = createdAtExplicitlyChanged,
                 now = now,
             )
-            val stamped = entry.copy(
+            val merged = if (existing == null) entry else {
+                if (base == null || base.id != entry.id) return@withTransaction false
+                mergeDiaryText(base, entry, existing) ?: return@withTransaction false
+            }
+            val stamped = merged.copy(
                 time = resolvedCreatedAt,
                 createdAt = resolvedCreatedAt,
                 createdAtUpdatedAt = resolvedCreatedAtUpdatedAt,
@@ -748,26 +780,32 @@ class BabyRepository(
                 authorLabelSnapshot = authorLabel,
                 authorUpdatedAt = authorUpdatedAt,
             )
-            val oldPhotos = if (stamped.id != 0L) dao.photosOf(Photo.DIARY, stamped.id) else emptyList()
-            val finalPhotoPaths = if (isEdit) {
-                mergeEditedPhotoPaths(
-                    currentDbPaths = oldPhotos.map { it.path },
-                    addedPhotoPaths = addedPhotoPaths,
-                    removedPhotoPaths = removedPhotoPaths,
-                )
-            } else {
-                photoPaths.filter { it.isNotBlank() }.distinct()
+            val photosChanged = !isEdit || addedPhotoPaths.isNotEmpty() || removedPhotos.isNotEmpty()
+            val oldPhotos = if (isEdit && (photosChanged || !hasDiaryText(stamped))) {
+                dao.photosOf(Photo.DIARY, stamped.id)
+            } else emptyList()
+            val retained = retainDiaryPhotos(oldPhotos, removedPhotos) ?: return@withTransaction false
+            val finalPhotoPaths = when {
+                !isEdit -> photoPaths.filter { it.isNotBlank() }.distinct()
+                !photosChanged -> oldPhotos.map { it.path }
+                else -> mergeEditedPhotoPaths(retained.map { it.path }, addedPhotoPaths, emptySet())
             }
+            if (!hasDiaryText(stamped) && finalPhotoPaths.isEmpty() &&
+                addedVideos.none { it.syncId !in removedVideoSyncIds } &&
+                dao.diaryVideosByDiarySyncIdNow(stamped.syncId).none { it.syncId !in removedVideoSyncIds }
+            ) return@withTransaction false
             val id = dao.upsertDiary(stamped).let { if (it == -1L) stamped.id else it }
             dao.clearTombstone(SyncTombstone.DIARY, stamped.syncId)
-            dao.deletePhotosOf(Photo.DIARY, id)
-            if (finalPhotoPaths.isNotEmpty()) {
-                dao.insertPhotos(diaryPhotos(id, finalPhotoPaths, oldPhotos, captureByPath))
-            }
-
             val removedMediaCandidates = mutableListOf<String>()
-            val keepPhotos = finalPhotoPaths.toSet()
-            oldPhotos.map { it.path }.distinct().filterTo(removedMediaCandidates) { it !in keepPhotos }
+            if (photosChanged) {
+                dao.deletePhotosOf(Photo.DIARY, id)
+                if (finalPhotoPaths.isNotEmpty()) {
+                    dao.insertPhotos(diaryPhotos(id, finalPhotoPaths, retained, captureByPath))
+                }
+
+                val keepPhotos = finalPhotoPaths.toSet()
+                oldPhotos.map { it.path }.distinct().filterTo(removedMediaCandidates) { it !in keepPhotos }
+            }
 
             // 仅按显式增量（新增/移除）更新视频附件，避免编辑文字期间并发同步合入的视频被旧快照误删或已删视频被复活
             if (removedVideoSyncIds.isNotEmpty() || addedVideos.isNotEmpty()) {
@@ -967,16 +1005,8 @@ class BabyRepository(
             if (isEdit && (existing == null || (careTomb != null && careTomb.deletedAt >= existingEffectiveTs))) {
                 return@withTransaction -1L
             }
-            // 若用户编辑了基础字段（时间/备注），且并发同步已更新数据库基础版本，拒绝静默覆盖
-            if (
-                isEdit &&
-                existing != null &&
-                baseFieldsEdited &&
-                expectedBaseUpdatedAt != null &&
-                existing.updatedAt > expectedBaseUpdatedAt &&
-                (existing.note != log.note || existing.start != log.start || existing.end != log.end)
-            ) {
-                return@withTransaction SAVE_CARE_SOLID_CONFLICT
+            if (existing != null && careEditConflicts(existing, log, baseFieldsEdited, expectedBaseUpdatedAt)) {
+                return@withTransaction SAVE_CARE_CONFLICT
             }
             val normalizedSolidDetails = if (log.kind == CareKind.SOLID) {
                 val incoming = log.solidDetails
@@ -988,7 +1018,7 @@ class BabyRepository(
                     if (isEdit && expectedSolidRevisedAt != null) {
                         val storedRev = prev?.revisedAt ?: NO_SOLID_REVISION
                         if (storedRev != expectedSolidRevisedAt && !SolidFoodCodec.contentEquals(incoming, prev)) {
-                            return@withTransaction SAVE_CARE_SOLID_CONFLICT
+                            return@withTransaction SAVE_CARE_CONFLICT
                         }
                     }
                     when {
@@ -1101,6 +1131,7 @@ class BabyRepository(
         heightCm: Double?,
         headCm: Double?,
         growthLinkMode: CheckupGrowthLinkMode,
+        originalPhotoPaths: List<String>? = null,
     ): Boolean {
         val now = System.currentTimeMillis()
         val isEdit = record.id != 0L
@@ -1113,9 +1144,10 @@ class BabyRepository(
             val existing = if (isEdit) dao.medicalById(record.id) else null
             val targetSyncId = record.syncId.ifBlank { existing?.syncId ?: "" }
             val medicalTomb = if (targetSyncId.isNotBlank()) dao.tombstone(SyncTombstone.MEDICAL, targetSyncId) else null
-            if (isEdit && (existing == null || existing.childId != record.childId || medicalTomb != null)) {
-                return@withTransaction false
-            }
+            if (isEdit && (existing == null || medicalTomb != null)) return@withTransaction false
+            val oldPhotos = if (isEdit) dao.photosOf(Photo.MEDICAL, record.id) else emptyList()
+            val writeTime = checkupWriteTime(record, existing, oldPhotos, originalPhotoPaths, now)
+                ?: return@withTransaction false
 
             var resolvedGrowthSyncId: String? = if (record.kind == MedicalRecord.CHECKUP) {
                 record.linkedGrowthSyncId
@@ -1153,25 +1185,16 @@ class BabyRepository(
                             dao.tombstone(SyncTombstone.GROWTH, existingGrowth.syncId) == null &&
                             (existingGrowth.day == record.day || isOwnExistingLinkWithDateEdit)
                         if (targetStillValidOnDay) {
-                            val mergedW = if (growthLinkMode.overwriteNonNull) (safeW ?: existingGrowth.weightKg) else (existingGrowth.weightKg ?: safeW)
-                            val mergedH = if (growthLinkMode.overwriteNonNull) (safeH ?: existingGrowth.heightCm) else (existingGrowth.heightCm ?: safeH)
-                            val mergedHc = if (growthLinkMode.overwriteNonNull) (safeHc ?: existingGrowth.headCm) else (existingGrowth.headCm ?: safeHc)
-                            val changed = mergedW != existingGrowth.weightKg ||
-                                mergedH != existingGrowth.heightCm ||
-                                mergedHc != existingGrowth.headCm ||
-                                existingGrowth.day != record.day
-                            if (changed) {
-                                val updatedGrowth = existingGrowth.copy(
-                                    day = record.day,
-                                    weightKg = mergedW,
-                                    heightCm = mergedH,
-                                    headCm = mergedHc,
-                                    updatedAt = maxOf(now, existingGrowth.updatedAt + 1L),
+                            val merged = growthLinkMode.merge(existingGrowth, safeW, safeH, safeHc)
+                                ?: return@withTransaction false
+                            if (merged != existingGrowth || existingGrowth.day != record.day) {
+                                dao.upsertGrowth(
+                                    merged.copy(day = record.day, updatedAt = maxOf(now, existingGrowth.updatedAt + 1L))
                                 )
-                                dao.upsertGrowth(updatedGrowth)
                             }
                             resolvedGrowthSyncId = existingGrowth.syncId
                         } else {
+                            if (growthLinkMode.original != null) return@withTransaction false
                             // 原关联生长记录已被删除，按不复活墓碑原则新建一条并重新关联
                             val gSyncId = UUID.randomUUID().toString()
                             dao.upsertGrowth(
@@ -1227,12 +1250,11 @@ class BabyRepository(
                 illnessDetails = normalizedIllness,
                 linkedGrowthSyncId = resolvedGrowthSyncId,
                 syncId = newSyncId(targetSyncId),
-                updatedAt = now,
+                updatedAt = writeTime,
                 recordedBySyncId = recSid,
                 recordedBySnapshot = recLabel,
                 recordedByUpdatedAt = recUpdatedAt,
             )
-            val oldPhotos = if (stamped.id != 0L) dao.photosOf(Photo.MEDICAL, stamped.id) else emptyList()
             val id = dao.upsertMedical(stamped).let { if (it == -1L) stamped.id else it }
             dao.clearTombstone(SyncTombstone.MEDICAL, stamped.syncId)
             dao.deletePhotosOf(Photo.MEDICAL, id)
@@ -1592,7 +1614,50 @@ class BabyRepository(
         activeChild.flatMapLatest { child -> if (child == null) flowOf(empty) else block(child) }
 
     companion object {
-        const val SAVE_CARE_SOLID_CONFLICT: Long = -2L
+        internal fun careEditConflicts(
+            stored: CareLog,
+            draft: CareLog,
+            baseFieldsEdited: Boolean,
+            expectedBaseUpdatedAt: Long?,
+        ): Boolean =
+            stored.childId != draft.childId || stored.syncId != draft.syncId ||
+                (baseFieldsEdited && stored.updatedAt != (expectedBaseUpdatedAt ?: draft.updatedAt))
+
+        // 病历与照片分别订阅，可能短暂来自不同版本，保存前同时核对。
+        internal fun checkupWriteTime(
+            draft: MedicalRecord,
+            stored: MedicalRecord?,
+            storedPhotos: List<Photo>,
+            originalPhotoPaths: List<String>?,
+            now: Long,
+        ): Long? {
+            if (draft.id == 0L) return now
+            if (stored == null || stored.childId != draft.childId || stored.syncId != draft.syncId ||
+                stored.updatedAt != draft.updatedAt ||
+                (originalPhotoPaths != null && storedPhotos.map { it.path } != originalPhotoPaths)
+            ) return null
+            return maxOf(now, stored.updatedAt + 1L)
+        }
+
+        internal fun hasDiaryText(entry: DiaryEntry) =
+            entry.title.isNotBlank() || entry.content.isNotBlank() || !entry.milestone.isNullOrBlank()
+
+        internal fun mergeDiaryText(base: DiaryEntry, draft: DiaryEntry, current: DiaryEntry): DiaryEntry? {
+            // 编辑器会 trim，未改字段保留数据库原文，同字段冲突则保留草稿。
+            fun merge(old: String, edited: String, latest: String): String? = when {
+                edited.trim() == old.trim() -> latest
+                latest.trim() == old.trim() || latest.trim() == edited.trim() -> edited
+                else -> null
+            }
+            return draft.copy(
+                title = merge(base.title, draft.title, current.title) ?: return null,
+                content = merge(base.content, draft.content, current.content) ?: return null,
+                milestone = (merge(base.milestone.orEmpty(), draft.milestone.orEmpty(), current.milestone.orEmpty())
+                    ?: return null).ifEmpty { null },
+            )
+        }
+
+        const val SAVE_CARE_CONFLICT: Long = -2L
         const val NO_SOLID_REVISION: Long = -1L
         const val SAVE_OK: Int = 1
         const val SAVE_DELETED: Int = 0
@@ -1600,25 +1665,25 @@ class BabyRepository(
         const val SAVE_CONFLICT: Int = -2
         const val SAVE_FUTURE_TIME: Int = -3
 
-        /**
-         * 严格按增量意图合并日记编辑态照片：
-         * - 以事务内数据库最新照片列表为基底（避免编辑文字期间复活其他设备已删除的照片，也完整保留并发同步合入的新照片）；
-         * - 移除本次编辑中用户显式删除的 removedPhotoPaths；
-         * - 追加本次编辑中用户新导入的 addedPhotoPaths。
-         */
+        internal fun retainDiaryPhotos(current: List<Photo>, removed: Set<Photo>): List<Photo>? {
+            if (removed.isEmpty()) return current
+            // 同一路径可能有多个历史引用。同步后无法确认原行时拒绝误删。
+            val keys = removed.map { it.id to it.path }.toSet()
+            val retained = current.filterNot { (it.id to it.path) in keys }
+            if (removed.any { old -> current.none { it.id == old.id && it.path == old.path } &&
+                    retained.any { it.path == old.path } }) return null
+            return retained
+        }
+
         fun mergeEditedPhotoPaths(
             currentDbPaths: List<String>,
             addedPhotoPaths: List<String>,
             removedPhotoPaths: Set<String>,
         ): List<String> {
-            val result = LinkedHashSet<String>()
-            for (p in currentDbPaths) {
-                if (p.isNotBlank() && p !in removedPhotoPaths) result.add(p)
-            }
-            for (p in addedPhotoPaths) {
-                if (p.isNotBlank() && p !in removedPhotoPaths) result.add(p)
-            }
-            return result.toList()
+            val result = currentDbPaths.filterTo(mutableListOf()) { it.isNotBlank() && it !in removedPhotoPaths }
+            val seen = result.toMutableSet()
+            addedPhotoPaths.filterTo(result) { it.isNotBlank() && it !in removedPhotoPaths && seen.add(it) }
+            return result
         }
 
         /**

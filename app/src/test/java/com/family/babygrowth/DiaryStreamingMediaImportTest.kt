@@ -6,6 +6,15 @@ import com.family.babygrowth.data.PhotoStore
 import com.family.babygrowth.data.UsedMediaMatcher
 import com.family.babygrowth.data.sync.WebDavSyncManager
 import com.family.babygrowth.ui.diary.DiaryMediaImportHelper
+import com.family.babygrowth.ui.diary.DiaryImportDeduper
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -16,6 +25,146 @@ import org.junit.Test
  * 流式并发媒体导入、自动保存状态机与 HEIC 同步 MIME 纯 JVM 单测。
  */
 class DiaryStreamingMediaImportTest {
+
+    @Test
+    fun failedBackfillRetriesOnlyOnNextPickAndRemainsAvailableForSave() = runBlocking {
+        val pending = mutableMapOf("photo" to "snapshot")
+        val drafts = mutableMapOf("photo" to MediaSourceMeta())
+        var reads = 0
+        suspend fun pickBatch() {
+            val failed = mutableSetOf<String>()
+            repeat(20) {
+                DiaryMediaImportHelper.backfillDrafts(MediaSourceMeta.KIND_IMAGE, pending, drafts, failed) {
+                    if (++reads == 1) null else "a".repeat(64)
+                }
+            }
+        }
+        pickBatch()
+        assertEquals(1, reads)
+        assertEquals("snapshot", pending["photo"])
+        assertNull(drafts.getValue("photo").verifiedContentKey())
+        pickBatch()
+        assertEquals(2, reads)
+        assertTrue(pending.isEmpty())
+        assertEquals("a".repeat(64), drafts.getValue("photo").contentSha256)
+    }
+
+    @Test(timeout = 5000)
+    fun overlappingPickerBatchesReadEachSourceOnceAndKeepOneCopy() = runBlocking {
+        val deduper = DiaryImportDeduper()
+        val committed = mutableListOf<MediaSourceMeta>()
+        val reads = IntArray(20)
+        val ready = CompletableDeferred<Unit>()
+        val tasks = reads.indices.map { index ->
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    val meta = deduper.resolve(
+                        fastRow = null,
+                        crossPicker = true,
+                        readHashedMeta = {
+                            reads[index]++
+                            ready.await()
+                            MediaSourceMeta(contentSha256 = (index % 19).toString().padStart(64, '0'))
+                        },
+                        backfillDrafts = {},
+                        alreadyUsed = { it in committed },
+                    ) ?: return@launch
+                    yield()
+                    committed.add(meta)
+                } finally {
+                    deduper.release(coroutineContext.job)
+                }
+            }
+        }
+        ready.complete(Unit)
+        tasks.joinAll()
+        assertEquals(List(20) { 1 }, reads.toList())
+        assertEquals(19, committed.size)
+        assertEquals(19, committed.distinct().size)
+        assertFalse(deduper.hasReservations)
+    }
+
+    @Test(timeout = 5000)
+    fun cancellingContentOwnerLetsAnotherPickerFinishWithoutReadingAgain() = runBlocking {
+        val deduper = DiaryImportDeduper()
+        val committed = mutableListOf<Boolean>()
+        var reads = 0
+        val blocked = CompletableDeferred<Unit>()
+        fun pick(system: Boolean) = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                deduper.resolve(
+                    fastRow = null,
+                    crossPicker = system,
+                    readHashedMeta = { reads++; MediaSourceMeta(contentSha256 = "a".repeat(64)) },
+                    backfillDrafts = {},
+                    alreadyUsed = { committed.isNotEmpty() },
+                ) ?: return@launch
+                if (system) blocked.await()
+                committed.add(system)
+            } finally {
+                deduper.release(coroutineContext.job)
+            }
+        }
+        val first = pick(true)
+        val second = pick(false)
+        assertTrue(second.isActive)
+        first.cancelAndJoin()
+        second.join()
+        assertEquals(listOf(false), committed)
+        assertEquals(2, reads)
+        assertFalse(deduper.hasReservations)
+    }
+
+    @Test(timeout = 5000)
+    fun systemPicksWaitForEarlierRowAndShareOneDraftBackfill() = runBlocking {
+        val deduper = DiaryImportDeduper()
+        val row = MediaSourceMeta(mediaRowId = 42)
+        val original = MediaSourceMeta(contentSha256 = "b".repeat(64))
+        val finish = CompletableDeferred<Unit>()
+        var pending = false
+        var reads = 0
+        val committed = mutableListOf<MediaSourceMeta>()
+        val fast = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                assertEquals(row, deduper.resolve(row, false, { error("不要预读") }, {}, { false }))
+                finish.await()
+                pending = true
+            } finally {
+                deduper.release(coroutineContext.job)
+            }
+        }
+        val picks = listOf(original, original.copy(mediaKind = MediaSourceMeta.KIND_VIDEO), original).map { item ->
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    val result = deduper.resolve(null, true, { item }, { kind ->
+                        if (kind == row.mediaKind && pending) {
+                            reads++
+                            yield()
+                            committed.add(original)
+                            pending = false
+                        }
+                    }, { it in committed })
+                    if (result != null) committed.add(result)
+                } finally {
+                    deduper.release(coroutineContext.job)
+                }
+            }
+        }
+        assertTrue(picks[1].isCompleted)
+        assertTrue(picks.first().isActive)
+        finish.complete(Unit)
+        fast.join()
+        picks.joinAll()
+        assertEquals(1, reads)
+        assertEquals(listOf(MediaSourceMeta.KIND_VIDEO, MediaSourceMeta.KIND_IMAGE), committed.map { it.mediaKind })
+    }
+
+    @Test
+    fun editorGridCountsPendingAndCommittedMediaTogether() {
+        for ((count, columns) in listOf(0 to 0, 1 to 1, 2 to 2, 3 to 3, 9 to 3, 10 to 4, 20 to 4, 21 to 4)) {
+            assertEquals("media count $count", columns, DiaryMediaImportHelper.editorColumns(count))
+        }
+    }
 
     @Test
     fun formatImportingStatus_coversPhotosVideosMixedAndProgress() {

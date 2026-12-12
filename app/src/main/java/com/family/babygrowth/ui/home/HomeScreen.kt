@@ -86,6 +86,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import coil3.compose.AsyncImage
 import com.family.babygrowth.AppContainer
+import com.family.babygrowth.data.BabyRepository
 import com.family.babygrowth.data.CareKind
 import com.family.babygrowth.data.CareQuickHelper
 import com.family.babygrowth.data.CareTimeHelper
@@ -1352,6 +1353,10 @@ fun HomeScreen(
                     }
                     if (failedMsg != null) {
                         careSaveError = failedMsg
+                        return@launch
+                    }
+                    if (savedId == BabyRepository.SAVE_CARE_CONFLICT) {
+                        careSaveError = "该记录已被修改，请重新打开核对后再保存"
                         return@launch
                     }
                     if (log.id > 0L && savedId <= 0L) {

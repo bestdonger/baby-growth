@@ -1205,12 +1205,13 @@ fun DiaryScreen(
                 editing = null
                 prefillMilestone = ""
             },
-            onSave = { entry, paths, addedPhotoPaths, removedPhotoPaths, addedVideos, removedVideoSyncIds, overrideAuthorSyncId, authorChanged, createdAtChanged, captureByPath ->
+            onSave = { entry, paths, addedPhotoPaths, removedPhotos, addedVideos, removedVideoSyncIds, overrideAuthorSyncId, authorChanged, createdAtChanged, captureByPath ->
                 val ok = container.repo.saveDiary(
+                    base = editing?.first,
                     entry = entry,
                     photoPaths = paths,
                     addedPhotoPaths = addedPhotoPaths,
-                    removedPhotoPaths = removedPhotoPaths,
+                    removedPhotos = removedPhotos,
                     addedVideos = addedVideos,
                     removedVideoSyncIds = removedVideoSyncIds,
                     overrideAuthorMemberSyncId = overrideAuthorSyncId,
@@ -1227,7 +1228,7 @@ fun DiaryScreen(
                         .filter { it.syncId in removedVideoSyncIds }
                         .map { it.videoPath }
                         .toSet()
-                    optimisticSavedMediaPaths = (optimisticSavedMediaPaths - removedPhotoPaths - removedVideoPaths) + savedNow
+                    optimisticSavedMediaPaths = (optimisticSavedMediaPaths - removedPhotos.map { it.path }.toSet() - removedVideoPaths) + savedNow
                 }
                 ok
             },
