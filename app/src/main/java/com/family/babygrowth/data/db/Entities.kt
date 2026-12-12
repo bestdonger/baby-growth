@@ -1,11 +1,14 @@
 package com.family.babygrowth.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.family.babygrowth.data.IllnessDetails
 import com.family.babygrowth.data.SolidDetails
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
 // 约定：日期字段 *Day = LocalDate.toEpochDay()；时间字段 = epoch 毫秒。
@@ -179,6 +182,7 @@ data class ToothRecord(
     val updatedAt: Long = 0L,
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 @Entity(tableName = "photo", indices = [Index(value = ["ownerType", "ownerId"])])
 data class Photo(
@@ -187,6 +191,9 @@ data class Photo(
     val ownerId: Long,
     val path: String, // 相对 filesDir，如 "photos/xxx.jpg"
     val sort: Int = 0,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val capturedAt: Long? = null,
+    @ColumnInfo(defaultValue = "0")
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val captureSource: Int = 0, // 0 未知，1 系统相册，2 原始媒体
 ) {
     companion object {
         const val DIARY = "DIARY"
@@ -219,6 +226,7 @@ data class CheckupQuestionEntity(
 )
 
 /** 日记高清短视频附件（通过 diarySyncId 独立关联与合并，避免旧版 v4.9 同步覆盖日记时误删视频） */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 @Entity(
     tableName = "diary_video",
@@ -242,6 +250,9 @@ data class DiaryVideo(
     val mimeType: String = "video/mp4",
     val sort: Int = 0,
     val updatedAt: Long = 0L,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val capturedAt: Long? = null,
+    @ColumnInfo(defaultValue = "0")
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val captureSource: Int = 0, // 0 未知，1 系统相册，2 原始媒体
 )
 
 /** 家庭成员档案（全家庭多宝共享，核心角色采用确定性 syncId 防跨机重复；自定义头像存放在独立 avatars/ 目录防旧端 GC） */
