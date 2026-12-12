@@ -7,6 +7,7 @@ import androidx.room.withTransaction
 import com.family.babygrowth.data.AppPrefs
 import com.family.babygrowth.data.PhotoStore
 import com.family.babygrowth.data.db.AppDatabase
+import com.family.babygrowth.data.withCaptureFrom
 import com.family.babygrowth.data.db.CareLog
 import com.family.babygrowth.data.db.CheckupQuestionEntity
 import com.family.babygrowth.data.db.Child
@@ -85,7 +86,9 @@ data class BackupPayload(
             tombstones.any { it.entityType == SyncTombstone.DIARY_VIDEO }
 
     fun hasV51FamilyData(): Boolean =
-        familyMembers.isNotEmpty() ||
+        photos.any { it.ownerType == Photo.DIARY && it.capturedAt != null } ||
+            diaryVideos.any { it.capturedAt != null } ||
+            familyMembers.isNotEmpty() ||
             diaryComments.isNotEmpty() ||
             diary.any { it.authorUpdatedAt > 0L || !it.authorMemberSyncId.isNullOrBlank() || it.authorLabelSnapshot.isNotBlank() || it.createdAtUpdatedAt > 0L } ||
             medical.any { it.recordedByUpdatedAt > 0L || !it.recordedBySyncId.isNullOrBlank() || it.recordedBySnapshot.isNotBlank() } ||
@@ -1317,9 +1320,21 @@ class BackupManager(
                             .associate { it.id to it.syncId }
                         val isSameHousehold = localChildSyncById.values.any { it in restoredChildIdBySyncId }
 
+                        // 旧备份缺失拍摄时间时，仅保留同一家庭、同一日记下仍存在的附件信息。
+                        val localDiary = if (isSameHousehold) dao.allDiary().filter { it.syncId.isNotBlank() } else emptyList()
+                        val localDiaryIds = localDiary.associate { it.syncId to it.id }
+                        val restoredToLocal = p.diary.associate { it.id to localDiaryIds[it.syncId] }
+                        val knownPhotos = if (isSameHousehold) dao.allPhotos()
+                            .filter { it.ownerType == Photo.DIARY && it.capturedAt != null }
+                            .associateBy { it.ownerId to it.path } else emptyMap()
+                        val txFinalPhotos = p.photos.map { photo ->
+                            if (photo.ownerType != Photo.DIARY) photo
+                            else photo.withCaptureFrom(knownPhotos[restoredToLocal[photo.ownerId] to photo.path])
+                        }
+
                         // 若恢复的是同一家庭的 v6 及更早备份（无 v5.1 成员/署名段），保留匹配 syncId 的本机署名
                         val localDiaryAttrBySyncId = if (!rawPayload.hasFamilyMembersSection && isSameHousehold) {
-                            dao.allDiary().filter { it.syncId.isNotBlank() }.associate {
+                            localDiary.associate {
                                 it.syncId to Triple(it.authorMemberSyncId, it.authorLabelSnapshot, it.authorUpdatedAt)
                             }
                         } else emptyMap()
@@ -1392,7 +1407,9 @@ class BackupManager(
 
                         val restoredDiarySyncIds = rawPayload.diary.map { it.syncId }.filter { it.isNotBlank() }.toSet()
                         if (rawPayload.hasDiaryVideosSection) {
-                            txFinalVideos = rawPayload.diaryVideos
+                            val knownVideos = if (isSameHousehold) dao.allDiaryVideos()
+                                .filter { it.syncId.isNotBlank() }.associateBy { it.syncId } else emptyMap()
+                            txFinalVideos = rawPayload.diaryVideos.map { it.withCaptureFrom(knownVideos[it.syncId]) }
                         } else {
                             val localVideoTombstones = allLocalTombstones
                                 .filter { it.entityType == SyncTombstone.DIARY_VIDEO }
@@ -1474,6 +1491,7 @@ class BackupManager(
                         if (!isTextOnly) {
                             val exactCommittedPayload = p.copy(
                                 diary = txFinalDiary,
+                                photos = txFinalPhotos,
                                 medical = txFinalMedical,
                                 checkupQuestions = txFinalQuestions,
                                 diaryVideos = txFinalVideos,
@@ -1506,7 +1524,7 @@ class BackupManager(
                         dao.insertDiaryVideos(txFinalVideos)
                         dao.insertFamilyMembers(txFinalMembers)
                         dao.insertDiaryComments(txFinalComments)
-                        dao.insertPhotos(p.photos)
+                        dao.insertPhotos(txFinalPhotos)
                         dao.insertTombstones(txFinalTombstones)
                         txFinalMembers.filter { !it.archived }.map { it.syncId }.toSet()
                     }

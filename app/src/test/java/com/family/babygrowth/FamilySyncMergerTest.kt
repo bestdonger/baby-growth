@@ -4,7 +4,11 @@ import com.family.babygrowth.data.CareKind
 import com.family.babygrowth.data.SolidDetails
 import com.family.babygrowth.data.SolidFoodItem
 import com.family.babygrowth.data.SolidReaction
+import com.family.babygrowth.data.backup.BackupCodec
 import com.family.babygrowth.data.backup.BackupPayload
+import com.family.babygrowth.data.db.DiaryVideo
+import java.io.ByteArrayOutputStream
+import kotlin.io.path.createTempDirectory
 import com.family.babygrowth.data.db.CareLog
 import com.family.babygrowth.data.db.Child
 import com.family.babygrowth.data.db.DiaryEntry
@@ -383,5 +387,88 @@ class FamilySyncMergerTest {
         val afterRevive = FamilySyncMerger.merge(localRevived, remoteDeletedDiary, nowMillis = 600L)
         assertEquals(1, afterRevive.merged.diary.size)
         assertEquals(listOf("v4"), afterRevive.merged.diaryVideos.map { it.syncId })
+    }
+
+    private fun capturePayload(time: Long? = null, source: Int = 0, id: Long = 1, updated: Long = 10) =
+        emptyPayload(
+            children = listOf(Child(id = 1, name = "test", gender = "F", birthDay = 1, syncId = "c")),
+            diary = listOf(DiaryEntry(id = id, childId = 1, time = 10, title = "test", syncId = "d", updatedAt = updated)),
+            photos = listOf(Photo(1, Photo.DIARY, id, "photos/p.jpg", capturedAt = time, captureSource = source)),
+        ).copy(
+            diaryVideos = listOf(DiaryVideo(1, 1, "d", "v", "videos/v.mp4", updatedAt = updated,
+                capturedAt = time, captureSource = source)),
+            hasDiaryVideosSection = true,
+        )
+
+    @Test fun roundTrip() {
+        for (payload in listOf(capturePayload(), capturePayload(123, 2))) {
+            val dir = createTempDirectory().toFile()
+            try {
+                val media = dir.resolve("sample").apply { writeBytes(byteArrayOf(1, 2)) }
+                val out = ByteArrayOutputStream()
+                BackupCodec.writeZip(payload, { media }, out)
+                val restored = BackupCodec.extractZipToStaging(out.toByteArray().inputStream(), dir).payload
+                assertEquals(payload, restored.copy(photoChecksums = emptyMap()))
+                val cloud = BackupCodec.decodePayloadGzip(BackupCodec.encodePayloadGzip(payload).inputStream())
+                assertEquals(payload.photos, cloud.photos)
+                assertEquals(payload.diaryVideos, cloud.diaryVideos)
+                assertEquals(2, cloud.version)
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test fun missingField() {
+        val known = capturePayload(123, 2)
+        val old = capturePayload(id = 7, updated = 20)
+        for ((a, b) in listOf(known to old, old to known)) {
+            val merged = FamilySyncMerger.merge(a, b).merged
+            assertEquals(123L, merged.photos.single().capturedAt)
+            assertEquals(123L, merged.diaryVideos.single().capturedAt)
+            assertEquals(20L, merged.diary.single().updatedAt)
+            assertEquals(merged.diary.single().id, merged.photos.single().ownerId)
+        }
+        val unknown = capturePayload()
+        for (one in listOf(unknown.copy(photos = known.photos), unknown.copy(diaryVideos = known.diaryVideos))) {
+            assertTrue(one.hasV51FamilyData())
+            val result = FamilySyncMerger.merge(one, unknown)
+            assertTrue(result.remoteNeedsUpdate)
+            assertFalse(result.localNeedsUpdate)
+            assertTrue(FamilySyncMerger.merge(unknown, one).localNeedsUpdate)
+        }
+        assertFalse(unknown.hasV51FamilyData())
+    }
+
+    @Test fun invalidCaptureCannotOverrideKnownTime() {
+        val known = capturePayload(100, 1)
+        for (bad in listOf(capturePayload(0, 2), capturePayload(Long.MAX_VALUE, 2), capturePayload(1, 3))) {
+            val result = FamilySyncMerger.merge(bad, known).merged
+            assertEquals(known.photos, result.photos)
+            assertEquals(known.diaryVideos, result.diaryVideos)
+        }
+    }
+
+    @Test fun deleted() {
+        val newer = capturePayload(updated = 20).copy(
+            photos = emptyList(), diaryVideos = emptyList(),
+            tombstones = listOf(SyncTombstone(SyncTombstone.DIARY_VIDEO, "v", 20)),
+        )
+        val merged = FamilySyncMerger.merge(capturePayload(123, 2), newer).merged
+        assertTrue(merged.photos.isEmpty())
+        assertTrue(merged.diaryVideos.isEmpty())
+    }
+
+    @Test fun threeHeads() {
+        fun merge(a: BackupPayload, b: BackupPayload) = FamilySyncMerger.merge(a, b, 1000).merged
+        val a = capturePayload(100, 1)
+        val b = capturePayload(300, 2)
+        val c = capturePayload(200, 2)
+        val result = merge(merge(a, b), c)
+        assertEquals(result, merge(a, merge(b, c)))
+        assertEquals(result, merge(c, merge(b, a)))
+        assertEquals(result, merge(result, result))
+        assertEquals(c.photos, result.photos)
+        assertEquals(c.diaryVideos, result.diaryVideos)
     }
 }

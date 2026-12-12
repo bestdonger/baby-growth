@@ -6,6 +6,7 @@ import com.family.babygrowth.data.IllnessDetails
 import com.family.babygrowth.data.SolidDetails
 import com.family.babygrowth.data.SolidFoodCodec
 import com.family.babygrowth.data.backup.BackupPayload
+import com.family.babygrowth.data.withCaptureFrom
 import com.family.babygrowth.data.db.CareLog
 import com.family.babygrowth.data.db.CheckupQuestionEntity
 import com.family.babygrowth.data.db.Child
@@ -200,7 +201,7 @@ object FamilySyncMerger {
         fun appendPhotos(ownerType: String, newOwnerId: Long, sourcePhotos: List<Photo>, fromLocal: Boolean) {
             sourcePhotos.sortedBy { it.sort }.forEachIndexed { idx, p ->
                 val pid = photoIdAlloc.keepOrAllocate(if (fromLocal) p.id else null)
-                mergedPhotos.add(Photo(id = pid, ownerType = ownerType, ownerId = newOwnerId, path = p.path, sort = idx))
+                mergedPhotos.add(p.copy(id = pid, ownerType = ownerType, ownerId = newOwnerId, sort = idx))
             }
         }
 
@@ -323,12 +324,11 @@ object FamilySyncMerger {
                     authorUpdatedAt = authTs,
                 )
             )
-            val srcPhotos = if (pickRemote) {
-                remotePhotosByOwner[Photo.DIARY to chosen.second.id]
-            } else {
-                localPhotosByOwner[Photo.DIARY to chosen.second.id]
-            } ?: emptyList()
-            appendPhotos(Photo.DIARY, newId, srcPhotos, fromLocal = !pickRemote)
+            val localPhotos = lp?.let { localPhotosByOwner[Photo.DIARY to it.second.id] }.orEmpty()
+            val remotePhotos = rp?.let { remotePhotosByOwner[Photo.DIARY to it.second.id] }.orEmpty()
+            val other = (if (pickRemote) localPhotos else remotePhotos).associateBy { it.path }
+            val surviving = if (pickRemote) remotePhotos else localPhotos
+            appendPhotos(Photo.DIARY, newId, surviving.map { it.withCaptureFrom(other[it.path]) }, fromLocal = !pickRemote)
         }
 
         // 8. 合并体检就医与生病发烧时间线（保留本地 id；基础字段按 updatedAt 决胜并含附件路径决胜；illnessDetails 按 revisedAt 独立决胜且旧端 null 不覆盖已知结构；MEDICAL 墓碑对该 syncId 终结生效防删后复活）+ 照片
@@ -516,8 +516,9 @@ object FamilySyncMerger {
                 continue
             }
             val newId = videoIdAlloc.keepOrAllocate(lp?.second?.id)
+            val other = if (pickRemote) lp else rp
             mergedVideos.add(
-                chosen.second.copy(
+                chosen.second.withCaptureFrom(other?.second).copy(
                     id = newId,
                     childId = chosen.first,
                     syncId = k,
@@ -906,8 +907,9 @@ object FamilySyncMerger {
     fun semanticSignature(p: BackupPayload): String {
         val childMap = p.children.associate { it.id to effectiveSyncId(it.syncId, childFingerprint(it)) }
         fun ck(id: Long) = childMap[id] ?: id.toString()
+        fun captureSuffix(time: Long?, source: Int) = if (time == null) "" else "|CAP=$source:$time"
         val photoMap = p.photos.groupBy { it.ownerType to it.ownerId }
-            .mapValues { (_, list) -> list.sortedBy { it.sort }.map { it.path } }
+            .mapValues { (_, list) -> list.sortedBy { it.sort }.map { it.path + captureSuffix(it.capturedAt, it.captureSource) } }
 
         return buildString {
             p.children.map { "${effectiveSyncId(it.syncId, childFingerprint(it))}|${it.name}|${it.gender}|${it.birthDay}|${it.avatarPath}|${it.updatedAt}" }
@@ -942,7 +944,7 @@ object FamilySyncMerger {
                 } else ""
                 "${ck(it.childId)}|${it.syncId}|${it.text}|${it.checked}$askSuffix|${it.createdAt}|${it.updatedAt}"
             }.sorted().forEach { append("Q:").append(it).append('\n') }
-            p.diaryVideos.map { "${ck(it.childId)}|${it.syncId}|${it.diarySyncId}|${it.videoPath}|${it.posterPath}|${it.durationMs}|${it.sort}|${it.updatedAt}" }
+            p.diaryVideos.map { "${ck(it.childId)}|${it.syncId}|${it.diarySyncId}|${it.videoPath}|${it.posterPath}|${it.durationMs}|${it.sort}|${it.updatedAt}${captureSuffix(it.capturedAt, it.captureSource)}" }
                 .sorted().forEach { append("W:").append(it).append('\n') }
             p.familyMembers.map { "${it.syncId}|${it.roleCode}|${it.displayName}|${it.avatarPath.orEmpty()}|${it.avatarUpdatedAt}|${it.avatarClearedAt}|${it.archived}|${it.sort}|${it.updatedAt}" }
                 .sorted().forEach { append("FM:").append(it).append('\n') }

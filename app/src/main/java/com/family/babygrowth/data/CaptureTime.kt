@@ -1,5 +1,6 @@
 package com.family.babygrowth.data
 
+import com.family.babygrowth.data.db.DiaryVideo
 import com.family.babygrowth.data.db.Photo
 import kotlinx.coroutines.CancellationException
 import java.time.DateTimeException
@@ -43,6 +44,29 @@ internal fun parseCapture(raw: String?, offset: String?, zone: ZoneId = ZoneId.s
 }
 
 private val validMillis = 1L..253402300799999L // 到公元 9999 年底，排除 0 和明显越界的时间戳
+
+internal fun bestCapture(a: CaptureTime?, b: CaptureTime?): CaptureTime? {
+    fun valid(t: CaptureTime) = t.source in 1..2 && t.millis in validMillis
+    if (a == null || !valid(a)) return b?.takeIf(::valid)
+    if (b == null || !valid(b)) return a
+    return if (a.source > b.source || (a.source == b.source && a.millis <= b.millis)) a else b
+}
+
+internal fun Photo.withCaptureFrom(other: Photo?): Photo {
+    val time = bestCapture(
+        capturedAt?.let { CaptureTime(it, captureSource) },
+        other?.capturedAt?.let { CaptureTime(it, other.captureSource) },
+    )
+    return copy(capturedAt = time?.millis, captureSource = time?.source ?: 0)
+}
+
+internal fun DiaryVideo.withCaptureFrom(other: DiaryVideo?): DiaryVideo {
+    val time = bestCapture(
+        capturedAt?.let { CaptureTime(it, captureSource) },
+        other?.capturedAt?.let { CaptureTime(it, other.captureSource) },
+    )
+    return copy(capturedAt = time?.millis, captureSource = time?.source ?: 0)
+}
 
 internal fun readCapture(original: () -> Long?, dateTakenMs: Long): CaptureTime? {
     val millis = try {
