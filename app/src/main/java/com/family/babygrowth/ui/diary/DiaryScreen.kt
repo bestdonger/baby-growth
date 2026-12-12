@@ -1205,7 +1205,7 @@ fun DiaryScreen(
                 editing = null
                 prefillMilestone = ""
             },
-            onSave = { entry, paths, addedPhotoPaths, removedPhotoPaths, addedVideos, removedVideoSyncIds, overrideAuthorSyncId, authorChanged, createdAtChanged ->
+            onSave = { entry, paths, addedPhotoPaths, removedPhotoPaths, addedVideos, removedVideoSyncIds, overrideAuthorSyncId, authorChanged, createdAtChanged, captureByPath ->
                 val ok = container.repo.saveDiary(
                     entry = entry,
                     photoPaths = paths,
@@ -1216,6 +1216,7 @@ fun DiaryScreen(
                     overrideAuthorMemberSyncId = overrideAuthorSyncId,
                     authorExplicitlyChanged = authorChanged,
                     createdAtExplicitlyChanged = createdAtChanged,
+                    captureByPath = captureByPath,
                 )
                 if (ok) {
                     val savedNow = buildSet {

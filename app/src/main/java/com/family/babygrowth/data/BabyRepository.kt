@@ -688,6 +688,7 @@ class BabyRepository(
         overrideAuthorMemberSyncId: String? = null,
         authorExplicitlyChanged: Boolean = false,
         createdAtExplicitlyChanged: Boolean = false,
+        captureByPath: Map<String, CaptureTime> = emptyMap(),
     ): Boolean {
         val now = System.currentTimeMillis()
         val isEdit = entry.id != 0L
@@ -761,9 +762,7 @@ class BabyRepository(
             dao.clearTombstone(SyncTombstone.DIARY, stamped.syncId)
             dao.deletePhotosOf(Photo.DIARY, id)
             if (finalPhotoPaths.isNotEmpty()) {
-                dao.insertPhotos(finalPhotoPaths.mapIndexed { idx, p ->
-                    Photo(ownerType = Photo.DIARY, ownerId = id, path = p, sort = idx)
-                })
+                dao.insertPhotos(diaryPhotos(id, finalPhotoPaths, oldPhotos, captureByPath))
             }
 
             val removedMediaCandidates = mutableListOf<String>()

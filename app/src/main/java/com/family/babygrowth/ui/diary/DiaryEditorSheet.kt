@@ -181,6 +181,8 @@ import com.family.babygrowth.data.MediaHashBackfillTarget
 import com.family.babygrowth.data.MediaSourceIndexState
 import com.family.babygrowth.data.MediaSourceMeta
 import com.family.babygrowth.data.Milestones
+import com.family.babygrowth.data.CaptureTime
+import com.family.babygrowth.data.readCapture
 import com.family.babygrowth.data.PhotoStore
 import com.family.babygrowth.data.UsedMediaMatcher
 import com.family.babygrowth.data.db.Child
@@ -292,7 +294,7 @@ internal fun DiaryEditorSheet(
     savedMediaLoaded: Boolean = true,
     onCleanupDraftPhotos: (List<String>) -> Unit,
     onDismiss: () -> Unit,
-    onSave: suspend (DiaryEntry, List<String>, List<String>, Set<String>, List<DiaryVideo>, Set<String>, String?, Boolean, Boolean) -> Boolean,
+    onSave: suspend (DiaryEntry, List<String>, List<String>, Set<String>, List<DiaryVideo>, Set<String>, String?, Boolean, Boolean, Map<String, CaptureTime>) -> Boolean,
     onSaveSucceeded: () -> Unit,
 ) {
     val initialDate = remember(initial) {
@@ -338,6 +340,7 @@ internal fun DiaryEditorSheet(
     }
 
     val draftAdded = remember(initial) { mutableSetOf<String>() }
+    val captureByPath = remember(initial) { mutableMapOf<String, CaptureTime>() }
     val draftSourceMetaByPath = remember(initial) { mutableStateMapOf<String, MediaSourceMeta>() }
     val pendingHashBackfillByPath = remember(initial) { mutableMapOf<String, MediaHashBackfillTarget>() }
     val photoSelectionOrder = remember(initial) { mutableMapOf<String, Long>() }
@@ -751,8 +754,9 @@ internal fun DiaryEditorSheet(
 
                             if (resolvedIsVideo) {
                                 var passthroughSourceSha = ""
-                                val draft = videoImportSemaphore.withPermit {
-                                    photoStore.importVideoFromUri(
+                                val (capture, draft) = videoImportSemaphore.withPermit {
+                                    val capture = photoStore.readCaptureTime(queued.uri, true, sourceMeta.dateTakenMs)
+                                    capture to photoStore.importVideoFromUri(
                                         uri = queued.uri,
                                         onProgress = { p ->
                                             editorScope.launch {
@@ -816,6 +820,8 @@ internal fun DiaryEditorSheet(
                                         sha256 = draft.sha256,
                                         mimeType = draft.mimeType,
                                         syncId = draft.syncId,
+                                        capturedAt = capture?.millis,
+                                        captureSource = capture?.source ?: 0,
                                     )
                                     videoDrafts = DiaryMediaImportHelper.insertPreservingSelectionOrder(
                                         existing = videoDrafts,
@@ -833,8 +839,9 @@ internal fun DiaryEditorSheet(
                                     }
                                 }
                             } else {
+                                var originalMillis: Long? = null
                                 val path = photoImportSemaphore.withPermit {
-                                    photoStore.importFromUri(queued.uri) { installedPath ->
+                                    photoStore.importFromUri(queued.uri, onOriginalMillis = { originalMillis = it }) { installedPath ->
                                         itemInstalled.add(installedPath)
                                     }
                                 }
@@ -865,6 +872,7 @@ internal fun DiaryEditorSheet(
                                             pendingHashBackfillByPath[path] = backfillSnapshotTarget
                                         }
                                     }
+                                    readCapture({ originalMillis }, sourceMeta.dateTakenMs)?.let { captureByPath[path] = it }
                                     photoPaths = DiaryMediaImportHelper.insertPreservingSelectionOrder(
                                         existing = photoPaths,
                                         orderByItem = photoSelectionOrder,
@@ -1039,6 +1047,7 @@ internal fun DiaryEditorSheet(
                         selectedAuthorSyncId,
                         authorExplicitlyChanged,
                         dateExplicitlyChanged,
+                        captureByPath.toMap(),
                     )
                 }.getOrDefault(false)
                 if (saved && committedSourcesSnapshot.isNotEmpty()) {
@@ -1636,6 +1645,7 @@ internal fun DiaryEditorSheet(
                                                                     photoPaths = photoPaths - path
                                                                     photoSelectionOrder.remove(path)
                                                                     draftSourceMetaByPath.remove(path)
+                                                                    captureByPath.remove(path)
                                                                     pendingHashBackfillByPath.remove(path)
                                                                     if (draftAdded.remove(path)) {
                                                                         onCleanupDraftPhotos(listOf(path))

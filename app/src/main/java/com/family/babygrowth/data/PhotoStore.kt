@@ -44,6 +44,28 @@ data class ImportedVideoDraft(
 )
 
 class PhotoStore(private val context: Context) {
+    private fun ExifInterface.originalMillis() = parseCapture(
+        getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL),
+        getAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL),
+    )
+
+    suspend fun readCaptureTime(uri: Uri, video: Boolean, dateTakenMs: Long = 0L): CaptureTime? =
+        withContext(Dispatchers.IO) {
+            readCapture({
+                if (video) {
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(context, uri)
+                        parseCapture(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE), null)
+                    } finally {
+                        retriever.release()
+                    }
+                } else {
+                    context.contentResolver.openInputStream(uri)?.use { ExifInterface(it).originalMillis() }
+                }
+            }, dateTakenMs)
+        }
+
     val rootDir: File get() = context.filesDir
     private val cachedPhotosDir: File by lazy { File(context.filesDir, "photos").apply { mkdirs() } }
     private val cachedVideosDir: File by lazy { File(context.filesDir, "videos").apply { mkdirs() } }
@@ -150,6 +172,7 @@ class PhotoStore(private val context: Context) {
      */
     suspend fun importFromUri(
         uri: Uri,
+        onOriginalMillis: ((Long?) -> Unit)? = null,
         onInstalled: ((String) -> Unit)? = null,
     ): String? = withContext(Dispatchers.IO) {
         val baseUuid = UUID.randomUUID().toString()
@@ -171,6 +194,7 @@ class PhotoStore(private val context: Context) {
                         orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
                         dateTimeOriginal = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)?.takeIf { it.isNotBlank() }
                         dateTime = exif.getAttribute(ExifInterface.TAG_DATETIME)?.takeIf { it.isNotBlank() }
+                        onOriginalMillis?.invoke(exif.originalMillis())
                     }
                 }
                 var measuredSourceSize = runCatching {
